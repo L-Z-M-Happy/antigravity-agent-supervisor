@@ -86,7 +86,6 @@ let pollQueued = false;
 let pollQueuedForce = false;
 let streamTimer: number | null = null;
 let streamInFlight = false;
-let toastTimer: number | null = null;
 let effortSaveTimer: number | null = null;
 let pendingSaveVersion = 0;
 let pendingSaveInFlight = 0;
@@ -136,14 +135,8 @@ function esc(str: unknown): string {
     .replace(/'/g, '&#39;');
 }
 
-function showToast(msg: string, ms = 1900): void {
-  const el = $('#toast');
-  el.textContent = msg;
-  el.hidden = false;
-  if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => {
-    el.hidden = true;
-  }, ms);
+function showToast(_msg: string, _ms = 1900): void {
+  // Bottom floating white toast disabled per user preference
 }
 
 function fmtTokens(n?: number | null): string {

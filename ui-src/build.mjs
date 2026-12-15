@@ -219,7 +219,6 @@ const html = `<!doctype html>
   </div>
 </dialog>
 
-<div class="toast" id="toast" hidden></div>
 <script>${js}</script>
 </body>
 </html>`;
