@@ -114,6 +114,7 @@ const selectedExtTurnById = new Map<string, number>();
 let turnJumpOpen = false;
 let lastTurnJumpHtml = '';
 let taskPickerOpen = false;
+let sidebarCollapsed = false;
 let renderedTaskId = '';
 let renderedTaskStatus = '';
 let renderedQuestionSig = '';
@@ -2383,6 +2384,16 @@ function wireEvents(): void {
       applySettingsOptimistic({ executor: target }, 'chat', `已切换为 ${target === 'codex' ? 'Codex' : 'OpenCode'}`);
     });
   }
+
+  // Left session sidebar collapse/expand toggle (wide viewports)
+  $('#btn-sidebar-toggle').addEventListener('click', () => {
+    sidebarCollapsed = !sidebarCollapsed;
+    const bodyEl = $('#main-body');
+    const toggleBtn = $('#btn-sidebar-toggle');
+    bodyEl.classList.toggle('sidebar-collapsed', sidebarCollapsed);
+    toggleBtn.setAttribute('aria-expanded', String(!sidebarCollapsed));
+    toggleBtn.title = sidebarCollapsed ? '展开左侧会话历史栏' : '收起左侧会话历史栏';
+  });
 
   // Top-bar conversation history jump popover toggle
   $('#btn-turn-jump').addEventListener('click', (ev) => {

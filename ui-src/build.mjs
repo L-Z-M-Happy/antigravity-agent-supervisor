@@ -90,17 +90,25 @@ const html = `<!doctype html>
   </header>
 
   <div class="subbar">
-    <nav class="nav-tabs" role="tablist">
-      <button type="button" class="nav-tab active" data-tab="tasks" id="tab-tasks" role="tab" aria-selected="true">
-        <span>进度</span><span class="tab-count" id="badge-tasks">0</span>
+    <div class="subbar-left">
+      <button type="button" class="sidebar-toggle-btn" id="btn-sidebar-toggle" aria-expanded="true" title="收起左侧会话历史栏">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2" y="2.5" width="12" height="11" rx="2"/>
+          <line x1="6" y1="2.5" x2="6" y2="13.5"/>
+        </svg>
       </button>
-      <button type="button" class="nav-tab" data-tab="diff" id="tab-diff" role="tab" aria-selected="false">
-        <span>代码审查</span><span class="tab-count" id="badge-diff">0</span>
-      </button>
-      <button type="button" class="nav-tab" data-tab="native" id="tab-native" role="tab" aria-selected="false">
-        <span>原生能力</span>
-      </button>
-    </nav>
+      <nav class="nav-tabs" role="tablist">
+        <button type="button" class="nav-tab active" data-tab="tasks" id="tab-tasks" role="tab" aria-selected="true">
+          <span>进度</span><span class="tab-count" id="badge-tasks">0</span>
+        </button>
+        <button type="button" class="nav-tab" data-tab="diff" id="tab-diff" role="tab" aria-selected="false">
+          <span>代码审查</span><span class="tab-count" id="badge-diff">0</span>
+        </button>
+        <button type="button" class="nav-tab" data-tab="native" id="tab-native" role="tab" aria-selected="false">
+          <span>原生能力</span>
+        </button>
+      </nav>
+    </div>
     <div class="subbar-right">
       <button type="button" class="quiet-pill" id="btn-workspace" title="点击切换 Git 工作区策略：智能 / Worktree / 原地">
         <span id="ws-val">智能工作区</span>
@@ -116,8 +124,8 @@ const html = `<!doctype html>
     <div class="turn-jump-popover" id="turn-jump-popover" hidden></div>
   </div>
 
-  <div class="main-body">
-    <aside class="task-sidebar">
+  <div class="main-body" id="main-body">
+    <aside class="task-sidebar" id="task-sidebar">
       <div class="side-controls">
         <input type="search" class="search-input" id="side-search" placeholder="搜索当前目录会话 / 模型…" />
       </div>
