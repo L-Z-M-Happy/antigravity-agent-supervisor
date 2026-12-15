@@ -127,7 +127,15 @@ const html = `<!doctype html>
   <div class="main-body" id="main-body">
     <aside class="task-sidebar" id="task-sidebar">
       <div class="side-controls">
-        <input type="search" class="search-input" id="side-search" placeholder="搜索当前目录会话 / 模型…" />
+        <div class="side-controls-row">
+          <input type="search" class="search-input" id="side-search" placeholder="搜索当前目录会话 / 模型…" />
+          <button type="button" class="side-collapse-btn" id="btn-sidebar-collapse" title="最小化左侧会话历史栏">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="10 4 6 8 10 12"/>
+              <line x1="3" y1="3.5" x2="3" y2="12.5"/>
+            </svg>
+          </button>
+        </div>
       </div>
       <div class="side-list" id="side-list"></div>
     </aside>

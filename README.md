@@ -13,7 +13,7 @@
 [![Zero Polling](https://img.shields.io/badge/Notifier-Zero%20Polling%20Sidecar-9B5CFF?style=flat-square)](https://github.com/L-Z-M-Happy/antigravity-agent-supervisor)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e?style=flat-square)](./LICENSE)
 
-[✨ 核心亮点](#-核心亮点) · [🏗️ 架构原理](#-架构原理) · [🚀 快速安装](#-快速安装) · [🧰 MCP 工具清单](#-mcp-工具清单) · [🔐 隔离与安全设计](#-隔离与安全设计) · [🛠️ 开发构建](#-开发与构建)
+[✨ 核心亮点](#-核心亮点) · [🚀 快速安装](#-快速安装) · [🧰 MCP 工具清单](#-mcp-工具清单) · [🔐 隔离与安全设计](#-隔离与安全设计) · [🛠️ 开发构建](#-开发与构建)
 
 </div>
 
@@ -40,43 +40,6 @@
 | **🎛️ 底部一体化控制台** | 融合谷歌反重力四色点缀与纯碳黑深色主题，全局隐藏原生滚动条；内置**可搜索全模型选择器**、**纯色胶囊思考强度滑块**（含 `persistent` 紫色档位）、**ChatGPT / Codex 风格红色停止按钮**、以及 OpenCode 运行中 **Steer（插队）/ Queue（排队）** 切换。 |
 | **📊 上下文、额度与原生能力全景** | 实时显示上下文 Token 占比与一键压缩/排队压缩、会话分叉、Codex 5h/7d 额度与 Credits、OpenCode 近 7 天分模型用量排行与工具成功率/P50 耗时，以及带参执行 OpenCode 原生斜杠命令。 |
 | **🧹 精准三层会话管理** | 仅管理当前反重力对话与当前目录的插件会话，支持单条整会话删除与批量清空，并可选同步从 Codex（`state_*.sqlite` + rollout `.jsonl`）与 OpenCode（`DELETE /api/session/:id` + `opencode.db`）中彻底清除由本插件发起的对应原生会话，**绝不误删外部应用会话**。 |
-
----
-
-## 🏗️ 架构原理
-
-```mermaid
-flowchart LR
-    subgraph AGY["Google Antigravity Host"]
-        LLM["Antigravity Agent<br/>(架构师 / 审查官)"]
-        UI["侧边栏 MCP App UI<br/>(ui/app.html · 碳黑深色主题)"]
-        HOOK["Lifecycle Hooks<br/>(SessionStart / PreInvocation / PreToolUse)"]
-    end
-
-    subgraph SUP["Agent监管器 (agent-supervisor)"]
-        SRV["MCP Server<br/>(dist/server.mjs · 20 Tools)"]
-        COORD["SupervisorCoordinator<br/>(内存流式热缓存 + 目录/对话强隔离)"]
-        DB[("SQLite WAL<br/>supervisor.sqlite + active-context.json")]
-        SIDECAR["Notifier Sidecar<br/>(dist/notifier.mjs · UDP 唤醒)"]
-    end
-
-    subgraph LOCAL["本机原生执行器 (零配置侵入)"]
-        CX["Codex CLI<br/>(codex app-server stdio JSON-RPC)"]
-        OC["OpenCode v2<br/>(opencode serve HTTP + SSE)"]
-        WT["Git Worktree / Diff Engine<br/>(冲突预检 + 基线隔离)"]
-    end
-
-    LLM <-->|"MCP Tools"| SRV
-    UI <-->|"MCP App postMessage<br/>(160ms stream_task)"| SRV
-    HOOK -->|"注入 conversation_id / cwd"| DB
-    SRV <--> COORD
-    COORD <--> DB
-    COORD <--> CX
-    COORD <--> OC
-    COORD <--> WT
-    COORD -.->|"UDP 唤醒 (完成/审批)"| SIDECAR
-    SIDECAR -->|"空闲后 agentapi send-message"| LLM
-```
 
 ---
 

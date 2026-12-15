@@ -2386,14 +2386,16 @@ function wireEvents(): void {
   }
 
   // Left session sidebar collapse/expand toggle (wide viewports)
-  $('#btn-sidebar-toggle').addEventListener('click', () => {
-    sidebarCollapsed = !sidebarCollapsed;
+  const setSidebarCollapsed = (collapsed: boolean) => {
+    sidebarCollapsed = collapsed;
     const bodyEl = $('#main-body');
     const toggleBtn = $('#btn-sidebar-toggle');
     bodyEl.classList.toggle('sidebar-collapsed', sidebarCollapsed);
     toggleBtn.setAttribute('aria-expanded', String(!sidebarCollapsed));
     toggleBtn.title = sidebarCollapsed ? '展开左侧会话历史栏' : '收起左侧会话历史栏';
-  });
+  };
+  $('#btn-sidebar-toggle').addEventListener('click', () => setSidebarCollapsed(!sidebarCollapsed));
+  $('#btn-sidebar-collapse').addEventListener('click', () => setSidebarCollapsed(true));
 
   // Top-bar conversation history jump popover toggle
   $('#btn-turn-jump').addEventListener('click', (ev) => {
