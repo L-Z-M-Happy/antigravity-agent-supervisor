@@ -119,7 +119,8 @@ export class SupervisorStore {
         started_ms INTEGER,
         ended_ms INTEGER,
         updated_ms INTEGER NOT NULL,
-        revision INTEGER NOT NULL DEFAULT 1
+        revision INTEGER NOT NULL DEFAULT 1,
+        notify_parent INTEGER NOT NULL DEFAULT 1
       );
 
       CREATE INDEX IF NOT EXISTS idx_dispatches_conv ON dispatches(conversation_id, created_ms DESC);
@@ -187,6 +188,7 @@ export class SupervisorStore {
     safeAlter("ALTER TABLE questions ADD COLUMN fields_json TEXT NOT NULL DEFAULT '[]'");
     safeAlter('ALTER TABLE notifications ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0');
     safeAlter("ALTER TABLE notifications ADD COLUMN last_error TEXT NOT NULL DEFAULT ''");
+    safeAlter('ALTER TABLE dispatches ADD COLUMN notify_parent INTEGER NOT NULL DEFAULT 1');
 
     const row = this.db.prepare('SELECT id FROM global_defaults WHERE id = 1').get();
     if (!row) {
@@ -298,6 +300,7 @@ export class SupervisorStore {
       endedMs: row.ended_ms == null ? null : Number(row.ended_ms),
       updatedMs: Number(row.updated_ms || 0),
       revision: Number(row.revision || 1),
+      notifyParent: row.notify_parent == null ? true : Number(row.notify_parent) !== 0,
     };
   }
 
@@ -311,7 +314,7 @@ export class SupervisorStore {
           opencode_agent, native_session_id, native_turn_id,
           events_json, diffs_json, context_json, tokens_json,
           final_message, error, compacting_state, compacting_error,
-          created_ms, started_ms, ended_ms, updated_ms, revision
+          created_ms, started_ms, ended_ms, updated_ms, revision, notify_parent
         ) VALUES (
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
@@ -319,7 +322,7 @@ export class SupervisorStore {
           ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?,
-          ?, ?, ?, ?, ?
+          ?, ?, ?, ?, ?, ?
         )`,
       )
       .run(
@@ -357,6 +360,7 @@ export class SupervisorStore {
         rec.endedMs,
         rec.updatedMs,
         rec.revision,
+        rec.notifyParent === false ? 0 : 1,
       );
     return rec;
   }

@@ -2386,16 +2386,14 @@ function wireEvents(): void {
   }
 
   // Left session sidebar collapse/expand toggle (wide viewports)
-  const setSidebarCollapsed = (collapsed: boolean) => {
-    sidebarCollapsed = collapsed;
+  $('#btn-sidebar-toggle').addEventListener('click', () => {
+    sidebarCollapsed = !sidebarCollapsed;
     const bodyEl = $('#main-body');
     const toggleBtn = $('#btn-sidebar-toggle');
     bodyEl.classList.toggle('sidebar-collapsed', sidebarCollapsed);
     toggleBtn.setAttribute('aria-expanded', String(!sidebarCollapsed));
     toggleBtn.title = sidebarCollapsed ? '展开左侧会话历史栏' : '收起左侧会话历史栏';
-  };
-  $('#btn-sidebar-toggle').addEventListener('click', () => setSidebarCollapsed(!sidebarCollapsed));
-  $('#btn-sidebar-collapse').addEventListener('click', () => setSidebarCollapsed(true));
+  });
 
   // Top-bar conversation history jump popover toggle
   $('#btn-turn-jump').addEventListener('click', (ev) => {
@@ -3197,6 +3195,7 @@ function wireEvents(): void {
           message: text,
           delivery_mode: task.executor === 'opencode' ? steerDelivery : 'steer',
           fallback: 'continue',
+          notify_parent: false,
         });
         if (res.ok && res.data?.childDispatchId) setSelectedId(res.data.childDispatchId, exec);
       } else if (composerMode === 'auto' && task && task.nativeSessionId && task.status !== 'pending') {
@@ -3208,6 +3207,7 @@ function wireEvents(): void {
           effort: liveEffort,
           codex_speed: liveSpeed,
           opencode_agent: liveAgent,
+          notify_parent: false,
         });
         if (res.ok && res.data?.receipt?.dispatchId) setSelectedId(res.data.receipt.dispatchId, exec);
       } else {
@@ -3223,6 +3223,7 @@ function wireEvents(): void {
           codex_sandbox: exec === 'codex' ? st?.codexSandbox : undefined,
           codex_approval: exec === 'codex' ? st?.codexApproval : undefined,
           opencode_agent: liveAgent,
+          notify_parent: false,
         });
         if (res.ok && res.data?.receipt?.dispatchId) setSelectedId(res.data.receipt.dispatchId, exec);
       }

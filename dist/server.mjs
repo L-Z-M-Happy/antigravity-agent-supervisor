@@ -40310,7 +40310,8 @@ var SupervisorStore = class {
         started_ms INTEGER,
         ended_ms INTEGER,
         updated_ms INTEGER NOT NULL,
-        revision INTEGER NOT NULL DEFAULT 1
+        revision INTEGER NOT NULL DEFAULT 1,
+        notify_parent INTEGER NOT NULL DEFAULT 1
       );
 
       CREATE INDEX IF NOT EXISTS idx_dispatches_conv ON dispatches(conversation_id, created_ms DESC);
@@ -40375,6 +40376,7 @@ var SupervisorStore = class {
     safeAlter("ALTER TABLE questions ADD COLUMN fields_json TEXT NOT NULL DEFAULT '[]'");
     safeAlter("ALTER TABLE notifications ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0");
     safeAlter("ALTER TABLE notifications ADD COLUMN last_error TEXT NOT NULL DEFAULT ''");
+    safeAlter("ALTER TABLE dispatches ADD COLUMN notify_parent INTEGER NOT NULL DEFAULT 1");
     const row = this.db.prepare("SELECT id FROM global_defaults WHERE id = 1").get();
     if (!row) {
       this.db.prepare("INSERT INTO global_defaults (id, data_json, updated_ms) VALUES (1, ?, ?)").run(JSON.stringify(DEFAULT_GLOBAL_SETTINGS), Date.now());
@@ -40465,7 +40467,8 @@ var SupervisorStore = class {
       startedMs: row.started_ms == null ? null : Number(row.started_ms),
       endedMs: row.ended_ms == null ? null : Number(row.ended_ms),
       updatedMs: Number(row.updated_ms || 0),
-      revision: Number(row.revision || 1)
+      revision: Number(row.revision || 1),
+      notifyParent: row.notify_parent == null ? true : Number(row.notify_parent) !== 0
     };
   }
   createDispatch(rec) {
@@ -40477,7 +40480,7 @@ var SupervisorStore = class {
           opencode_agent, native_session_id, native_turn_id,
           events_json, diffs_json, context_json, tokens_json,
           final_message, error, compacting_state, compacting_error,
-          created_ms, started_ms, ended_ms, updated_ms, revision
+          created_ms, started_ms, ended_ms, updated_ms, revision, notify_parent
         ) VALUES (
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
@@ -40485,7 +40488,7 @@ var SupervisorStore = class {
           ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?,
-          ?, ?, ?, ?, ?
+          ?, ?, ?, ?, ?, ?
         )`
     ).run(
       rec.dispatchId,
@@ -40521,7 +40524,8 @@ var SupervisorStore = class {
       rec.startedMs,
       rec.endedMs,
       rec.updatedMs,
-      rec.revision
+      rec.revision,
+      rec.notifyParent === false ? 0 : 1
     );
     return rec;
   }
@@ -41039,7 +41043,8 @@ var SupervisorCoordinator = class {
       startedMs: executor ? now : null,
       endedMs: null,
       updatedMs: now,
-      revision: 1
+      revision: 1,
+      notifyParent: input2.notifyParent !== false
     };
     if (!executor) {
       this.store.createDispatch(record2);
@@ -41242,7 +41247,8 @@ var SupervisorCoordinator = class {
       startedMs: now,
       endedMs: null,
       updatedMs: now,
-      revision: 1
+      revision: 1,
+      notifyParent: opts.notifyParent !== false
     };
     this.store.createDispatch(child);
     this.launchExecutor(child);
@@ -41302,7 +41308,8 @@ var SupervisorCoordinator = class {
     const child = await this.continueDispatch({
       parentDispatchId: rec.dispatchId,
       conversationId: opts.conversationId || rec.conversationId,
-      reply: opts.message
+      reply: opts.message,
+      notifyParent: opts.notifyParent
     });
     return {
       ok: true,
@@ -41842,34 +41849,57 @@ var SupervisorCoordinator = class {
     }
   }
   enqueueCompletionNotification(rec) {
+    if (rec.notifyParent === false) return;
     if (!rec.conversationId || rec.conversationId === "_global") return;
     const statusText = rec.status === "completed" ? "\u5DF2\u5B8C\u6210" : rec.status === "failed" ? "\u6267\u884C\u5931\u8D25" : "\u5DF2\u4E2D\u6B62";
     const exName = rec.executor === "opencode" ? "OpenCode" : "Codex";
     const elapsedSec = rec.startedMs && rec.endedMs ? Math.max(1, Math.round((rec.endedMs - rec.startedMs) / 1e3)) : null;
     const adds = rec.diffs.reduce((a, f) => a + f.additions, 0);
     const dels = rec.diffs.reduce((a, f) => a + f.deletions, 0);
-    const diffLines = rec.diffs.length > 0 ? rec.diffs.slice(0, 20).map((f) => `- [${f.kind}] ${f.path} (+${f.additions}/-${f.deletions})`).join("\n") + (rec.diffs.length > 20 ? `
-- ... \u5176\u4F59 ${rec.diffs.length - 20} \u4E2A\u6587\u4EF6` : "") : "\uFF08\u65E0\u4EE3\u7801\u6587\u4EF6\u6539\u52A8\uFF09";
+    const diffLines = rec.diffs.length > 0 ? rec.diffs.slice(0, 30).map((f) => `- [${f.kind}] ${f.path} (+${f.additions}/-${f.deletions})`).join("\n") + (rec.diffs.length > 30 ? `
+- ... \u5176\u4F59 ${rec.diffs.length - 30} \u4E2A\u6587\u4EF6` : "") : "\uFF08\u65E0\u4EE3\u7801\u6587\u4EF6\u6539\u52A8\uFF09";
     const ctxLine = rec.contextUsage?.usedTokens ? `${rec.contextUsage.usedTokens}${rec.contextUsage.limitTokens ? ` / ${rec.contextUsage.limitTokens}` : ""}${rec.contextUsage.percent != null ? ` (${rec.contextUsage.percent}%)` : ""}` : "\u672A\u4E0A\u62A5";
+    const tokLine = rec.tokens ? `\u8F93\u5165 ${rec.tokens.input} / \u8F93\u51FA ${rec.tokens.output}${rec.tokens.reasoning ? ` / \u601D\u8003 ${rec.tokens.reasoning}` : ""}${rec.tokens.cacheRead ? ` / \u7F13\u5B58\u547D\u4E2D ${rec.tokens.cacheRead}` : ""}` : "";
+    const actionEvents = rec.events.filter((e) => e.kind === "command" || e.kind === "tool" || e.kind === "file_change");
+    const stepSummaryLines = actionEvents.length > 0 ? actionEvents.slice(-12).map((e) => {
+      const stMark = e.status === "error" ? "\u274C" : e.status === "ok" ? "\u2705" : "\u2022";
+      const dur = typeof e.durationMs === "number" ? ` (${e.durationMs >= 1e3 ? `${(e.durationMs / 1e3).toFixed(1)}s` : `${e.durationMs}ms`})` : "";
+      const label = (e.command || e.title || e.kind).replace(/\s+/g, " ").trim().slice(0, 140);
+      const errNote = e.status === "error" && e.output ? ` \u2014 ${e.output.replace(/\s+/g, " ").trim().slice(0, 120)}` : "";
+      return `- ${stMark} ${label}${dur}${errNote}`;
+    }).join("\n") : "";
+    const promptSnippet = (rec.prompt || "").trim();
+    const promptLine = promptSnippet.length > 400 ? `${promptSnippet.slice(0, 400)}...` : promptSnippet;
     const replyBody = (rec.finalMessage || "").trim();
-    const replySnippet = replyBody.length > 4e3 ? `${replyBody.slice(0, 4e3)}
+    const replySnippet = replyBody.length > 12e3 ? `${replyBody.slice(0, 12e3)}
 ...(\u5DF2\u622A\u65AD\uFF0C\u5B8C\u6574\u5185\u5BB9\u8BF7\u67E5\u770B\u56DE\u6267\u6587\u4EF6 ${receiptFileName(rec.dispatchId)})` : replyBody || "\uFF08\u65E0\u6587\u672C\u56DE\u590D\uFF09";
     const lines = [
-      `[Agent\u76D1\u7BA1\u5668\u5B8C\u6210\u901A\u77E5] ${exName} \u4EFB\u52A1 ${rec.dispatchId} ${statusText}`,
-      `- \u6807\u9898\uFF1A${rec.title}`,
+      `[Agent\u76D1\u7BA1\u5668\u4EFB\u52A1\u5B8C\u6210\u62A5\u544A] ${exName} \u4EFB\u52A1 ${rec.dispatchId} ${statusText}`,
+      `- \u4EFB\u52A1\u6807\u9898\uFF1A${rec.title}`,
+      `- \u4EFB\u52A1\u6A21\u5F0F\uFF1A${rec.mode === "read-only" ? "\u53EA\u8BFB\u5BA1\u67E5" : "\u5199\u4EE3\u7801"} | \u6267\u884C\u5668\uFF1A${exName}${rec.opencodeAgent ? ` (${rec.opencodeAgent})` : ""}`,
       `- \u6A21\u578B\uFF1A${rec.model || "CLI\u9ED8\u8BA4"} | \u601D\u8003\u5F3A\u5EA6\uFF1A${rec.effort || "\u9ED8\u8BA4"}${elapsedSec != null ? ` | \u8017\u65F6\uFF1A${elapsedSec}s` : ""}`,
       `- \u5DE5\u4F5C\u76EE\u5F55\uFF1A${rec.workdir}\uFF08${rec.workspaceKind === "worktree" ? "\u9694\u79BB Worktree" : "\u539F\u5730\u76EE\u5F55"}\uFF09`,
-      `- \u4E0A\u4E0B\u6587\uFF1A${ctxLine}`,
+      `- \u4E0A\u4E0B\u6587\uFF1A${ctxLine}${tokLine ? ` | Token\uFF1A${tokLine}` : ""}`,
       `- \u4EE3\u7801\u53D8\u66F4\uFF1A${rec.diffs.length} \u4E2A\u6587\u4EF6\uFF08+${adds} / -${dels}\uFF09`,
       diffLines
     ];
-    if (rec.error) {
-      lines.push(`- \u5F02\u5E38\u4FE1\u606F\uFF1A${rec.error}`);
+    if (promptLine) {
+      lines.push("", "### \u6D3E\u5355\u4EFB\u52A1\u8981\u6C42", promptLine);
     }
-    lines.push("", "### \u6267\u884C\u5668\u8F93\u51FA\u8BE6\u60C5", replySnippet, "");
-    lines.push(
-      `\u8BF7\u8C03\u7528 get_task_diff(dispatch_id="${rec.dispatchId}") \u5BA1\u67E5\u4EE3\u7801\u53D8\u66F4\u5E76\u5411\u7528\u6237\u7B80\u6D01\u603B\u7ED3\u4EA4\u4ED8\u7ED3\u679C` + (rec.workspaceKind === "worktree" ? "\uFF08\u6CE8\u610F\uFF1AWorktree \u6539\u52A8\u5408\u56DE\u4E3B\u4ED3\u5E93\u524D\u987B\u5148\u5F81\u5F97\u7528\u6237\u540C\u610F\uFF09\u3002" : "\u3002")
-    );
+    if (stepSummaryLines) {
+      lines.push("", `### \u5173\u952E\u6267\u884C\u6B65\u9AA4\uFF08\u5171 ${actionEvents.length} \u6B65\uFF0C\u5C55\u793A\u6700\u8FD1 ${Math.min(12, actionEvents.length)} \u6B65\uFF09`, stepSummaryLines);
+    }
+    if (rec.error) {
+      lines.push("", "### \u5F02\u5E38\u4FE1\u606F", rec.error);
+    }
+    lines.push("", "### \u6267\u884C\u5668\u8BE6\u7EC6\u8F93\u51FA", replySnippet, "");
+    if (rec.diffs.length > 0) {
+      lines.push(
+        `\u8BF7\u8C03\u7528 get_task_diff(dispatch_id="${rec.dispatchId}") \u5BA1\u67E5\u4EE3\u7801\u53D8\u66F4\u5E76\u5411\u7528\u6237\u6C47\u603B\u4EA4\u4ED8\u7ED3\u679C` + (rec.workspaceKind === "worktree" ? "\uFF08\u6CE8\u610F\uFF1AWorktree \u6539\u52A8\u5408\u56DE\u4E3B\u4ED3\u5E93\u524D\u987B\u5148\u5F81\u5F97\u7528\u6237\u540C\u610F\uFF09\u3002" : "\u3002")
+      );
+    } else {
+      lines.push("\u8BF7\u6839\u636E\u4EE5\u4E0A\u8BE6\u7EC6\u6267\u884C\u62A5\u544A\u5411\u7528\u6237\u603B\u7ED3\u4EA4\u4ED8\u7ED3\u679C\uFF08\u65E0\u4EE3\u7801\u6587\u4EF6\u6539\u52A8\uFF09\u3002");
+    }
     const kind = rec.status === "failed" ? "failed" : rec.status === "aborted" ? "aborted" : "completed";
     this.store.enqueueNotification({
       id: `done:${rec.dispatchId}:${rec.status}`,
@@ -41881,6 +41911,7 @@ var SupervisorCoordinator = class {
     this.notifySidecar();
   }
   enqueueQuestionNotification(rec, q) {
+    if (rec.notifyParent === false) return;
     if (!rec.conversationId || rec.conversationId === "_global") return;
     const exName = rec.executor === "opencode" ? "OpenCode" : "Codex";
     const opts = q.options.map((o) => `${o.label} (${o.value})`).join(" / ");
@@ -42339,7 +42370,8 @@ addTool(
       codex_approval: external_exports.enum(["inherit", "on-request", "never"]).optional().describe("Codex \u5BA1\u6279\u7B56\u7565\u3002"),
       opencode_agent: external_exports.string().optional().describe("OpenCode Agent \u540D\u79F0\uFF08\u5982 build / plan / general / explore\uFF09\u3002"),
       workspace_mode: external_exports.enum(["auto", "worktree", "in-place"]).optional().describe("Git \u5199\u4EFB\u52A1\u5DE5\u4F5C\u533A\u6A21\u5F0F\uFF1Aauto / worktree / in-place\u3002"),
-      resume_session_id: external_exports.string().optional().describe("\u53EF\u9009\uFF0C\u7EED\u8DD1\u540C\u6267\u884C\u5668\u7684\u539F\u751F\u4F1A\u8BDD ID\u3002")
+      resume_session_id: external_exports.string().optional().describe("\u53EF\u9009\uFF0C\u7EED\u8DD1\u540C\u6267\u884C\u5668\u7684\u539F\u751F\u4F1A\u8BDD ID\u3002"),
+      notify_parent: external_exports.boolean().optional().describe("\u4EFB\u52A1\u5B8C\u6210\u540E\u662F\u5426\u81EA\u52A8\u63A8\u9001\u8BE6\u7EC6\u62A5\u544A\u5230 Antigravity \u4E3B\u5BF9\u8BDD\uFF08\u9ED8\u8BA4 true\uFF1B\u4FA7\u8FB9\u680F\u7528\u6237\u624B\u52A8\u5355\u72EC\u5BF9\u8BDD\u65F6\u4F20 false\uFF09\u3002")
     },
     meta: PANE_META,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
@@ -42363,7 +42395,8 @@ addTool(
           codexApproval: args.codex_approval,
           opencodeAgent: args.opencode_agent,
           workspaceMode: args.workspace_mode,
-          resumeSessionId: args.resume_session_id
+          resumeSessionId: args.resume_session_id,
+          notifyParent: args.notify_parent
         });
         const snap2 = await coordinator.buildSnapshot({
           conversationId: cid,
@@ -42402,7 +42435,8 @@ addTool(
       model: external_exports.string().optional().describe("\u53EF\u9009\uFF0C\u672C\u6B21\u7EED\u8DD1\u5207\u6362\u7684\u65B0\u6A21\u578B ID\u3002"),
       effort: external_exports.string().optional().describe("\u53EF\u9009\uFF0C\u672C\u6B21\u7EED\u8DD1\u4F7F\u7528\u7684\u601D\u8003\u5F3A\u5EA6\u3002"),
       codex_speed: external_exports.enum(["inherit", "standard", "fast"]).optional().describe("\u53EF\u9009\uFF0CCodex \u901F\u5EA6\u8986\u76D6\u3002"),
-      opencode_agent: external_exports.string().optional().describe("\u53EF\u9009\uFF0COpenCode Agent \u5207\u6362\u3002")
+      opencode_agent: external_exports.string().optional().describe("\u53EF\u9009\uFF0COpenCode Agent \u5207\u6362\u3002"),
+      notify_parent: external_exports.boolean().optional().describe("\u7EED\u8DD1\u5B8C\u6210\u540E\u662F\u5426\u901A\u77E5 Antigravity \u4E3B\u5BF9\u8BDD\uFF08\u9ED8\u8BA4 true\uFF1B\u4FA7\u8FB9\u680F\u7528\u6237\u624B\u52A8\u5BF9\u8BDD\u65F6\u4F20 false\uFF09\u3002")
     },
     meta: MODEL_AND_APP_META
   },
@@ -42416,7 +42450,8 @@ addTool(
         model: args.model,
         effort: args.effort,
         codexSpeed: args.codex_speed,
-        opencodeAgent: args.opencode_agent
+        opencodeAgent: args.opencode_agent,
+        notifyParent: args.notify_parent
       });
       return okResult(receipt.message, { receipt });
     } catch (err) {
@@ -42434,7 +42469,8 @@ addTool(
       message: external_exports.string().describe("\u8981\u9001\u8FBE\u7684\u8865\u5145\u6307\u4EE4\u6216\u7EA0\u504F\u5185\u5BB9\u3002"),
       conversation_id: external_exports.string().optional().describe("\u5F53\u524D Antigravity \u5BF9\u8BDD ID\u3002"),
       delivery_mode: external_exports.enum(["steer", "queue"]).optional().describe("\u6295\u9012\u65B9\u5F0F\uFF1Asteer\uFF08\u7ACB\u523B\u63D2\u961F\uFF09\u6216 queue\uFF08\u5F53\u524D\u6B65\u9AA4\u7ED3\u675F\u540E\u6392\u961F\u6267\u884C\uFF0COpenCode \u539F\u751F\u652F\u6301\uFF09\u3002"),
-      fallback: external_exports.enum(["continue", "fail"]).optional().describe("\u4EFB\u52A1\u5DF2\u7ED3\u675F\u65F6\u7684\u7B56\u7565\uFF1Acontinue\uFF08\u81EA\u52A8\u7EED\u8DD1\uFF09\u6216 fail\uFF08\u62A5\u9519\uFF09\u3002")
+      fallback: external_exports.enum(["continue", "fail"]).optional().describe("\u4EFB\u52A1\u5DF2\u7ED3\u675F\u65F6\u7684\u7B56\u7565\uFF1Acontinue\uFF08\u81EA\u52A8\u7EED\u8DD1\uFF09\u6216 fail\uFF08\u62A5\u9519\uFF09\u3002"),
+      notify_parent: external_exports.boolean().optional().describe("\u82E5\u89E6\u53D1\u81EA\u52A8\u7EED\u8DD1\uFF0C\u5B8C\u6210\u540E\u662F\u5426\u901A\u77E5 Antigravity \u4E3B\u5BF9\u8BDD\uFF08\u9ED8\u8BA4 true\uFF1B\u4FA7\u8FB9\u680F\u624B\u52A8\u8F93\u5165\u65F6\u4F20 false\uFF09\u3002")
     },
     meta: MODEL_AND_APP_META
   },
@@ -42445,7 +42481,8 @@ addTool(
         conversationId: args.conversation_id || "",
         message: args.message,
         deliveryMode: args.delivery_mode,
-        fallback: args.fallback || "continue"
+        fallback: args.fallback || "continue",
+        notifyParent: args.notify_parent
       });
       return okResult(res.message, res);
     } catch (err) {

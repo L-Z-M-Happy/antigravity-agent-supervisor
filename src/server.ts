@@ -156,6 +156,7 @@ addTool(
       opencode_agent: z.string().optional().describe('OpenCode Agent 名称（如 build / plan / general / explore）。'),
       workspace_mode: z.enum(['auto', 'worktree', 'in-place']).optional().describe('Git 写任务工作区模式：auto / worktree / in-place。'),
       resume_session_id: z.string().optional().describe('可选，续跑同执行器的原生会话 ID。'),
+      notify_parent: z.boolean().optional().describe('任务完成后是否自动推送详细报告到 Antigravity 主对话（默认 true；侧边栏用户手动单独对话时传 false）。'),
     },
     meta: PANE_META,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -180,6 +181,7 @@ addTool(
           opencodeAgent: args.opencode_agent,
           workspaceMode: args.workspace_mode as WorkspaceMode | undefined,
           resumeSessionId: args.resume_session_id,
+          notifyParent: args.notify_parent,
         });
         const snap = await coordinator.buildSnapshot({
           conversationId: cid,
@@ -223,6 +225,7 @@ addTool(
       effort: z.string().optional().describe('可选，本次续跑使用的思考强度。'),
       codex_speed: z.enum(['inherit', 'standard', 'fast']).optional().describe('可选，Codex 速度覆盖。'),
       opencode_agent: z.string().optional().describe('可选，OpenCode Agent 切换。'),
+      notify_parent: z.boolean().optional().describe('续跑完成后是否通知 Antigravity 主对话（默认 true；侧边栏用户手动对话时传 false）。'),
     },
     meta: MODEL_AND_APP_META,
   },
@@ -237,6 +240,7 @@ addTool(
         effort: args.effort,
         codexSpeed: args.codex_speed as CodexSpeed | undefined,
         opencodeAgent: args.opencode_agent,
+        notifyParent: args.notify_parent,
       });
       return okResult(receipt.message, { receipt });
     } catch (err) {
@@ -257,6 +261,7 @@ addTool(
       conversation_id: z.string().optional().describe('当前 Antigravity 对话 ID。'),
       delivery_mode: z.enum(['steer', 'queue']).optional().describe('投递方式：steer（立刻插队）或 queue（当前步骤结束后排队执行，OpenCode 原生支持）。'),
       fallback: z.enum(['continue', 'fail']).optional().describe('任务已结束时的策略：continue（自动续跑）或 fail（报错）。'),
+      notify_parent: z.boolean().optional().describe('若触发自动续跑，完成后是否通知 Antigravity 主对话（默认 true；侧边栏手动输入时传 false）。'),
     },
     meta: MODEL_AND_APP_META,
   },
@@ -268,6 +273,7 @@ addTool(
         message: args.message,
         deliveryMode: args.delivery_mode,
         fallback: args.fallback || 'continue',
+        notifyParent: args.notify_parent,
       });
       return okResult(res.message, res);
     } catch (err) {

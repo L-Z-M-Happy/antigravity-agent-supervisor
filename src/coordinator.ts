@@ -46,6 +46,7 @@ export interface SubmitDispatchInput {
   workspaceMode?: WorkspaceMode;
   resumeSessionId?: string;
   parentDispatchId?: string;
+  notifyParent?: boolean;
 }
 
 export interface DispatchReceipt {
@@ -339,6 +340,7 @@ export class SupervisorCoordinator {
       endedMs: null,
       updatedMs: now,
       revision: 1,
+      notifyParent: input.notifyParent !== false,
     };
 
     if (!executor) {
@@ -500,6 +502,7 @@ export class SupervisorCoordinator {
     effort?: string;
     codexSpeed?: CodexSpeed;
     opencodeAgent?: string;
+    notifyParent?: boolean;
   }): Promise<DispatchReceipt> {
     const parent = this.store.findLatestInLineage(opts.parentDispatchId);
     if (!parent) {
@@ -583,6 +586,7 @@ export class SupervisorCoordinator {
       endedMs: null,
       updatedMs: now,
       revision: 1,
+      notifyParent: opts.notifyParent !== false,
     };
 
     this.store.createDispatch(child);
@@ -618,6 +622,7 @@ export class SupervisorCoordinator {
     message: string;
     deliveryMode?: 'steer' | 'queue';
     fallback?: 'continue' | 'fail';
+    notifyParent?: boolean;
   }): Promise<{ ok: boolean; mode: 'steer' | 'queue' | 'continued'; childDispatchId?: string; message: string }> {
     const rec = this.store.getDispatch(opts.dispatchId);
     if (!rec) throw new Error(`找不到派单：${opts.dispatchId}`);
@@ -659,6 +664,7 @@ export class SupervisorCoordinator {
       parentDispatchId: rec.dispatchId,
       conversationId: opts.conversationId || rec.conversationId,
       reply: opts.message,
+      notifyParent: opts.notifyParent,
     });
     return {
       ok: true,
@@ -1329,6 +1335,8 @@ export class SupervisorCoordinator {
   }
 
   private enqueueCompletionNotification(rec: DispatchRecord): void {
+    // Only notify Antigravity when Antigravity itself delegated the task (never interrupt for direct user-to-agent chats)
+    if (rec.notifyParent === false) return;
     if (!rec.conversationId || rec.conversationId === '_global') return;
     const statusText = rec.status === 'completed' ? '已完成' : rec.status === 'failed' ? '执行失败' : '已中止';
     const exName = rec.executor === 'opencode' ? 'OpenCode' : 'Codex';
@@ -1339,36 +1347,71 @@ export class SupervisorCoordinator {
     const diffLines =
       rec.diffs.length > 0
         ? rec.diffs
-            .slice(0, 20)
+            .slice(0, 30)
             .map((f) => `- [${f.kind}] ${f.path} (+${f.additions}/-${f.deletions})`)
-            .join('\n') + (rec.diffs.length > 20 ? `\n- ... 其余 ${rec.diffs.length - 20} 个文件` : '')
+            .join('\n') + (rec.diffs.length > 30 ? `\n- ... 其余 ${rec.diffs.length - 30} 个文件` : '')
         : '（无代码文件改动）';
     const ctxLine = rec.contextUsage?.usedTokens
       ? `${rec.contextUsage.usedTokens}${rec.contextUsage.limitTokens ? ` / ${rec.contextUsage.limitTokens}` : ''}${rec.contextUsage.percent != null ? ` (${rec.contextUsage.percent}%)` : ''}`
       : '未上报';
+    const tokLine = rec.tokens
+      ? `输入 ${rec.tokens.input} / 输出 ${rec.tokens.output}${rec.tokens.reasoning ? ` / 思考 ${rec.tokens.reasoning}` : ''}${rec.tokens.cacheRead ? ` / 缓存命中 ${rec.tokens.cacheRead}` : ''}`
+      : '';
+
+    const actionEvents = rec.events.filter((e) => e.kind === 'command' || e.kind === 'tool' || e.kind === 'file_change');
+    const stepSummaryLines =
+      actionEvents.length > 0
+        ? actionEvents
+            .slice(-12)
+            .map((e) => {
+              const stMark = e.status === 'error' ? '❌' : e.status === 'ok' ? '✅' : '•';
+              const dur =
+                typeof e.durationMs === 'number'
+                  ? ` (${e.durationMs >= 1000 ? `${(e.durationMs / 1000).toFixed(1)}s` : `${e.durationMs}ms`})`
+                  : '';
+              const label = (e.command || e.title || e.kind).replace(/\s+/g, ' ').trim().slice(0, 140);
+              const errNote = e.status === 'error' && e.output ? ` — ${e.output.replace(/\s+/g, ' ').trim().slice(0, 120)}` : '';
+              return `- ${stMark} ${label}${dur}${errNote}`;
+            })
+            .join('\n')
+        : '';
+
+    const promptSnippet = (rec.prompt || '').trim();
+    const promptLine = promptSnippet.length > 400 ? `${promptSnippet.slice(0, 400)}...` : promptSnippet;
     const replyBody = (rec.finalMessage || '').trim();
     const replySnippet =
-      replyBody.length > 4000
-        ? `${replyBody.slice(0, 4000)}\n...(已截断，完整内容请查看回执文件 ${receiptFileName(rec.dispatchId)})`
+      replyBody.length > 12000
+        ? `${replyBody.slice(0, 12000)}\n...(已截断，完整内容请查看回执文件 ${receiptFileName(rec.dispatchId)})`
         : replyBody || '（无文本回复）';
 
     const lines = [
-      `[Agent监管器完成通知] ${exName} 任务 ${rec.dispatchId} ${statusText}`,
-      `- 标题：${rec.title}`,
+      `[Agent监管器任务完成报告] ${exName} 任务 ${rec.dispatchId} ${statusText}`,
+      `- 任务标题：${rec.title}`,
+      `- 任务模式：${rec.mode === 'read-only' ? '只读审查' : '写代码'} | 执行器：${exName}${rec.opencodeAgent ? ` (${rec.opencodeAgent})` : ''}`,
       `- 模型：${rec.model || 'CLI默认'} | 思考强度：${rec.effort || '默认'}${elapsedSec != null ? ` | 耗时：${elapsedSec}s` : ''}`,
       `- 工作目录：${rec.workdir}（${rec.workspaceKind === 'worktree' ? '隔离 Worktree' : '原地目录'}）`,
-      `- 上下文：${ctxLine}`,
+      `- 上下文：${ctxLine}${tokLine ? ` | Token：${tokLine}` : ''}`,
       `- 代码变更：${rec.diffs.length} 个文件（+${adds} / -${dels}）`,
       diffLines,
     ];
-    if (rec.error) {
-      lines.push(`- 异常信息：${rec.error}`);
+    if (promptLine) {
+      lines.push('', '### 派单任务要求', promptLine);
     }
-    lines.push('', '### 执行器输出详情', replySnippet, '');
-    lines.push(
-      `请调用 get_task_diff(dispatch_id="${rec.dispatchId}") 审查代码变更并向用户简洁总结交付结果` +
-        (rec.workspaceKind === 'worktree' ? '（注意：Worktree 改动合回主仓库前须先征得用户同意）。' : '。'),
-    );
+    if (stepSummaryLines) {
+      lines.push('', `### 关键执行步骤（共 ${actionEvents.length} 步，展示最近 ${Math.min(12, actionEvents.length)} 步）`, stepSummaryLines);
+    }
+    if (rec.error) {
+      lines.push('', '### 异常信息', rec.error);
+    }
+    lines.push('', '### 执行器详细输出', replySnippet, '');
+    if (rec.diffs.length > 0) {
+      lines.push(
+        `请调用 get_task_diff(dispatch_id="${rec.dispatchId}") 审查代码变更并向用户汇总交付结果` +
+          (rec.workspaceKind === 'worktree' ? '（注意：Worktree 改动合回主仓库前须先征得用户同意）。' : '。'),
+      );
+    } else {
+      lines.push('请根据以上详细执行报告向用户总结交付结果（无代码文件改动）。');
+    }
 
     const kind = rec.status === 'failed' ? 'failed' : rec.status === 'aborted' ? 'aborted' : 'completed';
     this.store.enqueueNotification({
@@ -1385,6 +1428,8 @@ export class SupervisorCoordinator {
     rec: DispatchRecord,
     q: { questionId: string; title: string; prompt: string; options: Array<{ label: string; value: string }> },
   ): void {
+    // Only notify Antigravity when Antigravity itself delegated the task
+    if (rec.notifyParent === false) return;
     if (!rec.conversationId || rec.conversationId === '_global') return;
     const exName = rec.executor === 'opencode' ? 'OpenCode' : 'Codex';
     const opts = q.options.map((o) => `${o.label} (${o.value})`).join(' / ');

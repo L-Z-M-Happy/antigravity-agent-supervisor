@@ -279,6 +279,7 @@ export interface DispatchRecord {
   endedMs: number | null;
   updatedMs: number;
   revision: number;
+  notifyParent?: boolean;
   external?: boolean;
 }
 
