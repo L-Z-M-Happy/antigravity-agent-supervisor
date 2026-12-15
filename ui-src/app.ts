@@ -29,6 +29,7 @@ import type {
   OpenCodeQuota,
   OpenCodeUsageStats,
   PendingQuestion,
+  PlanStep,
   QuotaWindow,
   SessionTurnMessage,
   SupervisorSnapshot,
@@ -1233,6 +1234,374 @@ function summarizeActivity(task: DispatchRecord): { summaryText: string; liveHin
   return { summaryText, liveHint };
 }
 
+interface TaskProgressInfo {
+  mode: 'plan' | 'stage';
+  pct: number;
+  displayPct: number;
+  stageKey: 'connecting' | 'thinking' | 'tooling' | 'writing' | 'compacting' | 'waiting' | 'plan' | 'done';
+  stageText: string;
+  metricText: string;
+  completedSteps: number;
+  totalSteps: number;
+  activeSteps: PlanStep[];
+}
+
+function computeTaskProgress(task: DispatchRecord, nowMs = Date.now()): TaskProgressInfo {
+  const allSteps = Array.isArray(task.planSteps) ? task.planSteps : [];
+  const activeSteps = allSteps.filter((s) => s.status !== 'cancelled');
+  const hasOpenQuestion = Boolean(
+    state?.pendingQuestions?.some((q) => q.dispatchId === task.dispatchId && q.status === 'open'),
+  );
+
+  // Priority 1: Real Plan / Todo checklist reported by Codex (update_plan) or OpenCode (todowrite / checklist)
+  if (activeSteps.length > 0) {
+    const total = activeSteps.length;
+    const completed = activeSteps.filter((s) => s.status === 'completed').length;
+    const inProg = activeSteps.find((s) => s.status === 'in_progress');
+    const nextPending = activeSteps.find((s) => s.status === 'pending');
+    const rawPct = Math.round((completed / total) * 100);
+
+    if (task.status === 'running') {
+      if (hasOpenQuestion) {
+        return {
+          mode: 'plan',
+          pct: Math.max(8, rawPct),
+          displayPct: rawPct,
+          stageKey: 'waiting',
+          stageText: '等待你的审批 / 回复…',
+          metricText: `${completed}/${total} · ${rawPct}%`,
+          completedSteps: completed,
+          totalSteps: total,
+          activeSteps,
+        };
+      }
+      if (completed >= total) {
+        return {
+          mode: 'plan',
+          pct: 100,
+          displayPct: 100,
+          stageKey: 'writing',
+          stageText: task.finalMessage ? '计划步骤已完成，正在输出总结…' : '计划步骤已完成，正在收尾…',
+          metricText: `${completed}/${total} · 100%`,
+          completedSteps: completed,
+          totalSteps: total,
+          activeSteps,
+        };
+      }
+      const focusStep = inProg?.step || nextPending?.step || '';
+      const stageText = focusStep
+        ? inProg
+          ? `进行中：${focusStep}`
+          : `下一步：${focusStep}`
+        : '按执行计划推进中…';
+      return {
+        mode: 'plan',
+        pct: rawPct === 0 ? 8 : Math.min(98, rawPct),
+        displayPct: rawPct,
+        stageKey: 'plan',
+        stageText,
+        metricText: `${completed}/${total} · ${rawPct}%`,
+        completedSteps: completed,
+        totalSteps: total,
+        activeSteps,
+      };
+    }
+
+    const terminalPct = task.status === 'completed' && completed === total ? 100 : rawPct;
+    return {
+      mode: 'plan',
+      pct: terminalPct,
+      displayPct: terminalPct,
+      stageKey: 'done',
+      stageText: task.status === 'completed' ? `计划已完成（${completed}/${total} 步）` : `已执行 ${completed}/${total} 步`,
+      metricText: `${completed}/${total} · ${terminalPct}%`,
+      completedSteps: completed,
+      totalSteps: total,
+      activeSteps,
+    };
+  }
+
+  // Priority 2: Real execution-stage progress for simple chats without a plan checklist
+  const elapsed = task.startedMs ? Math.max(0, (task.endedMs || nowMs) - task.startedMs) : 0;
+  if (task.status !== 'running') {
+    const terminalPct = task.status === 'completed' ? 100 : 0;
+    return {
+      mode: 'stage',
+      pct: terminalPct,
+      displayPct: terminalPct,
+      stageKey: 'done',
+      stageText: '',
+      metricText: '',
+      completedSteps: 0,
+      totalSteps: 0,
+      activeSteps: [],
+    };
+  }
+
+  const actionEvents = task.events.filter(
+    (e) => e.kind === 'command' || e.kind === 'tool' || e.kind === 'file_change',
+  );
+  const doneActions = actionEvents.filter((e) => e.status === 'ok' || e.status === 'error').length;
+  const runningAction = [...actionEvents].reverse().find((e) => e.status === 'running');
+  const reasoningEvents = task.events.filter((e) => e.kind === 'reasoning');
+  const runningReasoning = reasoningEvents.some((e) => e.status === 'running');
+  const totalReasoningChars = reasoningEvents.reduce((acc, e) => acc + (e.text?.length || 0), 0);
+
+  if (hasOpenQuestion) {
+    const pct = Math.max(35, Math.min(80, 45 + doneActions * 8));
+    return {
+      mode: 'stage',
+      pct,
+      displayPct: pct,
+      stageKey: 'waiting',
+      stageText: '等待你的审批 / 回复…',
+      metricText: `等待确认 · ${pct}%`,
+      completedSteps: 0,
+      totalSteps: 0,
+      activeSteps: [],
+    };
+  }
+
+  if (task.compactingState === 'running') {
+    return {
+      mode: 'stage',
+      pct: 50,
+      displayPct: 50,
+      stageKey: 'compacting',
+      stageText: '正在压缩上下文…',
+      metricText: '压缩中 · 50%',
+      completedSteps: 0,
+      totalSteps: 0,
+      activeSteps: [],
+    };
+  }
+
+  if (runningAction) {
+    const rawHint = (runningAction.command || runningAction.title || '').replace(/\s+/g, ' ').trim();
+    const hint = rawHint.length > 42 ? `${rawHint.slice(0, 42)}…` : rawHint;
+    const pct = Math.min(
+      82,
+      46 + Math.round((1 - Math.exp(-(doneActions * 0.7 + actionEvents.length * 0.25) / 2.2)) * 36),
+    );
+    const stageText =
+      runningAction.kind === 'file_change'
+        ? `正在修改文件${hint ? ` · ${hint}` : '…'}`
+        : runningAction.kind === 'command'
+          ? `正在执行命令${hint ? ` · ${hint}` : '…'}`
+          : `正在调用工具${hint ? ` · ${hint}` : '…'}`;
+    return {
+      mode: 'stage',
+      pct,
+      displayPct: pct,
+      stageKey: 'tooling',
+      stageText,
+      metricText: `工具执行 (${doneActions}/${actionEvents.length}) · ${pct}%`,
+      completedSteps: 0,
+      totalSteps: 0,
+      activeSteps: [],
+    };
+  }
+
+  if (task.finalMessage && task.finalMessage.length > 0) {
+    const pct = Math.min(96, 82 + Math.round((1 - Math.exp(-task.finalMessage.length / 500)) * 14));
+    return {
+      mode: 'stage',
+      pct,
+      displayPct: pct,
+      stageKey: 'writing',
+      stageText: '正在输出回复…',
+      metricText: `输出回复 · ${pct}%`,
+      completedSteps: 0,
+      totalSteps: 0,
+      activeSteps: [],
+    };
+  }
+
+  if (actionEvents.length > 0) {
+    const pct = Math.min(80, 50 + Math.round((1 - Math.exp(-doneActions / 2.5)) * 30));
+    return {
+      mode: 'stage',
+      pct,
+      displayPct: pct,
+      stageKey: 'tooling',
+      stageText: runningReasoning
+        ? `分析执行结果中（已完成 ${doneActions} 步）…`
+        : `处理工具结果（已完成 ${doneActions} 步）…`,
+      metricText: `已执行 ${doneActions} 步 · ${pct}%`,
+      completedSteps: 0,
+      totalSteps: 0,
+      activeSteps: [],
+    };
+  }
+
+  if (reasoningEvents.length > 0) {
+    const boost = Math.round((1 - Math.exp(-(totalReasoningChars / 450 + elapsed / 12_000))) * 22);
+    const pct = Math.min(54, 30 + boost);
+    return {
+      mode: 'stage',
+      pct,
+      displayPct: pct,
+      stageKey: 'thinking',
+      stageText: '正在思考分析…',
+      metricText: `思考中 · ${pct}%`,
+      completedSteps: 0,
+      totalSteps: 0,
+      activeSteps: [],
+    };
+  }
+
+  if (task.nativeSessionId) {
+    const pct = Math.min(28, 18 + Math.round((1 - Math.exp(-elapsed / 6000)) * 10));
+    return {
+      mode: 'stage',
+      pct,
+      displayPct: pct,
+      stageKey: 'connecting',
+      stageText: '已发送指令，等待模型响应…',
+      metricText: `等待响应 · ${pct}%`,
+      completedSteps: 0,
+      totalSteps: 0,
+      activeSteps: [],
+    };
+  }
+
+  const pct = Math.min(18, 10 + Math.round((1 - Math.exp(-elapsed / 4000)) * 8));
+  return {
+    mode: 'stage',
+    pct,
+    displayPct: pct,
+    stageKey: 'connecting',
+    stageText: '正在连接执行器…',
+    metricText: `连接中 · ${pct}%`,
+    completedSteps: 0,
+    totalSteps: 0,
+    activeSteps: [],
+  };
+}
+
+function renderPlanChecklistItems(steps: PlanStep[]): string {
+  return steps
+    .map((s) => {
+      const cls =
+        s.status === 'completed'
+          ? 'is-completed'
+          : s.status === 'in_progress'
+            ? 'is-in-progress'
+            : s.status === 'cancelled'
+              ? 'is-cancelled'
+              : 'is-pending';
+      const ico =
+        s.status === 'completed'
+          ? '✓'
+          : s.status === 'in_progress'
+            ? '<span class="dot pulse"></span>'
+            : s.status === 'cancelled'
+              ? '–'
+              : '○';
+      return `<div class="plan-item ${cls}"><span class="plan-item-ico">${ico}</span><span class="plan-item-text">${esc(s.step)}</span></div>`;
+    })
+    .join('');
+}
+
+function renderPlanFoldInner(task: DispatchRecord, info: TaskProgressInfo): string {
+  const allSteps = Array.isArray(task.planSteps) ? task.planSteps : [];
+  if (!info.activeSteps.length) return '';
+  const planKey = `plan-${task.dispatchId}`;
+  const isOpen = userOpenKeys.has(planKey) ? 'open' : '';
+  return `<details class="plan-fold" data-step-key="${esc(planKey)}" ${isOpen}>
+    <summary>
+      <svg class="plan-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 4 4 4-4 4"/></svg>
+      <span id="live-plan-summary">执行计划清单（${info.completedSteps}/${info.totalSteps}）</span>
+    </summary>
+    <div class="plan-list" id="live-plan-list">${renderPlanChecklistItems(allSteps)}</div>
+  </details>`;
+}
+
+function renderTaskProgress(task: DispatchRecord, nowMs = Date.now()): string {
+  const info = computeTaskProgress(task, nowMs);
+  const showBar = task.status === 'running' || info.mode === 'plan';
+  if (!showBar) return '';
+  const isRunning = task.status === 'running';
+  const fillCls =
+    info.stageKey === 'waiting'
+      ? 'progress-fill waiting'
+      : isRunning
+        ? 'progress-fill running'
+        : 'progress-fill completed';
+  const dotCls = `progress-stage-dot stage-${info.stageKey}${isRunning ? ' is-pulse' : ''}`;
+  return `<div class="progress-block">
+    <div class="progress-head">
+      <span class="progress-stage">
+        <span class="${dotCls}" id="live-progress-dot"></span>
+        <span class="progress-stage-text" id="live-progress-stage" title="${esc(info.stageText)}">${esc(info.stageText)}</span>
+      </span>
+      <span class="progress-metric" id="live-progress-metric">${esc(info.metricText)}</span>
+    </div>
+    <div class="progress-rail">
+      <div class="${fillCls}" id="live-progress-fill" style="width:${info.pct}%"></div>
+    </div>
+    <div id="live-plan-fold-host">${renderPlanFoldInner(task, info)}</div>
+  </div>`;
+}
+
+function patchLiveProgressDom(task: DispatchRecord): void {
+  const host = document.getElementById('live-progress-host');
+  if (!host) return;
+  const info = computeTaskProgress(task, Date.now());
+  const showBar = task.status === 'running' || info.mode === 'plan';
+  if (!showBar) {
+    if (host.innerHTML) host.innerHTML = '';
+    return;
+  }
+  const fillEl = document.getElementById('live-progress-fill');
+  const stageEl = document.getElementById('live-progress-stage');
+  const metricEl = document.getElementById('live-progress-metric');
+  const dotEl = document.getElementById('live-progress-dot');
+  const planHost = document.getElementById('live-plan-fold-host');
+  if (!fillEl || !stageEl || !metricEl || !dotEl || !planHost) {
+    host.innerHTML = renderTaskProgress(task, Date.now());
+    return;
+  }
+
+  const isRunning = task.status === 'running';
+  const nextFillCls =
+    info.stageKey === 'waiting'
+      ? 'progress-fill waiting'
+      : isRunning
+        ? 'progress-fill running'
+        : 'progress-fill completed';
+  if (fillEl.className !== nextFillCls) fillEl.className = nextFillCls;
+  const nextW = `${info.pct}%`;
+  if (fillEl.style.width !== nextW) fillEl.style.width = nextW;
+
+  const nextDotCls = `progress-stage-dot stage-${info.stageKey}${isRunning ? ' is-pulse' : ''}`;
+  if (dotEl.className !== nextDotCls) dotEl.className = nextDotCls;
+
+  if (stageEl.textContent !== info.stageText) {
+    stageEl.textContent = info.stageText;
+    stageEl.setAttribute('title', info.stageText);
+  }
+  if (metricEl.textContent !== info.metricText) {
+    metricEl.textContent = info.metricText;
+  }
+
+  if (info.activeSteps.length > 0) {
+    const planListEl = document.getElementById('live-plan-list');
+    const planSumEl = document.getElementById('live-plan-summary');
+    const allSteps = Array.isArray(task.planSteps) ? task.planSteps : [];
+    if (planListEl && planSumEl) {
+      const nextSum = `执行计划清单（${info.completedSteps}/${info.totalSteps}）`;
+      if (planSumEl.textContent !== nextSum) planSumEl.textContent = nextSum;
+      const nextListHtml = renderPlanChecklistItems(allSteps);
+      if (planListEl.innerHTML !== nextListHtml) planListEl.innerHTML = nextListHtml;
+    } else {
+      planHost.innerHTML = renderPlanFoldInner(task, info);
+    }
+  } else if (planHost.innerHTML) {
+    planHost.innerHTML = '';
+  }
+}
+
 function renderActivityFold(task: DispatchRecord): string {
   if (!task.events.length) return '<div id="live-activity-host"></div>';
   const { summaryText, liveHint } = summarizeActivity(task);
@@ -1360,12 +1729,6 @@ function renderTasksTab(container: HTMLElement): void {
 
   const st = statusLabel(task.status);
   const elapsed = task.startedMs ? (task.endedMs || nowMs) - task.startedMs : 0;
-  const progressPct =
-    task.status === 'completed' || task.status === 'failed' || task.status === 'aborted'
-      ? 100
-      : task.status === 'running'
-        ? Math.min(94, Math.max(12, Math.round(15 + (1 - Math.exp(-elapsed / 45_000)) * 79)))
-        : 6;
 
   const metaParts: string[] = [
     task.executor === 'opencode' ? `OpenCode${task.opencodeAgent ? ` (${task.opencodeAgent})` : ''}` : 'Codex',
@@ -1397,7 +1760,7 @@ function renderTasksTab(container: HTMLElement): void {
             : ''
       }
     </div>
-    ${task.status === 'running' ? `<div class="progress-rail"><div class="progress-fill running" style="width:${progressPct}%"></div></div>` : ''}
+    <div id="live-progress-host">${renderTaskProgress(task, nowMs)}</div>
     ${renderContextMeter(task)}
     <div class="action-row">
       ${task.diffs.length > 0 ? `<button type="button" class="btn sm primary" data-jump-diff="1">查看 Diff (${task.diffs.length})</button>` : ''}
@@ -1547,6 +1910,9 @@ function patchLiveTaskDom(task: DispatchRecord): boolean {
   if (!actHost || !replyHost) return false;
   const scroller = $('#pane-main');
   const wasNearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 90;
+
+  // 0. In-place Progress Bar & Real Plan Checklist update (zero flicker)
+  patchLiveProgressDom(task);
 
   // 1. In-place Activity Fold & Steps update
   if (task.events.length > 0) {
@@ -2165,6 +2531,9 @@ async function tickStream(): Promise<void> {
       revision: number;
       status: DispatchRecord['status'] | 'missing';
       events?: DispatchRecord['events'];
+      planSteps?: DispatchRecord['planSteps'];
+      planExplanation?: string;
+      nativeSessionId?: string;
       finalMessage?: string;
       diffs?: DiffFile[];
       contextUsage?: DispatchRecord['contextUsage'];
@@ -2184,6 +2553,9 @@ async function tickStream(): Promise<void> {
       const prevStatus = liveTask.status;
       liveTask.revision = d.revision;
       if (d.events) liveTask.events = d.events;
+      if (Array.isArray(d.planSteps)) liveTask.planSteps = d.planSteps;
+      if (typeof d.planExplanation === 'string') liveTask.planExplanation = d.planExplanation;
+      if (typeof d.nativeSessionId === 'string' && d.nativeSessionId) liveTask.nativeSessionId = d.nativeSessionId;
       if (typeof d.finalMessage === 'string') liveTask.finalMessage = d.finalMessage;
       if (d.diffs) liveTask.diffs = d.diffs;
       if (d.contextUsage !== undefined) liveTask.contextUsage = d.contextUsage;
@@ -3262,13 +3634,19 @@ function wireEvents(): void {
     }
   });
 
-  // Live 1s ticker for running task elapsed timer
+  // Live 1s ticker for running task elapsed timer & smooth stage progress
   window.setInterval(() => {
     if (document.hidden) return;
     document.querySelectorAll<HTMLElement>('[data-live-timer]').forEach((el) => {
       const startMs = Number(el.dataset.liveTimer || 0);
       if (startMs > 0) el.textContent = `⏱ ${fmtDuration(Date.now() - startMs)}`;
     });
+    if (activeTab === 'tasks' && state) {
+      const curTask = getSelectedTask();
+      if (curTask && curTask.status === 'running' && curTask.dispatchId === renderedTaskId) {
+        patchLiveProgressDom(curTask);
+      }
+    }
   }, 1000);
 }
 

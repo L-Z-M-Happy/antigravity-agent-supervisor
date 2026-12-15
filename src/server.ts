@@ -363,6 +363,7 @@ addTool(
         workspace_kind: rec.workspaceKind,
         native_session_id: rec.nativeSessionId,
         events_count: rec.events.length,
+        plan_steps: rec.planSteps || [],
         recent_events: rec.events.slice(-6).map((e) => ({ kind: e.kind, title: e.title, status: e.status })),
         diff_files: rec.diffs.map((d) => ({ path: d.path, kind: d.kind, additions: d.additions, deletions: d.deletions })),
         context_usage: rec.contextUsage,

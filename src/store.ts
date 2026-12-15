@@ -15,6 +15,7 @@ import type {
   GlobalDefaults,
   ModelPolicy,
   PendingQuestion,
+  PlanStep,
   TaskMode,
   TaskStatus,
   TimelineEvent,
@@ -108,6 +109,7 @@ export class SupervisorStore {
         native_session_id TEXT NOT NULL DEFAULT '',
         native_turn_id TEXT NOT NULL DEFAULT '',
         events_json TEXT NOT NULL DEFAULT '[]',
+        plan_json TEXT NOT NULL DEFAULT '[]',
         diffs_json TEXT NOT NULL DEFAULT '[]',
         context_json TEXT NOT NULL DEFAULT 'null',
         tokens_json TEXT NOT NULL DEFAULT 'null',
@@ -189,6 +191,7 @@ export class SupervisorStore {
     safeAlter('ALTER TABLE notifications ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0');
     safeAlter("ALTER TABLE notifications ADD COLUMN last_error TEXT NOT NULL DEFAULT ''");
     safeAlter('ALTER TABLE dispatches ADD COLUMN notify_parent INTEGER NOT NULL DEFAULT 1');
+    safeAlter("ALTER TABLE dispatches ADD COLUMN plan_json TEXT NOT NULL DEFAULT '[]'");
 
     const row = this.db.prepare('SELECT id FROM global_defaults WHERE id = 1').get();
     if (!row) {
@@ -288,6 +291,7 @@ export class SupervisorStore {
       nativeSessionId: String(row.native_session_id || ''),
       nativeTurnId: String(row.native_turn_id || ''),
       events: safeJson<TimelineEvent[]>(row.events_json, []),
+      planSteps: safeJson<PlanStep[]>(row.plan_json, []),
       diffs: safeJson<DiffFile[]>(row.diffs_json, []),
       contextUsage: safeJson<ContextUsage | null>(row.context_json, null),
       tokens: safeJson<TokenUsage | null>(row.tokens_json, null),
@@ -312,7 +316,7 @@ export class SupervisorStore {
           prompt, title, source_cwd, workdir, workspace_kind, workspace_mode_requested,
           base_commit, model, effort, codex_speed, codex_sandbox, codex_approval,
           opencode_agent, native_session_id, native_turn_id,
-          events_json, diffs_json, context_json, tokens_json,
+          events_json, plan_json, diffs_json, context_json, tokens_json,
           final_message, error, compacting_state, compacting_error,
           created_ms, started_ms, ended_ms, updated_ms, revision, notify_parent
         ) VALUES (
@@ -320,7 +324,7 @@ export class SupervisorStore {
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?,
-          ?, ?, ?, ?,
+          ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?
         )`,
@@ -348,6 +352,7 @@ export class SupervisorStore {
         rec.nativeSessionId,
         rec.nativeTurnId,
         JSON.stringify(rec.events),
+        JSON.stringify(rec.planSteps || []),
         JSON.stringify(rec.diffs),
         JSON.stringify(rec.contextUsage),
         JSON.stringify(rec.tokens),
@@ -394,7 +399,7 @@ export class SupervisorStore {
           executor = ?, status = ?, workdir = ?, workspace_kind = ?, base_commit = ?,
           model = ?, effort = ?, codex_speed = ?, codex_sandbox = ?, codex_approval = ?,
           opencode_agent = ?, native_session_id = ?, native_turn_id = ?,
-          events_json = ?, diffs_json = ?, context_json = ?, tokens_json = ?,
+          events_json = ?, plan_json = ?, diffs_json = ?, context_json = ?, tokens_json = ?,
           final_message = ?, error = ?, compacting_state = ?, compacting_error = ?,
           started_ms = ?, ended_ms = ?, updated_ms = ?, revision = ?
         WHERE dispatch_id = ?`,
@@ -414,6 +419,7 @@ export class SupervisorStore {
         current.nativeSessionId,
         current.nativeTurnId,
         JSON.stringify(current.events),
+        JSON.stringify(current.planSteps || []),
         JSON.stringify(current.diffs),
         JSON.stringify(current.contextUsage),
         JSON.stringify(current.tokens),

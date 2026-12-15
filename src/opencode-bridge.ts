@@ -5,6 +5,11 @@ import path from 'node:path';
 import { execFile, execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { countPatchStats, resolveExecutable } from './workspace.js';
+import {
+  extractMarkdownPlanSteps,
+  extractPlanFromToolInput,
+  stripSupervisorPromptPrefix,
+} from './plan-utils.js';
 import type {
   ContextUsage,
   DiffFile,
@@ -15,6 +20,7 @@ import type {
   OpenCodeQuota,
   OpenCodeUsageStats,
   PendingQuestion,
+  PlanStep,
   QuestionField,
   QuotaWindow,
   SessionTurnMessage,
@@ -44,6 +50,7 @@ export interface ActiveOpenCodeTurn {
 export interface OpenCodeTurnCallbacks {
   onSessionReady: (sessionId: string) => void;
   onEvent: (event: TimelineEvent) => void;
+  onPlanUpdate?: (steps: PlanStep[], explanation?: string) => void;
   onDiffs: (diffs: DiffFile[]) => void;
   onTextDelta: (finalText: string) => void;
   onUsage: (context: ContextUsage | null, tokens: TokenUsage) => void;
@@ -1044,6 +1051,18 @@ export class OpenCodeBridge {
     let prevTimeIdle = 0;
     let priorLastAssistantId = '';
     let sawBusySincePrompt = false;
+    let hasNativePlan = false;
+    let lastPlanSig = '';
+
+    const emitPlan = (steps: PlanStep[], isNative: boolean, explanation?: string) => {
+      if (!steps.length) return;
+      if (!isNative && hasNativePlan) return;
+      if (isNative) hasNativePlan = true;
+      const sig = JSON.stringify({ steps, explanation: explanation || '' });
+      if (sig === lastPlanSig) return;
+      lastPlanSig = sig;
+      callbacks.onPlanUpdate?.(steps, explanation);
+    };
 
     const detach = () => {
       if (pollTimer) {
@@ -1099,7 +1118,13 @@ export class OpenCodeBridge {
               const parts = (lastAssistant.content as Array<Record<string, unknown>>)
                 .filter((p) => p.type === 'text' && typeof p.text === 'string')
                 .map((p) => String(p.text));
-              if (parts.length > 0) textBuf = parts.join('\n');
+              if (parts.length > 0) {
+                textBuf = parts.join('\n');
+                if (!hasNativePlan && textBuf.includes(']')) {
+                  const steps = extractMarkdownPlanSteps(textBuf);
+                  if (steps && steps.length >= 2) emitPlan(steps, false);
+                }
+              }
             }
           }
         } catch {
@@ -1124,6 +1149,10 @@ export class OpenCodeBridge {
           needsTextBreak = false;
           textBuf += delta;
           callbacks.onTextDelta(textBuf);
+          if (!hasNativePlan && textBuf.includes(']')) {
+            const steps = extractMarkdownPlanSteps(textBuf);
+            if (steps && steps.length >= 2) emitPlan(steps, false);
+          }
         }
       } else if (type === 'session.reasoning.started') {
         reasoningId = `oc-r-${Date.now().toString(36)}`;
@@ -1183,6 +1212,8 @@ export class OpenCodeBridge {
         };
         toolMap.set(callId, ev);
         callbacks.onEvent(ev);
+        const extractedPlan = extractPlanFromToolInput(rawName || name, data.input);
+        if (extractedPlan) emitPlan(extractedPlan.steps, extractedPlan.isNative);
       } else if (type === 'session.tool.progress') {
         const callId = String(data.callID || data.callId || '');
         const existing = toolMap.get(callId);
@@ -1212,6 +1243,11 @@ export class OpenCodeBridge {
         existing.durationMs = durationMs;
         if (output) existing.output = output.slice(-8000);
         callbacks.onEvent({ ...existing, ts });
+        const rawToolName = String(data.tool || data.toolName || data.name || '');
+        if (data.input !== undefined) {
+          const extractedPlan = extractPlanFromToolInput(rawToolName, data.input);
+          if (extractedPlan) emitPlan(extractedPlan.steps, extractedPlan.isNative);
+        }
         // Refresh native diffs right after a file-editing tool succeeds
         const toolName = String(data.tool || existing.title || '').toLowerCase();
         if (
@@ -1802,9 +1838,9 @@ export class OpenCodeBridge {
           // ignore
         }
         if (!text) continue;
-        // Strip internal read-only system prefix from user messages for clean display
+        // Strip internal supervisor/read-only system prefixes from user messages for clean display
         if (m.type === 'user') {
-          text = text.replace(/^\[只读审查模式：[^\]]*\]\s*/s, '').trim();
+          text = stripSupervisorPromptPrefix(text);
         }
         if (!text) continue;
         out.push({

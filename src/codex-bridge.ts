@@ -5,6 +5,11 @@ import readline from 'node:readline';
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { countPatchStats, resolveExecutable } from './workspace.js';
+import {
+  extractMarkdownPlanSteps,
+  normalizePlanSteps,
+  stripSupervisorPromptPrefix,
+} from './plan-utils.js';
 import type {
   CodexApproval,
   CodexQuota,
@@ -16,6 +21,7 @@ import type {
   ExecutorStatus,
   ModelDescriptor,
   PendingQuestion,
+  PlanStep,
   QuestionField,
   QuotaWindow,
   SessionTurnMessage,
@@ -41,6 +47,7 @@ export interface ActiveCodexTurn {
 export interface CodexTurnCallbacks {
   onSessionReady: (threadId: string, turnId: string) => void;
   onEvent: (event: TimelineEvent) => void;
+  onPlanUpdate?: (steps: PlanStep[], explanation?: string) => void;
   onDiffs: (diffs: DiffFile[]) => void;
   onTextDelta: (finalText: string) => void;
   onUsage: (context: ContextUsage, tokens: TokenUsage) => void;
@@ -491,6 +498,18 @@ export class CodexBridge {
     let compactions = 0;
     let stderrBuf = '';
     let interruptTimer: NodeJS.Timeout | null = null;
+    let hasNativePlan = false;
+    let lastPlanSig = '';
+
+    const emitPlan = (steps: PlanStep[], isNative: boolean, explanation?: string) => {
+      if (!steps.length) return;
+      if (!isNative && hasNativePlan) return;
+      if (isNative) hasNativePlan = true;
+      const sig = JSON.stringify({ steps, explanation: explanation || '' });
+      if (sig === lastPlanSig) return;
+      lastPlanSig = sig;
+      callbacks.onPlanUpdate?.(steps, explanation);
+    };
 
     child.stdin.on('error', () => {});
 
@@ -674,8 +693,21 @@ export class CodexBridge {
         return;
       }
 
+      if (kind === 'plan') {
+        const text = String(merged.text || '');
+        if (!hasNativePlan && text.includes(']')) {
+          const steps = extractMarkdownPlanSteps(text);
+          if (steps && steps.length >= 2) emitPlan(steps, false);
+        }
+        return;
+      }
+
       if (kind === 'agentMessage') {
         const text = String(merged.text || '');
+        if (!hasNativePlan && text.includes(']')) {
+          const steps = extractMarkdownPlanSteps(text);
+          if (steps && steps.length >= 2) emitPlan(steps, false);
+        }
         if (merged.phase === 'commentary') {
           callbacks.onEvent({
             id: key,
@@ -842,6 +874,14 @@ export class CodexBridge {
         const itemId = String(params.itemId || `reasoning-${Date.now()}`);
         const existing = items.get(itemId) || { id: itemId, type: 'reasoning', text: '' };
         handleItem('item/updated', { ...existing, type: 'reasoning', text: String(existing.text || '') + String(params.delta || '') });
+      } else if (method === 'turn/plan/updated') {
+        const steps = normalizePlanSteps(params.plan);
+        const explanation = typeof params.explanation === 'string' ? params.explanation : undefined;
+        if (steps.length > 0) emitPlan(steps, true, explanation);
+      } else if (method === 'item/plan/delta') {
+        const itemId = String(params.itemId || `plan-${Date.now()}`);
+        const existing = items.get(itemId) || { id: itemId, type: 'plan', text: '' };
+        handleItem('item/updated', { ...existing, type: 'plan', text: String(existing.text || '') + String(params.delta || '') });
       } else if (method === 'thread/compacted') {
         compactions += 1;
         callbacks.onCompaction('completed');
@@ -1476,7 +1516,8 @@ export class CodexBridge {
         // Codex rollout format: event_msg (user_message / agent_message) or response_item (message)
         if (obj.type === 'event_msg') {
           if (payload.type === 'user_message' && typeof payload.message === 'string' && payload.message.trim()) {
-            messages.push({ role: 'user', text: payload.message.trim(), ts: Number.isFinite(tsVal) ? tsVal : undefined });
+            const cleanUser = stripSupervisorPromptPrefix(payload.message.trim());
+            if (cleanUser) messages.push({ role: 'user', text: cleanUser, ts: Number.isFinite(tsVal) ? tsVal : undefined });
           } else if (payload.type === 'agent_message' && typeof payload.message === 'string' && payload.message.trim()) {
             messages.push({ role: 'assistant', text: payload.message.trim(), ts: Number.isFinite(tsVal) ? tsVal : undefined });
           }
@@ -1484,11 +1525,12 @@ export class CodexBridge {
           const role = payload.role === 'user' ? 'user' : payload.role === 'assistant' ? 'assistant' : null;
           if (!role) continue;
           const content = Array.isArray(payload.content) ? (payload.content as Array<Record<string, unknown>>) : [];
-          const text = content
+          let text = content
             .filter((c) => typeof c.text === 'string' && (c.type === 'input_text' || c.type === 'output_text' || c.type === 'text'))
             .map((c) => String(c.text))
             .join('\n')
             .trim();
+          if (role === 'user') text = stripSupervisorPromptPrefix(text);
           // Skip system/environment boilerplate blocks injected as user_instructions
           if (!text || text.startsWith('<environment_context>') || text.startsWith('# AGENTS.md')) continue;
           // Avoid duplicate when both event_msg and response_item exist

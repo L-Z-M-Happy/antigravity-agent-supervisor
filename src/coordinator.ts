@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { CodexBridge, type ActiveCodexTurn } from './codex-bridge.js';
 import { OpenCodeBridge, type ActiveOpenCodeTurn } from './opencode-bridge.js';
+import { buildDispatchedPrompt } from './plan-utils.js';
 import { SupervisorStore } from './store.js';
 import {
   applyWorktreeToMain,
@@ -328,6 +329,7 @@ export class SupervisorCoordinator {
       nativeSessionId: input.resumeSessionId || '',
       nativeTurnId: '',
       events: [],
+      planSteps: [],
       diffs: [],
       contextUsage: null,
       tokens: null,
@@ -574,6 +576,7 @@ export class SupervisorCoordinator {
       nativeSessionId: parent.nativeSessionId,
       nativeTurnId: '',
       events: [],
+      planSteps: [],
       diffs: parent?.diffs || [],
       contextUsage: parent?.contextUsage || null,
       tokens: null,
@@ -830,6 +833,8 @@ export class SupervisorCoordinator {
       title: `[分叉] ${rec.title}`.slice(0, 72),
       nativeSessionId: newSessionId,
       nativeTurnId: '',
+      events: [],
+      planSteps: [],
       finalMessage: `已从会话 ${rec.nativeSessionId.slice(0, 12)} 分叉出独立会话 ${newSessionId}，可在底部输入框继续发送指令。`,
       error: '',
       createdMs: now,
@@ -1237,7 +1242,14 @@ export class SupervisorCoordinator {
       scope: historyScope,
       q: query,
       focus: opts.focusDispatchId || '',
-      tasks: tasks.map((t) => [t.dispatchId, t.revision, t.status, t.diffs.length, t.events.length]),
+      tasks: tasks.map((t) => [
+        t.dispatchId,
+        t.revision,
+        t.status,
+        t.diffs.length,
+        t.events.length,
+        t.planSteps?.map((p) => p.status[0]).join('') || '',
+      ]),
       qs: pendingQuestions.map((q) => [q.questionId, q.status]),
       cx: [cxInfo.fetchedAtMs, cxInfo.quota?.updatedMs, cxInfo.models.length],
       oc: [ocInfo.fetchedAtMs, ocInfo.quota?.updatedMs, ocInfo.models.length, ocInfo.stats7d?.steps],
@@ -1391,6 +1403,11 @@ export class SupervisorCoordinator {
       `- 模型：${rec.model || 'CLI默认'} | 思考强度：${rec.effort || '默认'}${elapsedSec != null ? ` | 耗时：${elapsedSec}s` : ''}`,
       `- 工作目录：${rec.workdir}（${rec.workspaceKind === 'worktree' ? '隔离 Worktree' : '原地目录'}）`,
       `- 上下文：${ctxLine}${tokLine ? ` | Token：${tokLine}` : ''}`,
+      ...(rec.planSteps && rec.planSteps.length > 0
+        ? [
+            `- 计划进度：已完成 ${rec.planSteps.filter((s) => s.status === 'completed').length}/${rec.planSteps.filter((s) => s.status !== 'cancelled').length || rec.planSteps.length} 步`,
+          ]
+        : []),
       `- 代码变更：${rec.diffs.length} 个文件（+${adds} / -${dels}）`,
       diffLines,
     ];
@@ -1466,6 +1483,9 @@ export class SupervisorCoordinator {
     revision: number;
     status: DispatchRecord['status'] | 'missing';
     events?: TimelineEvent[];
+    planSteps?: DispatchRecord['planSteps'];
+    planExplanation?: string;
+    nativeSessionId?: string;
     finalMessage?: string;
     diffs?: DiffFile[];
     contextUsage?: DispatchRecord['contextUsage'];
@@ -1488,6 +1508,9 @@ export class SupervisorCoordinator {
       revision: rec.revision,
       status: rec.status,
       events: rec.events,
+      planSteps: rec.planSteps || [],
+      planExplanation: rec.planExplanation || '',
+      nativeSessionId: rec.nativeSessionId,
       finalMessage: rec.finalMessage,
       diffs: rec.diffs,
       contextUsage: rec.contextUsage,
@@ -1512,6 +1535,8 @@ export class SupervisorCoordinator {
         d.nativeSessionId = live.nativeSessionId;
         d.nativeTurnId = live.nativeTurnId;
         d.events = live.events;
+        d.planSteps = live.planSteps;
+        d.planExplanation = live.planExplanation;
         d.diffs = live.diffs;
         d.finalMessage = live.finalMessage;
         d.contextUsage = live.contextUsage;
@@ -1570,10 +1595,16 @@ export class SupervisorCoordinator {
     };
 
     if (rec.executor === 'codex') {
+      const dispatchedPrompt = buildDispatchedPrompt({
+        executor: 'codex',
+        prompt: rec.prompt,
+        mode: rec.mode,
+        notifyParent: rec.notifyParent,
+      });
       const handle = this.codex.startTurn(
         {
           dispatchId: did,
-          prompt: rec.prompt,
+          prompt: dispatchedPrompt,
           workdir: rec.workdir,
           mode: rec.mode,
           model: rec.model || undefined,
@@ -1599,6 +1630,16 @@ export class SupervisorCoordinator {
               did,
               (d) => {
                 this.upsertTimelineEvent(d.events, ev);
+              },
+              false,
+            );
+          },
+          onPlanUpdate: (steps, explanation) => {
+            this.mutateLive(
+              did,
+              (d) => {
+                d.planSteps = steps;
+                if (explanation !== undefined) d.planExplanation = explanation;
               },
               false,
             );
@@ -1693,10 +1734,16 @@ export class SupervisorCoordinator {
     }
 
     if (rec.executor === 'opencode') {
+      const dispatchedPrompt = buildDispatchedPrompt({
+        executor: 'opencode',
+        prompt: rec.prompt,
+        mode: rec.mode,
+        notifyParent: rec.notifyParent,
+      });
       const handle = this.opencode.startTurn(
         {
           dispatchId: did,
-          prompt: rec.prompt,
+          prompt: dispatchedPrompt,
           title: rec.title,
           workdir: rec.workdir,
           mode: rec.mode,
@@ -1720,6 +1767,16 @@ export class SupervisorCoordinator {
               did,
               (d) => {
                 this.upsertTimelineEvent(d.events, ev);
+              },
+              false,
+            );
+          },
+          onPlanUpdate: (steps, explanation) => {
+            this.mutateLive(
+              did,
+              (d) => {
+                d.planSteps = steps;
+                if (explanation !== undefined) d.planExplanation = explanation;
               },
               false,
             );

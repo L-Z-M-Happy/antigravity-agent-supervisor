@@ -37237,6 +37237,182 @@ function resolveExecutable(name, envOverride, extraPaths = []) {
   return null;
 }
 
+// src/plan-utils.ts
+var SUPERVISOR_PLAN_HINT_PREFIX = "\u3010Agent\u76D1\u7BA1\u5668\u8FDB\u5EA6\u63D0\u793A\uFF1A";
+function normalizePlanStatus(raw) {
+  if (raw === true) return "completed";
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (s === "completed" || s === "complete" || s === "done" || s === "finished" || s === "ok" || s === "x") {
+    return "completed";
+  }
+  if (s === "in_progress" || s === "inprogress" || s === "in-progress" || s === "running" || s === "active" || s === "doing" || s === "working" || s === "~" || s === ">" || s === "/") {
+    return "in_progress";
+  }
+  if (s === "cancelled" || s === "canceled" || s === "skipped" || s === "-") {
+    return "cancelled";
+  }
+  return "pending";
+}
+function cleanStepText(raw) {
+  return String(raw ?? "").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/__([^_]+)__/g, "$1").replace(/`([^`]+)`/g, "$1").replace(/\s+/g, " ").trim().slice(0, 160);
+}
+function normalizePlanSteps(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (out.length >= 20) break;
+    if (typeof item === "string") {
+      const step2 = cleanStepText(item);
+      if (step2) out.push({ step: step2, status: "pending" });
+      continue;
+    }
+    if (!item || typeof item !== "object") continue;
+    const obj = item;
+    const step = cleanStepText(
+      obj.step ?? obj.content ?? obj.title ?? obj.text ?? obj.task ?? obj.description ?? obj.label ?? ""
+    );
+    if (!step) continue;
+    const status = obj.status !== void 0 ? normalizePlanStatus(obj.status) : obj.completed === true || obj.done === true ? "completed" : obj.inProgress === true || obj.in_progress === true || obj.active === true ? "in_progress" : "pending";
+    out.push({ step, status });
+  }
+  return out;
+}
+var NATIVE_PLAN_TOOL_RE = /(?:^|[_./:-])(?:todo_?write|write_?todos?|update_?plan|plan_?write|set_?plan|todo)$/i;
+var FILE_WRITE_TOOL_RE = /(?:^|[_./:-])(?:write|edit|patch|apply_?patch|file_?write|create_?file)$/i;
+var PLAN_FILENAME_RE = /(?:^|[\\/])(?:task_?plan|plan|todo|checklist)\.md$/i;
+function isNativePlanToolName(toolName) {
+  return NATIVE_PLAN_TOOL_RE.test((toolName || "").trim());
+}
+function extractPlanFromToolInput(toolName, input2) {
+  const name = (toolName || "").trim();
+  if (!name || input2 == null) return null;
+  let parsed = input2;
+  if (typeof input2 === "string") {
+    const trimmed = input2.trim();
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        parsed = input2;
+      }
+    }
+  }
+  if (isNativePlanToolName(name)) {
+    if (Array.isArray(parsed)) {
+      const steps = normalizePlanSteps(parsed);
+      return steps.length > 0 ? { steps, isNative: true } : null;
+    }
+    if (parsed && typeof parsed === "object") {
+      const obj = parsed;
+      const candidate = obj.plan ?? obj.todos ?? obj.items ?? obj.steps ?? obj.tasks;
+      const steps = normalizePlanSteps(candidate);
+      if (steps.length > 0) return { steps, isNative: true };
+    }
+    return null;
+  }
+  if (FILE_WRITE_TOOL_RE.test(name) && parsed && typeof parsed === "object") {
+    const obj = parsed;
+    const targetPath = String(obj.path ?? obj.filePath ?? obj.file_path ?? obj.target ?? "");
+    if (PLAN_FILENAME_RE.test(targetPath)) {
+      const body = String(obj.content ?? obj.newString ?? obj.new_string ?? obj.text ?? "");
+      const steps = extractMarkdownPlanSteps(body);
+      if (steps && steps.length >= 2) return { steps, isNative: false };
+    }
+  }
+  return null;
+}
+var CHECKBOX_LINE_RE = /^\s*(?:[-*+]|\d+[.)])\s+\[([ xX~>\-\/])\]\s+(.+)$/;
+var HEADING_LINE_RE = /^\s*#{1,4}\s+\S/;
+var FENCE_LINE_RE = /^\s*(?:```|~~~)/;
+function extractMarkdownPlanSteps(text) {
+  if (!text || !text.includes("[")) return null;
+  const lines = text.split(/\r?\n/);
+  let inFence = false;
+  let current = [];
+  let latestValid = null;
+  const flush = () => {
+    if (current.length >= 2) {
+      latestValid = current.slice(0, 20);
+    }
+    current = [];
+  };
+  for (const line of lines) {
+    if (FENCE_LINE_RE.test(line)) {
+      inFence = !inFence;
+      flush();
+      continue;
+    }
+    if (inFence) continue;
+    const m = CHECKBOX_LINE_RE.exec(line);
+    if (m) {
+      const mark = m[1];
+      const step = cleanStepText(m[2]);
+      if (step) {
+        current.push({
+          step,
+          status: normalizePlanStatus(mark === " " ? "pending" : mark)
+        });
+      }
+      continue;
+    }
+    const trimmed = line.trim();
+    if (!trimmed) {
+      continue;
+    }
+    if (HEADING_LINE_RE.test(line) && current.length > 0) {
+      continue;
+    }
+    flush();
+  }
+  flush();
+  return latestValid;
+}
+var TRIVIAL_CHAT_RE = /^(?:你好|您好|嗨|哈喽|早上好|下午好|晚上好|谢谢|多谢|感谢|好的|好哒|收到|明白|了解|知道了|ok|okay|hi|hello|hey|thanks|thank you|ping|继续|嗯|哦|哈哈)[！!。.?？\s]*$/i;
+var IDENTITY_OR_ENV_RE = /^(?:请问|告诉我)?你(?:是|叫|用|用的是|在|再|知道你|目前在|现在在|当前在).{0,26}[吗嘛呢？?]?$/;
+var GENERIC_CAPABILITY_RE = /^(?:请问)?你(?:可以|能够|能|会|支持)(?:写代码|编程|改代码|看代码|干活|做什么|干什么|干嘛|使用什么|用什么).{0,10}[吗嘛呢？?]?$/;
+var ENGINEERING_INTENT_CN_RE = /写代码|编写|实现|开发|新增|添加|创建|改造|重构|优化|修复|修\s*bug|排查|调试|补全|迁移|接入|集成|封装|拆分|升级|部署|打包|写个|做一个|做个|脚本|单测|单元测试|集成测试|测试|完善|修改|改动|更新|审查|评审|巡检|检索|全面检查|全局检查|深度分析|架构|设计方案|分析代码|代码审查|找\s*bug|查\s*bug|检查\s*bug|安全审计|性能分析|梳理整个|遍历|批量|多文件|完整实现|逐一修改/;
+var ENGINEERING_INTENT_EN_RE = /\b(?:implement|build|create|add|refactor|fix|debug|test|migrate|integrate|optimize|develop|write\s+code|update|modify|upgrade|deploy|review|audit|inspect|analyze|architecture|codebase|scan|investigate|diagnose|benchmark|script|patch|rewrite)\b/i;
+var SOURCE_FILE_RE = /\b[\w.-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|cpp|cc|c|h|hpp|vue|svelte|css|scss|html|sql|sh|json|yaml|yml|toml)\b/i;
+var LIST_ITEM_RE = /^\s*(?:\d+[.)]|[-*•])\s+\S/gm;
+function shouldEncouragePlan(opts) {
+  const prompt = (opts.prompt || "").trim();
+  if (!prompt) return false;
+  if (prompt.includes(SUPERVISOR_PLAN_HINT_PREFIX)) return false;
+  if (TRIVIAL_CHAT_RE.test(prompt)) return false;
+  if (prompt.length <= 42 && !prompt.includes("\n") && (IDENTITY_OR_ENV_RE.test(prompt) || GENERIC_CAPABILITY_RE.test(prompt))) {
+    return false;
+  }
+  const hasEngineeringIntent = ENGINEERING_INTENT_CN_RE.test(prompt) || ENGINEERING_INTENT_EN_RE.test(prompt);
+  if (opts.notifyParent !== false) {
+    if (hasEngineeringIntent) return true;
+    if (prompt.length >= 24) return true;
+    if (SOURCE_FILE_RE.test(prompt)) return true;
+    return false;
+  }
+  if (hasEngineeringIntent) return true;
+  if (prompt.length >= 90) return true;
+  const listMatches = prompt.match(LIST_ITEM_RE);
+  if (listMatches && listMatches.length >= 2) return true;
+  if (opts.mode === "read-only" && prompt.length >= 20) return true;
+  if (SOURCE_FILE_RE.test(prompt) && prompt.length >= 20) return true;
+  return false;
+}
+function buildDispatchedPrompt(opts) {
+  if (!shouldEncouragePlan(opts)) return opts.prompt;
+  if (opts.executor === "codex") {
+    return `${SUPERVISOR_PLAN_HINT_PREFIX}\u672C\u4EFB\u52A1\u6D89\u53CA\u4EE3\u7801\u5B9E\u73B0\u6216\u6DF1\u5EA6\u5206\u6790\u3002\u8BF7\u5148\u8C03\u7528 update_plan \u5DE5\u5177\u5EFA\u7ACB 3\u20136 \u6761\u7B80\u6D01\u7684\u6267\u884C\u6B65\u9AA4\u8BA1\u5212\uFF0C\u63A8\u8FDB\u8FC7\u7A0B\u4E2D\u5B9E\u65F6\u66F4\u65B0\u5BF9\u5E94\u6B65\u9AA4\u72B6\u6001\uFF08in_progress / completed\uFF09\uFF0C\u5B8C\u6210\u6700\u540E\u4E00\u6B65\u524D\u5C06\u6240\u6709\u5DF2\u5B8C\u6210\u6B65\u9AA4\u6807\u8BB0\u4E3A completed\uFF1B\u5982\u4EFB\u52A1\u975E\u5E38\u7B80\u5355\u65E0\u9700\u62C6\u5206\u5219\u53EF\u8DF3\u8FC7\u3002\u3011
+
+` + opts.prompt;
+  }
+  return `${SUPERVISOR_PLAN_HINT_PREFIX}\u672C\u4EFB\u52A1\u6D89\u53CA\u4EE3\u7801\u5B9E\u73B0\u6216\u6DF1\u5EA6\u5206\u6790\u3002\u82E5\u5F53\u524D\u73AF\u5883\u63D0\u4F9B todowrite / Todo \u5DE5\u5177\uFF0C\u8BF7\u5148\u5EFA\u7ACB 3\u20136 \u6761\u7B80\u6D01 Todo \u6E05\u5355\u5E76\u5728\u6BCF\u6B65\u63A8\u8FDB\u65F6\u5B9E\u65F6\u66F4\u65B0\u72B6\u6001\uFF1B\u82E5\u65E0 Todo \u5DE5\u5177\uFF0C\u8BF7\u5728\u5F00\u59CB\u4E0E\u6BCF\u6B65\u5B8C\u6210\u65F6\u8F93\u51FA\u7B80\u6D01 Markdown \u8FDB\u5EA6\u6E05\u5355\uFF08\u4F7F\u7528 - [x] / - [~] / - [ ] \u6807\u660E 3\u20136 \u4E2A\u6838\u5FC3\u6B65\u9AA4\uFF09\uFF0C\u5B8C\u6210\u524D\u5C06\u5DF2\u5B8C\u6210\u9879\u6807\u8BB0\u4E3A - [x]\u3002\u3011
+
+` + opts.prompt;
+}
+function stripSupervisorPromptPrefix(text) {
+  if (!text) return "";
+  return text.replace(/^\[只读审查模式：[^\]]*\]\s*/s, "").replace(/^【Agent监管器进度提示：[^】]*】\s*/s, "").replace(/^\[只读审查模式：[^\]]*\]\s*/s, "").trim();
+}
+
 // src/codex-bridge.ts
 function codexHomeDir() {
   return process.env.CODEX_HOME?.trim() || path2.join(os2.homedir(), ".codex");
@@ -37598,6 +37774,17 @@ var CodexBridge = class {
     let compactions = 0;
     let stderrBuf = "";
     let interruptTimer = null;
+    let hasNativePlan = false;
+    let lastPlanSig = "";
+    const emitPlan = (steps, isNative, explanation) => {
+      if (!steps.length) return;
+      if (!isNative && hasNativePlan) return;
+      if (isNative) hasNativePlan = true;
+      const sig = JSON.stringify({ steps, explanation: explanation || "" });
+      if (sig === lastPlanSig) return;
+      lastPlanSig = sig;
+      callbacks.onPlanUpdate?.(steps, explanation);
+    };
     child.stdin.on("error", () => {
     });
     const send = (msg) => {
@@ -37757,8 +37944,20 @@ var CodexBridge = class {
         }
         return;
       }
+      if (kind === "plan") {
+        const text = String(merged.text || "");
+        if (!hasNativePlan && text.includes("]")) {
+          const steps = extractMarkdownPlanSteps(text);
+          if (steps && steps.length >= 2) emitPlan(steps, false);
+        }
+        return;
+      }
       if (kind === "agentMessage") {
         const text = String(merged.text || "");
+        if (!hasNativePlan && text.includes("]")) {
+          const steps = extractMarkdownPlanSteps(text);
+          if (steps && steps.length >= 2) emitPlan(steps, false);
+        }
         if (merged.phase === "commentary") {
           callbacks.onEvent({
             id: key,
@@ -37907,6 +38106,14 @@ var CodexBridge = class {
         const itemId = String(params.itemId || `reasoning-${Date.now()}`);
         const existing = items.get(itemId) || { id: itemId, type: "reasoning", text: "" };
         handleItem("item/updated", { ...existing, type: "reasoning", text: String(existing.text || "") + String(params.delta || "") });
+      } else if (method === "turn/plan/updated") {
+        const steps = normalizePlanSteps(params.plan);
+        const explanation = typeof params.explanation === "string" ? params.explanation : void 0;
+        if (steps.length > 0) emitPlan(steps, true, explanation);
+      } else if (method === "item/plan/delta") {
+        const itemId = String(params.itemId || `plan-${Date.now()}`);
+        const existing = items.get(itemId) || { id: itemId, type: "plan", text: "" };
+        handleItem("item/updated", { ...existing, type: "plan", text: String(existing.text || "") + String(params.delta || "") });
       } else if (method === "thread/compacted") {
         compactions += 1;
         callbacks.onCompaction("completed");
@@ -38468,7 +38675,8 @@ var CodexBridge = class {
         const tsVal = typeof obj.timestamp === "string" ? Date.parse(obj.timestamp) : void 0;
         if (obj.type === "event_msg") {
           if (payload.type === "user_message" && typeof payload.message === "string" && payload.message.trim()) {
-            messages.push({ role: "user", text: payload.message.trim(), ts: Number.isFinite(tsVal) ? tsVal : void 0 });
+            const cleanUser = stripSupervisorPromptPrefix(payload.message.trim());
+            if (cleanUser) messages.push({ role: "user", text: cleanUser, ts: Number.isFinite(tsVal) ? tsVal : void 0 });
           } else if (payload.type === "agent_message" && typeof payload.message === "string" && payload.message.trim()) {
             messages.push({ role: "assistant", text: payload.message.trim(), ts: Number.isFinite(tsVal) ? tsVal : void 0 });
           }
@@ -38476,7 +38684,8 @@ var CodexBridge = class {
           const role = payload.role === "user" ? "user" : payload.role === "assistant" ? "assistant" : null;
           if (!role) continue;
           const content = Array.isArray(payload.content) ? payload.content : [];
-          const text = content.filter((c) => typeof c.text === "string" && (c.type === "input_text" || c.type === "output_text" || c.type === "text")).map((c) => String(c.text)).join("\n").trim();
+          let text = content.filter((c) => typeof c.text === "string" && (c.type === "input_text" || c.type === "output_text" || c.type === "text")).map((c) => String(c.text)).join("\n").trim();
+          if (role === "user") text = stripSupervisorPromptPrefix(text);
           if (!text || text.startsWith("<environment_context>") || text.startsWith("# AGENTS.md")) continue;
           const prev = messages[messages.length - 1];
           if (prev && prev.role === role && prev.text === text) continue;
@@ -39428,6 +39637,17 @@ var OpenCodeBridge = class {
     let prevTimeIdle = 0;
     let priorLastAssistantId = "";
     let sawBusySincePrompt = false;
+    let hasNativePlan = false;
+    let lastPlanSig = "";
+    const emitPlan = (steps, isNative, explanation) => {
+      if (!steps.length) return;
+      if (!isNative && hasNativePlan) return;
+      if (isNative) hasNativePlan = true;
+      const sig = JSON.stringify({ steps, explanation: explanation || "" });
+      if (sig === lastPlanSig) return;
+      lastPlanSig = sig;
+      callbacks.onPlanUpdate?.(steps, explanation);
+    };
     const detach = () => {
       if (pollTimer) {
         clearInterval(pollTimer);
@@ -39476,7 +39696,13 @@ var OpenCodeBridge = class {
             const isFreshMsg = Boolean(lastAssistant) && (!priorLastAssistantId || lastId !== priorLastAssistantId) && (!lastTs || lastTs >= promptSentMs - 2e3);
             if (isFreshMsg && lastAssistant && Array.isArray(lastAssistant.content)) {
               const parts = lastAssistant.content.filter((p) => p.type === "text" && typeof p.text === "string").map((p) => String(p.text));
-              if (parts.length > 0) textBuf = parts.join("\n");
+              if (parts.length > 0) {
+                textBuf = parts.join("\n");
+                if (!hasNativePlan && textBuf.includes("]")) {
+                  const steps = extractMarkdownPlanSteps(textBuf);
+                  if (steps && steps.length >= 2) emitPlan(steps, false);
+                }
+              }
             }
           }
         } catch {
@@ -39498,6 +39724,10 @@ var OpenCodeBridge = class {
           needsTextBreak = false;
           textBuf += delta;
           callbacks.onTextDelta(textBuf);
+          if (!hasNativePlan && textBuf.includes("]")) {
+            const steps = extractMarkdownPlanSteps(textBuf);
+            if (steps && steps.length >= 2) emitPlan(steps, false);
+          }
         }
       } else if (type === "session.reasoning.started") {
         reasoningId = `oc-r-${Date.now().toString(36)}`;
@@ -39551,6 +39781,8 @@ var OpenCodeBridge = class {
         };
         toolMap.set(callId, ev);
         callbacks.onEvent(ev);
+        const extractedPlan = extractPlanFromToolInput(rawName || name, data.input);
+        if (extractedPlan) emitPlan(extractedPlan.steps, extractedPlan.isNative);
       } else if (type === "session.tool.progress") {
         const callId = String(data.callID || data.callId || "");
         const existing = toolMap.get(callId);
@@ -39575,6 +39807,11 @@ var OpenCodeBridge = class {
         existing.durationMs = durationMs;
         if (output2) existing.output = output2.slice(-8e3);
         callbacks.onEvent({ ...existing, ts });
+        const rawToolName = String(data.tool || data.toolName || data.name || "");
+        if (data.input !== void 0) {
+          const extractedPlan = extractPlanFromToolInput(rawToolName, data.input);
+          if (extractedPlan) emitPlan(extractedPlan.steps, extractedPlan.isNative);
+        }
         const toolName = String(data.tool || existing.title || "").toLowerCase();
         if (type === "session.tool.success" && (toolName.includes("edit") || toolName.includes("write") || toolName.includes("patch") || toolName.includes("shell"))) {
           void this.getSessionDiff(sessionId).then((d) => {
@@ -40090,7 +40327,7 @@ ${opts.prompt}`;
         }
         if (!text) continue;
         if (m.type === "user") {
-          text = text.replace(/^\[只读审查模式：[^\]]*\]\s*/s, "").trim();
+          text = stripSupervisorPromptPrefix(text);
         }
         if (!text) continue;
         out.push({
@@ -40299,6 +40536,7 @@ var SupervisorStore = class {
         native_session_id TEXT NOT NULL DEFAULT '',
         native_turn_id TEXT NOT NULL DEFAULT '',
         events_json TEXT NOT NULL DEFAULT '[]',
+        plan_json TEXT NOT NULL DEFAULT '[]',
         diffs_json TEXT NOT NULL DEFAULT '[]',
         context_json TEXT NOT NULL DEFAULT 'null',
         tokens_json TEXT NOT NULL DEFAULT 'null',
@@ -40377,6 +40615,7 @@ var SupervisorStore = class {
     safeAlter("ALTER TABLE notifications ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0");
     safeAlter("ALTER TABLE notifications ADD COLUMN last_error TEXT NOT NULL DEFAULT ''");
     safeAlter("ALTER TABLE dispatches ADD COLUMN notify_parent INTEGER NOT NULL DEFAULT 1");
+    safeAlter("ALTER TABLE dispatches ADD COLUMN plan_json TEXT NOT NULL DEFAULT '[]'");
     const row = this.db.prepare("SELECT id FROM global_defaults WHERE id = 1").get();
     if (!row) {
       this.db.prepare("INSERT INTO global_defaults (id, data_json, updated_ms) VALUES (1, ?, ?)").run(JSON.stringify(DEFAULT_GLOBAL_SETTINGS), Date.now());
@@ -40456,6 +40695,7 @@ var SupervisorStore = class {
       nativeSessionId: String(row.native_session_id || ""),
       nativeTurnId: String(row.native_turn_id || ""),
       events: safeJson(row.events_json, []),
+      planSteps: safeJson(row.plan_json, []),
       diffs: safeJson(row.diffs_json, []),
       contextUsage: safeJson(row.context_json, null),
       tokens: safeJson(row.tokens_json, null),
@@ -40478,7 +40718,7 @@ var SupervisorStore = class {
           prompt, title, source_cwd, workdir, workspace_kind, workspace_mode_requested,
           base_commit, model, effort, codex_speed, codex_sandbox, codex_approval,
           opencode_agent, native_session_id, native_turn_id,
-          events_json, diffs_json, context_json, tokens_json,
+          events_json, plan_json, diffs_json, context_json, tokens_json,
           final_message, error, compacting_state, compacting_error,
           created_ms, started_ms, ended_ms, updated_ms, revision, notify_parent
         ) VALUES (
@@ -40486,7 +40726,7 @@ var SupervisorStore = class {
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?,
-          ?, ?, ?, ?,
+          ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?
         )`
@@ -40513,6 +40753,7 @@ var SupervisorStore = class {
       rec.nativeSessionId,
       rec.nativeTurnId,
       JSON.stringify(rec.events),
+      JSON.stringify(rec.planSteps || []),
       JSON.stringify(rec.diffs),
       JSON.stringify(rec.contextUsage),
       JSON.stringify(rec.tokens),
@@ -40549,7 +40790,7 @@ var SupervisorStore = class {
           executor = ?, status = ?, workdir = ?, workspace_kind = ?, base_commit = ?,
           model = ?, effort = ?, codex_speed = ?, codex_sandbox = ?, codex_approval = ?,
           opencode_agent = ?, native_session_id = ?, native_turn_id = ?,
-          events_json = ?, diffs_json = ?, context_json = ?, tokens_json = ?,
+          events_json = ?, plan_json = ?, diffs_json = ?, context_json = ?, tokens_json = ?,
           final_message = ?, error = ?, compacting_state = ?, compacting_error = ?,
           started_ms = ?, ended_ms = ?, updated_ms = ?, revision = ?
         WHERE dispatch_id = ?`
@@ -40568,6 +40809,7 @@ var SupervisorStore = class {
       current.nativeSessionId,
       current.nativeTurnId,
       JSON.stringify(current.events),
+      JSON.stringify(current.planSteps || []),
       JSON.stringify(current.diffs),
       JSON.stringify(current.contextUsage),
       JSON.stringify(current.tokens),
@@ -41032,6 +41274,7 @@ var SupervisorCoordinator = class {
       nativeSessionId: input2.resumeSessionId || "",
       nativeTurnId: "",
       events: [],
+      planSteps: [],
       diffs: [],
       contextUsage: null,
       tokens: null,
@@ -41236,6 +41479,7 @@ var SupervisorCoordinator = class {
       nativeSessionId: parent.nativeSessionId,
       nativeTurnId: "",
       events: [],
+      planSteps: [],
       diffs: parent?.diffs || [],
       contextUsage: parent?.contextUsage || null,
       tokens: null,
@@ -41458,6 +41702,8 @@ var SupervisorCoordinator = class {
       title: `[\u5206\u53C9] ${rec.title}`.slice(0, 72),
       nativeSessionId: newSessionId,
       nativeTurnId: "",
+      events: [],
+      planSteps: [],
       finalMessage: `\u5DF2\u4ECE\u4F1A\u8BDD ${rec.nativeSessionId.slice(0, 12)} \u5206\u53C9\u51FA\u72EC\u7ACB\u4F1A\u8BDD ${newSessionId}\uFF0C\u53EF\u5728\u5E95\u90E8\u8F93\u5165\u6846\u7EE7\u7EED\u53D1\u9001\u6307\u4EE4\u3002`,
       error: "",
       createdMs: now,
@@ -41759,7 +42005,14 @@ var SupervisorCoordinator = class {
       scope: historyScope,
       q: query,
       focus: opts.focusDispatchId || "",
-      tasks: tasks.map((t) => [t.dispatchId, t.revision, t.status, t.diffs.length, t.events.length]),
+      tasks: tasks.map((t) => [
+        t.dispatchId,
+        t.revision,
+        t.status,
+        t.diffs.length,
+        t.events.length,
+        t.planSteps?.map((p) => p.status[0]).join("") || ""
+      ]),
       qs: pendingQuestions.map((q) => [q.questionId, q.status]),
       cx: [cxInfo.fetchedAtMs, cxInfo.quota?.updatedMs, cxInfo.models.length],
       oc: [ocInfo.fetchedAtMs, ocInfo.quota?.updatedMs, ocInfo.models.length, ocInfo.stats7d?.steps],
@@ -41880,6 +42133,9 @@ var SupervisorCoordinator = class {
       `- \u6A21\u578B\uFF1A${rec.model || "CLI\u9ED8\u8BA4"} | \u601D\u8003\u5F3A\u5EA6\uFF1A${rec.effort || "\u9ED8\u8BA4"}${elapsedSec != null ? ` | \u8017\u65F6\uFF1A${elapsedSec}s` : ""}`,
       `- \u5DE5\u4F5C\u76EE\u5F55\uFF1A${rec.workdir}\uFF08${rec.workspaceKind === "worktree" ? "\u9694\u79BB Worktree" : "\u539F\u5730\u76EE\u5F55"}\uFF09`,
       `- \u4E0A\u4E0B\u6587\uFF1A${ctxLine}${tokLine ? ` | Token\uFF1A${tokLine}` : ""}`,
+      ...rec.planSteps && rec.planSteps.length > 0 ? [
+        `- \u8BA1\u5212\u8FDB\u5EA6\uFF1A\u5DF2\u5B8C\u6210 ${rec.planSteps.filter((s) => s.status === "completed").length}/${rec.planSteps.filter((s) => s.status !== "cancelled").length || rec.planSteps.length} \u6B65`
+      ] : [],
       `- \u4EE3\u7801\u53D8\u66F4\uFF1A${rec.diffs.length} \u4E2A\u6587\u4EF6\uFF08+${adds} / -${dels}\uFF09`,
       diffLines
     ];
@@ -41950,6 +42206,9 @@ var SupervisorCoordinator = class {
       revision: rec.revision,
       status: rec.status,
       events: rec.events,
+      planSteps: rec.planSteps || [],
+      planExplanation: rec.planExplanation || "",
+      nativeSessionId: rec.nativeSessionId,
       finalMessage: rec.finalMessage,
       diffs: rec.diffs,
       contextUsage: rec.contextUsage,
@@ -41973,6 +42232,8 @@ var SupervisorCoordinator = class {
         d.nativeSessionId = live.nativeSessionId;
         d.nativeTurnId = live.nativeTurnId;
         d.events = live.events;
+        d.planSteps = live.planSteps;
+        d.planExplanation = live.planExplanation;
         d.diffs = live.diffs;
         d.finalMessage = live.finalMessage;
         d.contextUsage = live.contextUsage;
@@ -42026,10 +42287,16 @@ var SupervisorCoordinator = class {
       );
     };
     if (rec.executor === "codex") {
+      const dispatchedPrompt = buildDispatchedPrompt({
+        executor: "codex",
+        prompt: rec.prompt,
+        mode: rec.mode,
+        notifyParent: rec.notifyParent
+      });
       const handle = this.codex.startTurn(
         {
           dispatchId: did,
-          prompt: rec.prompt,
+          prompt: dispatchedPrompt,
           workdir: rec.workdir,
           mode: rec.mode,
           model: rec.model || void 0,
@@ -42055,6 +42322,16 @@ var SupervisorCoordinator = class {
               did,
               (d) => {
                 this.upsertTimelineEvent(d.events, ev);
+              },
+              false
+            );
+          },
+          onPlanUpdate: (steps, explanation) => {
+            this.mutateLive(
+              did,
+              (d) => {
+                d.planSteps = steps;
+                if (explanation !== void 0) d.planExplanation = explanation;
               },
               false
             );
@@ -42148,10 +42425,16 @@ var SupervisorCoordinator = class {
       return;
     }
     if (rec.executor === "opencode") {
+      const dispatchedPrompt = buildDispatchedPrompt({
+        executor: "opencode",
+        prompt: rec.prompt,
+        mode: rec.mode,
+        notifyParent: rec.notifyParent
+      });
       const handle = this.opencode.startTurn(
         {
           dispatchId: did,
-          prompt: rec.prompt,
+          prompt: dispatchedPrompt,
           title: rec.title,
           workdir: rec.workdir,
           mode: rec.mode,
@@ -42175,6 +42458,16 @@ var SupervisorCoordinator = class {
               did,
               (d) => {
                 this.upsertTimelineEvent(d.events, ev);
+              },
+              false
+            );
+          },
+          onPlanUpdate: (steps, explanation) => {
+            this.mutateLive(
+              did,
+              (d) => {
+                d.planSteps = steps;
+                if (explanation !== void 0) d.planExplanation = explanation;
               },
               false
             );
@@ -42566,6 +42859,7 @@ addTool(
         workspace_kind: rec.workspaceKind,
         native_session_id: rec.nativeSessionId,
         events_count: rec.events.length,
+        plan_steps: rec.planSteps || [],
         recent_events: rec.events.slice(-6).map((e) => ({ kind: e.kind, title: e.title, status: e.status })),
         diff_files: rec.diffs.map((d) => ({ path: d.path, kind: d.kind, additions: d.additions, deletions: d.deletions })),
         context_usage: rec.contextUsage,

@@ -20,6 +20,11 @@ export interface DiffFile {
   source: 'native' | 'git';
 }
 
+export interface PlanStep {
+  step: string;
+  status: 'pending' | 'in_progress' | 'completed' | 'cancelled';
+}
+
 export interface TimelineEvent {
   id: string;
   ts: number;
@@ -267,6 +272,8 @@ export interface DispatchRecord {
   nativeSessionId: string;
   nativeTurnId: string;
   events: TimelineEvent[];
+  planSteps?: PlanStep[];
+  planExplanation?: string;
   diffs: DiffFile[];
   contextUsage: ContextUsage | null;
   tokens: TokenUsage | null;
