@@ -1,80 +1,161 @@
-<p align="left">
-  <img src="./assets/logo.svg" alt="Agent监管器" width="52" height="52" />
+<div align="center">
+
+<a href="https://github.com/L-Z-M-Happy/antigravity-agent-supervisor">
+  <img src="./assets/banner.svg" alt="Agent监管器 — Antigravity Agent Supervisor" width="100%" />
+</a>
+
+<br/>
+
+<p>
+  <a href="https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases/tag/v1.0.0">
+    <img src="https://img.shields.io/badge/release-v1.0.0-4285F4?style=for-the-badge&labelColor=111116" alt="Release v1.0.0" />
+  </a>
+  <img src="https://img.shields.io/badge/Codex-app--server-34A853?style=for-the-badge&labelColor=111116" alt="Codex app-server" />
+  <img src="https://img.shields.io/badge/OpenCode-v2%20SSE-FBBC04?style=for-the-badge&labelColor=111116" alt="OpenCode v2 SSE" />
+  <img src="https://img.shields.io/badge/Node.js-%E2%89%A5%2022-9B5CFF?style=for-the-badge&labelColor=111116" alt="Node.js >= 22" />
+  <a href="./LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-EA4335?style=for-the-badge&labelColor=111116" alt="MIT License" />
+  </a>
 </p>
 
-# Agent监管器
+<p>
+  <a href="#界面预览"><strong>界面预览</strong></a>
+  &nbsp;&nbsp;·&nbsp;&nbsp;
+  <a href="#核心能力"><strong>核心能力</strong></a>
+  &nbsp;&nbsp;·&nbsp;&nbsp;
+  <a href="#快速安装"><strong>快速安装</strong></a>
+  &nbsp;&nbsp;·&nbsp;&nbsp;
+  <a href="#mcp-工具"><strong>MCP 工具</strong></a>
+  &nbsp;&nbsp;·&nbsp;&nbsp;
+  <a href="#本地开发"><strong>本地开发</strong></a>
+</p>
 
-给 Google Antigravity 用的侧边栏 MCP 插件，用来把编码、重构、排错和代码审查任务派给本机的 **Codex** 或 **OpenCode**，直接在侧边栏看执行过程、代码 Diff、上下文占用和额度。
+</div>
 
-插件直接走两个工具各自的原生接口，不改你本机原有的 Codex / OpenCode 配置、插件和登录状态；面板里也只显示和管理当前 Antigravity 对话、当前工作目录下发起的会话，不会混入你在终端或其他应用里的记录。
+> [!NOTE]
+> **原生协议直连，零侵入本机配置**
+> 插件直接调用本机已安装的 `codex` 与 `opencode` 原生接口，**不会改动你原有的配置文件、插件、技能或登录态**；面板里也严格只展示和管理**当前 Antigravity 对话 + 当前工作目录**下发起的会话，绝不混入或误删你在终端或其他应用里的记录。
 
-![任务进度与执行计划](./assets/screenshots/progress.png)
+<br/>
 
 ## 界面预览
 
-**代码 Diff 审查（双栏行号、语法高亮与 Worktree 合回）**
+<div align="center">
+  <img src="./assets/screenshots/progress.png" alt="任务进度与真实计划追踪" width="100%" />
+  <p><sub><strong>任务进度与计划追踪</strong> — 真实 <code>update_plan</code> / <code>todowrite</code> 进度百分比、可展开计划清单、极简折叠活动栏、实时 Markdown 回复与底部紫色 <code>persistent</code> 思考滑块</sub></p>
+</div>
 
-![代码 Diff 审查](./assets/screenshots/diff.png)
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="./assets/screenshots/diff.png" alt="代码 Diff 审查与 Worktree 合回" width="100%" />
+      <p align="center"><sub><strong>代码 Diff 审查</strong> — 双栏旧/新行号、语法高亮、增删行统计、文件筛选与 Worktree 冲突预检合回</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="./assets/screenshots/native.png" alt="原生能力与额度统计" width="100%" />
+      <p align="center"><sub><strong>原生能力与用量统计</strong> — Codex 5h/7d 额度、OpenCode 7 天分模型与工具 P50 耗时表、斜杠命令及完整保留的插件生态</sub></p>
+    </td>
+  </tr>
+</table>
 
-**原生能力、额度与用量统计**
+<p align="center"><img src="./assets/divider.svg" alt="" width="100%" /></p>
 
-![原生能力与用量统计](./assets/screenshots/native.png)
+## 核心能力
 
-## 主要功能
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>双引擎独立工作台</h3>
+      <p>顶部一键切换 <kbd>Codex</kbd> / <kbd>OpenCode</kbd>，两边会话列表、计数徽章、待审批项与 Diff 完全独立。左侧会话栏支持点击折叠最小化，顶部三线按钮支持任意历史轮次快速跳转。</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>真实计划进度与阶段流光</h3>
+      <p>检测到 Codex (<code>update_plan</code>) 或 OpenCode (<code>todowrite</code> / Markdown 清单) 产出计划时，优先展示精确 <code>已完成 / 总步骤</code> 百分比；写代码与大规模审查自动附带轻量计划引导，简单对话则按「连接 → 思考 → 工具 → 回复」真实阶段平滑推进。</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>红绿 Diff 审查与安全 Worktree</h3>
+      <p>汇总执行器原生变更与 Git 工作区差异（含新增未跟踪文件与中文路径），支持双栏行号、13 种语言语法高亮、单文件复制 Patch 与侧栏直跳原文件。并发写任务自动隔离至 Git Worktree，合回前自动冲突预检；OpenCode 原生支持暂存/取消/提交回滚。</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>底部一体化模型与参数条</h3>
+      <p>碳黑深色主题搭配 Antigravity 四色点缀并全局隐藏滚动条。内置全模型实时搜索、纯色胶囊思考强度滑块（含紫色 <code>persistent</code> 档位）、红色停止按钮，以及运行中实时插队 <code>steer</code> / 排队 <code>queue</code> 切换。</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>上下文压缩、额度与原生能力</h3>
+      <p>实时显示当前会话上下文 Token 占用与缓存命中率，支持一键压缩（运行中自动排队）与会话分叉；面板内直接查看 Codex 5h/7d 额度、OpenCode 7 天分模型/工具统计，并可带参执行 OpenCode 原生 Agent 与斜杠命令。</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>零轮询完成通知与精准清理</h3>
+      <p>启用 <code>Agent监管器完成通知</code> Sidecar 后，Antigravity 派单完成或需审批时自动推送完整报告（0 轮询 Token 消耗）；你在侧边栏单独与 Agent 聊天时不打扰主对话。支持按当前对话与目录精准清理记录并可选同步删除对应原生会话。</p>
+    </td>
+  </tr>
+</table>
 
-- **双执行器独立视图**：顶部切换 `Codex` / `OpenCode`，两边的会话列表、待审批项和 Diff 互相隔离；左侧会话栏支持折叠最小化，顶部可按轮次跳转历史对话。
-- **实时流式进度与计划追踪**：检测到 Codex（`update_plan`）或 OpenCode（`todowrite` / Markdown 清单）输出计划时，直接展示 `已完成 / 总步骤` 进度百分比和可展开清单；简单对话按「连接 → 思考 → 工具执行 → 输出回复」阶段推进。写代码、大规模审查等较复杂任务会自动附带轻量提示，引导模型维护步骤清单。
-- **代码 Diff 审查与 Worktree 隔离**：汇总执行器原生变更和 Git 工作区改动（含新增文件与中文路径），支持双栏行号、语法高亮、文件筛选、复制 Patch 和跳转打开原文件。写任务支持隔离 Git Worktree，合回主目录前会自动做冲突预检；OpenCode 支持暂存/取消/提交回滚。
-- **底部模型与参数控制**：支持按名称搜索本机全部可用模型、滑动切换思考强度（含 `persistent` 档位）、随时中止运行中的任务，以及在任务运行中插队纠偏或排队（OpenCode `steer` / `queue`）。
-- **上下文、额度与原生能力**：实时查看当前会话的上下文占用并触发压缩或分叉；面板内直接看 Codex 额度与 OpenCode 近 7 天分模型/工具统计，支持调用 OpenCode 原生 Agent 与斜杠命令。
-- **完成自动通知**：开启内置的 `Agent监管器完成通知` Sidecar 后，Antigravity 派出去的任务在完成、失败或需要审批时会自动回报详情，不需要轮询查进度；你在侧边栏里自己和 Agent 单独聊天时不会打扰主对话。
-- **按当前目录管理会话**：支持单条删除或批量清空当前对话与当前目录的插件会话，并可选同步清理对应的 Codex / OpenCode 原生会话记录，不影响其他目录或外部会话。
+<p align="center"><img src="./assets/divider.svg" alt="" width="100%" /></p>
 
-## 安装
+## 快速安装
 
-环境要求：
-- Google Antigravity
-- Node.js >= 22
-- 本机已安装并登录 `codex` 或 `opencode`（至少一个）
+**环境要求**：Google Antigravity · `Node.js >= 22` · 本机已安装并登录 `codex` 或 `opencode`（至少其一）
 
-仓库和 Release 都已经带了预构建文件（`dist/` 与 `ui/app.html`），拉下来直接装就能用，不需要再编译：
-
-```bash
-git clone https://github.com/L-Z-M-Happy/antigravity-agent-supervisor.git
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>方式一 · 从源码仓库一键安装（推荐）</strong>
+      <p>仓库已附带预构建的 <code>dist/</code> 与 <code>ui/app.html</code>，拉取后直接安装即可使用：</p>
+      <pre lang="bash"><code>git clone https://github.com/L-Z-M-Happy/antigravity-agent-supervisor.git
 cd antigravity-agent-supervisor
-bash install.sh
-```
-
-也可以去 [Releases](https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases) 下载 `antigravity-agent-supervisor.tar.gz`：
-
-```bash
-tar -xzf antigravity-agent-supervisor.tar.gz
+bash install.sh</code></pre>
+    </td>
+    <td width="50%" valign="top">
+      <strong>方式二 · 下载 Release 压缩包</strong>
+      <p>前往 <a href="https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases">Releases</a> 下载 <code>antigravity-agent-supervisor.tar.gz</code>：</p>
+      <pre lang="bash"><code>tar -xzf antigravity-agent-supervisor.tar.gz
 cd antigravity-agent-supervisor
-bash install.sh
-```
+bash install.sh</code></pre>
+    </td>
+  </tr>
+</table>
 
-安装脚本会把文件复制到 `~/.gemini/config/plugins/agent-supervisor`。装完后：
-1. 在 Antigravity 插件管理里确认已启用 **Agent监管器**。
-2. 需要任务完成自动回报的话，在 Sidecar 列表里启用 **Agent监管器完成通知**。
-3. 在侧边栏打开 **Agent监管器**，或者直接让 Antigravity 派单给 Codex / OpenCode。
+> [!TIP]
+> **安装后启用两项开关即可体验完整能力**
+> 1. 在 Antigravity 插件管理中确认已启用 **Agent监管器**（安装路径 `~/.gemini/config/plugins/agent-supervisor`）。
+> 2. 在 Sidecar 管理中启用 **Agent监管器完成通知**，开启零轮询任务完成/审批自动回报。
+> 3. 在侧边栏打开 **Agent监管器**，或直接对 Antigravity 说「用 Codex / OpenCode 帮我实现……」。
+
+<p align="center"><img src="./assets/divider.svg" alt="" width="100%" /></p>
 
 ## MCP 工具
 
-插件注册了以下常用工具（另有若干供侧边栏前端调用的内部工具）：
+共注册 **20 个 MCP 工具**（11 个供模型与面板共用 + 9 个供侧边栏前端调用）：
 
-| 工具 | 说明 |
+<details open>
+<summary><strong>查看常用 MCP 工具清单（11 个）</strong></summary>
+
+<br/>
+
+| 工具名 | 作用 |
 | :--- | :--- |
-| `open_supervisor` | 打开侧边栏面板，或发起新的 Codex / OpenCode 任务 |
-| `continue_task` | 在已完成任务的同一会话与目录里继续追问或换模型重试 |
-| `steer_task` | 向运行中任务插队纠偏（OpenCode 支持 `steer` / `queue`） |
-| `reply_question` | 将你的审批决定或回答回传给执行器 |
-| `cancel_task` | 中止运行中或待确认的任务 |
-| `get_task_status` | 按需查看单个任务的状态、计划进度、上下文与回复 |
-| `get_task_diff` | 获取任务或工作区的统一 Diff |
+| `open_supervisor` | 打开/刷新侧边栏面板，或发起新的 Codex / OpenCode 任务 |
+| `continue_task` | 在已完成任务的同一原生会话与目录中继续追问或换模型重试 |
+| `steer_task` | 向运行中任务实时插队纠偏（OpenCode 支持 `steer` / `queue`） |
+| `reply_question` | 将你的审批决定或表单回答实时回传给执行器（严禁代审批） |
+| `cancel_task` | 立即中止运行中或待确认的任务 |
+| `get_task_status` | 按需查询任务状态、计划进度、上下文用量与分页回复 |
+| `get_task_diff` | 获取任务或工作区的完整统一 Diff（含新增文件与中文路径） |
 | `set_executor` | 切换当前对话默认执行器（`codex` / `opencode` / `ask`） |
-| `list_models` | 读取本机 Codex / OpenCode 的模型列表、能力与额度 |
-| `apply_worktree` | 将隔离 Worktree 的改动合回主目录或丢弃 |
-| `clear_sessions` | 清理当前对话与当前目录的插件会话记录 |
+| `list_models` | 读取本机 Codex / OpenCode 全部可用模型、思考档位、能力与额度 |
+| `apply_worktree` | 将隔离 Worktree 中的改动经冲突预检后合回主目录或丢弃 |
+| `clear_sessions` | 清理当前对话与当前目录的插件会话（可选同步清除原生会话） |
+
+<sub>面板内部专用工具：<code>poll_state</code> · <code>stream_task</code> · <code>save_settings</code> · <code>confirm_pending</code> · <code>compact_context</code> · <code>fork_session</code> · <code>run_opencode_action</code> · <code>delete_task</code> · <code>get_session_history</code></sub>
+
+</details>
+
+<p align="center"><img src="./assets/divider.svg" alt="" width="100%" /></p>
 
 ## 本地开发
 
@@ -84,8 +165,12 @@ npm run typecheck
 npm run build
 ```
 
-构建产物会生成在 `dist/server.mjs`、`dist/notifier.mjs` 和 `ui/app.html`。
+构建自动输出 `dist/server.mjs`、`dist/notifier.mjs` 与自包含单文件面板 `ui/app.html`。
 
-## License
+<br/>
 
-[MIT](./LICENSE)
+<p align="center"><img src="./assets/divider.svg" alt="" width="100%" /></p>
+
+<div align="center">
+  <sub>Released under the <a href="./LICENSE">MIT License</a> · Created by <a href="https://github.com/L-Z-M-Happy">L-Z-M-Happy</a></sub>
+</div>
