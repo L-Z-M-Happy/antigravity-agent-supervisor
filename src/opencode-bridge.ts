@@ -1,0 +1,1938 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile, execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
+import { countPatchStats, resolveExecutable } from './workspace.js';
+import type {
+  ContextUsage,
+  DiffFile,
+  DispatchRecord,
+  ExecutorStatus,
+  ModelDescriptor,
+  OpenCodeCapabilities,
+  OpenCodeQuota,
+  OpenCodeUsageStats,
+  PendingQuestion,
+  QuestionField,
+  QuotaWindow,
+  SessionTurnMessage,
+  TaskMode,
+  TimelineEvent,
+  TokenUsage,
+} from './types.js';
+
+export interface OpenCodeInspectResult {
+  status: ExecutorStatus;
+  models: ModelDescriptor[];
+  capabilities: OpenCodeCapabilities;
+  quota: OpenCodeQuota | null;
+  stats7d: OpenCodeUsageStats | null;
+  statsToday: OpenCodeUsageStats | null;
+  fetchedAtMs: number;
+}
+
+export interface ActiveOpenCodeTurn {
+  dispatchId: string;
+  sessionId: string;
+  steer: (message: string, delivery?: 'steer' | 'queue') => Promise<{ ok: boolean; error?: string }>;
+  interrupt: () => Promise<void>;
+  answerQuestion: (questionId: string, answers: Record<string, string[]> | string) => Promise<boolean>;
+}
+
+export interface OpenCodeTurnCallbacks {
+  onSessionReady: (sessionId: string) => void;
+  onEvent: (event: TimelineEvent) => void;
+  onDiffs: (diffs: DiffFile[]) => void;
+  onTextDelta: (finalText: string) => void;
+  onUsage: (context: ContextUsage | null, tokens: TokenUsage) => void;
+  onCompaction: (state: 'started' | 'completed') => void;
+  onQuestion: (q: Omit<PendingQuestion, 'dispatchId' | 'conversationId' | 'executor' | 'status' | 'createdMs'>) => void;
+  onQuestionResolved: (questionId: string) => void;
+  onDone: (status: 'completed' | 'aborted' | 'failed', finalMessage: string, error?: string) => void;
+}
+
+export interface OpenCodeTurnOptions {
+  dispatchId: string;
+  prompt: string;
+  title: string;
+  workdir: string;
+  mode?: TaskMode;
+  model?: string; // format: providerID/modelID
+  variant?: string;
+  agent?: string;
+  resumeSessionId?: string;
+}
+
+interface ActiveSessionListener {
+  dispatchId: string;
+  sessionId: string;
+  onEvent: (evt: Record<string, unknown>) => void;
+}
+
+function parseModelString(raw: string): { providerID: string; id: string } | null {
+  const s = raw.trim();
+  if (!s) return null;
+  const idx = s.indexOf('/');
+  if (idx <= 0) return null;
+  const hashIdx = s.indexOf('#', idx + 1);
+  const providerID = s.slice(0, idx);
+  const id = hashIdx > 0 ? s.slice(idx + 1, hashIdx) : s.slice(idx + 1);
+  return providerID && id ? { providerID, id } : null;
+}
+
+function readOpenCodeConfigModels(): { models: ModelDescriptor[]; plugins: Array<{ id: string; name?: string }> } {
+  const models: ModelDescriptor[] = [];
+  const plugins: Array<{ id: string; name?: string }> = [];
+  try {
+    const cfgPath = path.join(os.homedir(), '.config', 'opencode', 'opencode.json');
+    if (!fs.existsSync(cfgPath)) return { models, plugins };
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
+    const rawPlugins = Array.isArray(cfg.plugins) ? cfg.plugins : [];
+    for (const p of rawPlugins) {
+      if (typeof p === 'string') plugins.push({ id: p, name: path.basename(p) });
+      else if (p && typeof p === 'object') {
+        const obj = p as Record<string, unknown>;
+        const id = String(obj.id || obj.name || obj.package || '');
+        if (id) plugins.push({ id, name: String(obj.name || id) });
+      }
+    }
+    for (const bucketKey of ['providers', 'provider']) {
+      const bucket = cfg[bucketKey];
+      if (!bucket || typeof bucket !== 'object') continue;
+      for (const [providerId, pv] of Object.entries(bucket as Record<string, unknown>)) {
+        if (!pv || typeof pv !== 'object') continue;
+        const pObj = pv as Record<string, unknown>;
+        if (pObj.disabled === true || pObj.enabled === false) continue;
+        const ms = pObj.models;
+        if (!ms || typeof ms !== 'object') continue;
+        for (const [modelId, mv] of Object.entries(ms as Record<string, unknown>)) {
+          const mObj = (mv && typeof mv === 'object' ? mv : {}) as Record<string, unknown>;
+          const variantsObj = mObj.variants;
+          const efforts = Array.isArray(variantsObj)
+            ? variantsObj.map((v) => String((v as Record<string, unknown>)?.id || v)).filter(Boolean)
+            : variantsObj && typeof variantsObj === 'object'
+              ? Object.keys(variantsObj as Record<string, unknown>)
+              : [];
+          const limit = (mObj.limit && typeof mObj.limit === 'object' ? mObj.limit : {}) as Record<string, unknown>;
+          models.push({
+            id: `${providerId}/${modelId}`,
+            modelId,
+            providerId,
+            displayName: String(mObj.name || modelId),
+            efforts,
+            contextWindow: typeof limit.context === 'number' ? limit.context : undefined,
+            outputLimit: typeof limit.output === 'number' ? limit.output : undefined,
+          });
+        }
+      }
+    }
+  } catch {
+    // ignore malformed config
+  }
+  return { models, plugins };
+}
+
+function readCachedOpenCodeQuota(): OpenCodeQuota | null {
+  const cfgHome = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
+  const candidates = [
+    path.join(cfgHome, 'opencode', 'usage-stat', 'opencode-go.json'),
+    path.join(cfgHome, 'openchamber', 'quota', 'opencode-go.json'),
+  ];
+  for (const file of candidates) {
+    try {
+      if (!fs.existsSync(file)) continue;
+      const st = fs.statSync(file);
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
+      const usage = (raw.usage && typeof raw.usage === 'object' ? raw.usage : raw) as Record<string, unknown>;
+      const specs = [
+        { key: 'rolling', label: '5h', mins: 300 },
+        { key: 'weekly', label: '7d', mins: 10080 },
+        { key: 'monthly', label: '30d', mins: 43200 },
+      ];
+      const windows: QuotaWindow[] = [];
+      for (const s of specs) {
+        const entry = usage[s.key] as Record<string, unknown> | undefined;
+        if (!entry || typeof entry !== 'object') continue;
+        const pct = typeof entry.percent === 'number' ? entry.percent : entry.percentUsed;
+        if (typeof pct !== 'number' || !Number.isFinite(pct)) continue;
+        const exhausted = entry.status === 'rate-limited';
+        const usedPercent = exhausted ? 100 : Math.max(0, Math.min(100, pct));
+        const resetMs =
+          typeof entry.resetsAt === 'string'
+            ? Date.parse(entry.resetsAt)
+            : typeof entry.resetsAt === 'number'
+              ? entry.resetsAt
+              : null;
+        windows.push({
+          key: s.key,
+          label: s.label,
+          windowMinutes: s.mins,
+          usedPercent,
+          remainingPercent: Math.max(0, Math.min(100, 100 - usedPercent)),
+          resetsAtMs: resetMs && Number.isFinite(resetMs) ? resetMs : null,
+          status: exhausted ? 'rate-limited' : String(entry.status || 'ok'),
+        });
+      }
+      if (windows.length > 0) {
+        return {
+          plan: 'OpenCode Go',
+          windows,
+          updatedMs: typeof raw.fetchedAt === 'number' ? raw.fetchedAt : Math.round(st.mtimeMs),
+          source: 'cache',
+        };
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+function parseStatsPayload(raw: Record<string, unknown>): OpenCodeUsageStats {
+  const tokensObj = (raw.tokens && typeof raw.tokens === 'object' ? raw.tokens : {}) as Record<string, unknown>;
+  const cacheObj = (tokensObj.cache && typeof tokensObj.cache === 'object' ? tokensObj.cache : {}) as Record<
+    string,
+    unknown
+  >;
+  const modelsRaw = Array.isArray(raw.models) ? raw.models : [];
+  const models = modelsRaw.slice(0, 12).map((m) => {
+    const obj = (m && typeof m === 'object' ? m : {}) as Record<string, unknown>;
+    const ref = (obj.model && typeof obj.model === 'object' ? obj.model : {}) as Record<string, unknown>;
+    const tok = (obj.tokens && typeof obj.tokens === 'object' ? obj.tokens : {}) as Record<string, unknown>;
+    const label =
+      typeof obj.model === 'string'
+        ? obj.model
+        : ref.providerID && ref.id
+          ? `${ref.providerID}/${ref.id}`
+          : String(ref.id || obj.name || 'unknown');
+    const totalTok =
+      Number(tok.input || 0) +
+      Number(tok.output || 0) +
+      Number(tok.reasoning || 0) +
+      Number((tok.cache as Record<string, unknown>)?.read || 0);
+    return {
+      model: label,
+      steps: Number(obj.steps || obj.calls || 0),
+      cost: Number(obj.cost || 0),
+      tokens: totalTok,
+    };
+  });
+
+  const toolsObj = (raw.tools && typeof raw.tools === 'object' ? raw.tools : {}) as Record<string, unknown>;
+  const usageArr = Array.isArray(toolsObj.usage) ? toolsObj.usage : [];
+  const tools = usageArr.slice(0, 12).map((t) => {
+    const obj = (t && typeof t === 'object' ? t : {}) as Record<string, unknown>;
+    return {
+      name: String(obj.name || ''),
+      calls: Number(obj.calls || 0),
+      succeeded: Number(obj.succeeded || 0),
+      failed: Number(obj.failed || 0),
+      durationP50: typeof obj.durationP50 === 'number' ? obj.durationP50 : undefined,
+    };
+  });
+
+  return {
+    sessions: Number(raw.sessions || 0),
+    prompts: Number(raw.prompts || 0),
+    steps: Number(raw.steps || 0),
+    cost: Number(raw.cost || 0),
+    tokens: {
+      input: Number(tokensObj.input || 0),
+      output: Number(tokensObj.output || 0),
+      reasoning: Number(tokensObj.reasoning || 0),
+      cacheRead: Number(cacheObj.read || 0),
+      cacheWrite: Number(cacheObj.write || 0),
+    },
+    models,
+    tools,
+    updatedMs: Date.now(),
+  };
+}
+
+function opencodeDbPath(): string {
+  const xdgData = process.env.XDG_DATA_HOME?.trim() || path.join(os.homedir(), '.local', 'share');
+  return path.join(xdgData, 'opencode', 'opencode.db');
+}
+
+export class OpenCodeBridge {
+  private cliPathCache: { path: string | null; version: string | null; checkedMs: number } | null = null;
+  private serverProc: ChildProcessWithoutNullStreams | null = null;
+  private serverPort = 0;
+  private serverAuth = '';
+  private serverReadyPromise: Promise<void> | null = null;
+  private sseReq: http.ClientRequest | null = null;
+  private sseReconnectTimer: NodeJS.Timeout | null = null;
+  private sessionListeners = new Map<string, Set<ActiveSessionListener>>();
+  private cachedInspect: OpenCodeInspectResult | null = null;
+  private inspectInFlight: Promise<OpenCodeInspectResult> | null = null;
+  private statsCache: { stats7d: OpenCodeUsageStats | null; statsToday: OpenCodeUsageStats | null; fetchedAtMs: number } | null =
+    null;
+  private warmedDirs = new Set<string>();
+  private modelContextMap = new Map<string, number>();
+
+  constructor() {
+    process.once('exit', () => this.shutdown());
+  }
+
+  detectCli(force = false): { path: string | null; version: string | null } {
+    if (!force && this.cliPathCache && Date.now() - this.cliPathCache.checkedMs < 30_000) {
+      return { path: this.cliPathCache.path, version: this.cliPathCache.version };
+    }
+    const cliPath = resolveExecutable('opencode', process.env.AGENT_SUPERVISOR_OPENCODE_PATH, [
+      path.join(os.homedir(), '.opencode', 'bin', 'opencode'),
+    ]);
+    let version: string | null = null;
+    if (cliPath) {
+      try {
+        version = execFileSync(cliPath, ['--version'], {
+          encoding: 'utf8',
+          timeout: 4000,
+          stdio: ['ignore', 'pipe', 'ignore'],
+          windowsHide: true,
+        })
+          .trim()
+          .split(/\r?\n/)[0];
+      } catch {
+        version = null;
+      }
+    }
+    this.cliPathCache = { path: cliPath, version, checkedMs: Date.now() };
+    return { path: cliPath, version };
+  }
+
+  shutdown(): void {
+    if (this.sseReconnectTimer) {
+      clearTimeout(this.sseReconnectTimer);
+      this.sseReconnectTimer = null;
+    }
+    const oldSse = this.sseReq;
+    this.sseReq = null;
+    try {
+      oldSse?.destroy();
+    } catch {
+      // ignore
+    }
+    if (this.serverProc) {
+      const oldProc = this.serverProc;
+      this.serverProc = null;
+      this.serverPort = 0;
+      this.serverAuth = '';
+      this.serverReadyPromise = null;
+      try {
+        oldProc.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private scheduleSseReconnect(delayMs: number): void {
+    if (this.sseReconnectTimer) return;
+    if (!this.serverProc || this.serverProc.exitCode !== null || !this.serverPort) return;
+    this.sseReconnectTimer = setTimeout(() => {
+      this.sseReconnectTimer = null;
+      this.startSseLoop();
+    }, delayMs);
+  }
+
+  private async ensureServer(): Promise<void> {
+    if (this.serverProc && this.serverProc.exitCode === null && this.serverPort > 0) return;
+    if (this.serverReadyPromise) return this.serverReadyPromise;
+
+    const cli = this.detectCli();
+    if (!cli.path) throw new Error('未检测到本机 OpenCode CLI，请先安装 opencode。');
+
+    this.serverReadyPromise = new Promise<void>((resolve, reject) => {
+      const proc = spawn(cli.path!, ['serve', '--hostname', '127.0.0.1', '--port', '0'], {
+        cwd: os.homedir(),
+        env: { ...process.env },
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      this.serverProc = proc;
+      let buf = '';
+      let port = 0;
+      let pw = '';
+      let settled = false;
+
+      // Always drain stderr so the long-lived daemon never blocks on a full 64KB pipe
+      proc.stderr.resume();
+      proc.stdin.on('error', () => {});
+
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          if (this.serverProc === proc) this.shutdown();
+          else {
+            try {
+              proc.kill('SIGTERM');
+            } catch {
+              // ignore
+            }
+          }
+          reject(new Error('启动本机 OpenCode v2 服务超时'));
+        }
+      }, 15_000);
+
+      proc.on('error', (err) => {
+        if (this.serverProc === proc) {
+          this.serverProc = null;
+          this.serverPort = 0;
+          this.serverAuth = '';
+          this.serverReadyPromise = null;
+          this.warmedDirs.clear();
+        }
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error(`启动 OpenCode 服务失败: ${err.message}`));
+        }
+      });
+
+      const onStdout = (chunk: Buffer) => {
+        if (settled) return;
+        buf = (buf + chunk.toString('utf8')).slice(-16_384);
+        // Require a trailing newline so chunk boundaries never truncate port or password mid-token
+        const mUrl = buf.match(/listening on http:\/\/127\.0\.0\.1:(\d+)[^\r\n]*\r?\n/);
+        const mPw = buf.match(/password\s+(\S+)[^\r\n]*\r?\n/);
+        if (mUrl) port = Number(mUrl[1]);
+        if (mPw) pw = mPw[1];
+        if (port > 0 && pw && !settled) {
+          settled = true;
+          clearTimeout(timer);
+          buf = '';
+          proc.stdout.off('data', onStdout);
+          proc.stdout.resume();
+          this.serverPort = port;
+          this.serverAuth = 'Basic ' + Buffer.from(`opencode:${pw}`).toString('base64');
+          this.startSseLoop();
+          resolve();
+        }
+      };
+      proc.stdout.on('data', onStdout);
+
+      proc.on('exit', (code) => {
+        if (this.serverProc === proc) {
+          this.serverProc = null;
+          this.serverPort = 0;
+          this.serverAuth = '';
+          this.serverReadyPromise = null;
+          this.warmedDirs.clear();
+          // Fail any active turns listening on this crashed daemon instead of hanging forever
+          for (const [, set] of this.sessionListeners) {
+            for (const l of set) {
+              try {
+                l.onEvent({
+                  type: 'session.execution.failed',
+                  data: { error: `OpenCode 后台服务意外退出 (exit ${code ?? 'unknown'})` },
+                });
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error(`OpenCode 服务异常退出 (exit ${code ?? 'unknown'})`));
+        }
+      });
+    });
+
+    try {
+      await this.serverReadyPromise;
+    } catch (err) {
+      this.serverReadyPromise = null;
+      throw err;
+    }
+  }
+
+  private startSseLoop(): void {
+    if (!this.serverPort || !this.serverAuth || !this.serverProc || this.serverProc.exitCode !== null) return;
+    if (this.sseReconnectTimer) {
+      clearTimeout(this.sseReconnectTimer);
+      this.sseReconnectTimer = null;
+    }
+    const prevReq = this.sseReq;
+    this.sseReq = null;
+    try {
+      prevReq?.destroy();
+    } catch {
+      // ignore
+    }
+
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: this.serverPort,
+        path: '/api/event',
+        method: 'GET',
+        headers: {
+          Authorization: this.serverAuth,
+          Accept: 'text/event-stream',
+        },
+      },
+      (res) => {
+        if (this.sseReq !== req) {
+          res.resume();
+          return;
+        }
+        if ((res.statusCode ?? 0) !== 200) {
+          res.resume();
+          this.scheduleSseReconnect(1500);
+          return;
+        }
+        let buffer = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk: string) => {
+          if (this.sseReq !== req) return;
+          buffer += chunk;
+          const sepRe = /\r?\n\r?\n/;
+          let m: RegExpExecArray | null;
+          while ((m = sepRe.exec(buffer)) !== null) {
+            const rawBlock = buffer.slice(0, m.index);
+            buffer = buffer.slice(m.index + m[0].length);
+            this.handleSseBlock(rawBlock);
+          }
+        });
+        const onClosed = () => {
+          if (this.sseReq !== req) return;
+          this.scheduleSseReconnect(1000);
+        };
+        res.on('end', onClosed);
+        res.on('close', onClosed);
+        res.on('error', onClosed);
+      },
+    );
+    req.on('error', () => {
+      if (this.sseReq !== req) return;
+      this.scheduleSseReconnect(1500);
+    });
+    this.sseReq = req;
+    req.end();
+  }
+
+  private handleSseBlock(block: string): void {
+    const dataLines: string[] = [];
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    const raw = dataLines.join('\n');
+    let evt: Record<string, unknown>;
+    try {
+      evt = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    const data = (evt.data && typeof evt.data === 'object' ? evt.data : {}) as Record<string, unknown>;
+    const durable = (evt.durable && typeof evt.durable === 'object' ? evt.durable : {}) as Record<string, unknown>;
+    const form = (data.form && typeof data.form === 'object' ? data.form : {}) as Record<string, unknown>;
+    const sid = String(
+      data.sessionID ||
+        durable.aggregateID ||
+        form.sessionID ||
+        (data.session && typeof data.session === 'object' ? (data.session as Record<string, unknown>).id : '') ||
+        '',
+    );
+    if (!sid) return;
+    const listeners = this.sessionListeners.get(sid);
+    if (!listeners) return;
+    for (const listener of listeners) {
+      try {
+        listener.onEvent(evt);
+      } catch {
+        // isolate listener errors
+      }
+    }
+  }
+
+  private apiRequest<T = unknown>(
+    method: string,
+    apiPath: string,
+    body?: unknown,
+    timeoutMs = 15_000,
+  ): Promise<T> {
+    return new Promise((resolve, reject) => {
+      if (!this.serverPort) return reject(new Error('OpenCode 服务未就绪'));
+      const payload = body !== undefined ? JSON.stringify(body) : undefined;
+      const headers: Record<string, string | number> = {
+        Authorization: this.serverAuth,
+        Accept: 'application/json',
+      };
+      if (payload !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        headers['Content-Length'] = Buffer.byteLength(payload);
+      }
+      let done = false;
+      const settleResolve = (val: T) => {
+        if (done) return;
+        done = true;
+        resolve(val);
+      };
+      const settleReject = (err: Error) => {
+        if (done) return;
+        done = true;
+        reject(err);
+      };
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: this.serverPort,
+          path: apiPath,
+          method,
+          headers,
+          timeout: timeoutMs,
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.on('end', () => {
+            const text = Buffer.concat(chunks).toString('utf8');
+            const code = res.statusCode ?? 0;
+            if (code >= 400) {
+              return settleReject(new Error(`OpenCode API ${method} ${apiPath} HTTP ${code}: ${text.slice(0, 300)}`));
+            }
+            if (!text.trim() || code === 204) return settleResolve(undefined as T);
+            try {
+              settleResolve(JSON.parse(text) as T);
+            } catch {
+              settleResolve(text as T);
+            }
+          });
+          res.on('error', (err) => settleReject(err));
+          res.on('close', () => {
+            if (!res.complete) {
+              settleReject(new Error(`OpenCode API ${method} ${apiPath} 连接意外中断`));
+            }
+          });
+        },
+      );
+      req.on('timeout', () => {
+        req.destroy(new Error(`OpenCode API ${method} ${apiPath} 超时`));
+      });
+      req.on('error', (err) => settleReject(err));
+      if (payload !== undefined) req.write(payload);
+      req.end();
+    });
+  }
+
+  private async warmLocation(dir: string): Promise<void> {
+    const safeDir = dir && fs.existsSync(dir) ? dir : os.homedir();
+    if (this.warmedDirs.has(safeDir)) return;
+    const q = new URLSearchParams({ 'location[directory]': safeDir }).toString();
+    try {
+      const first = (await this.apiRequest<{ data?: unknown[] }>('GET', `/api/model?${q}`))?.data;
+      if (Array.isArray(first) && first.length > 0) {
+        // Give user plugins up to 1.8s on very first location boot to finish populating config
+        await new Promise((r) => setTimeout(r, 1500));
+        this.warmedDirs.add(safeDir);
+        return;
+      }
+      for (let i = 0; i < 8; i++) {
+        await new Promise((r) => setTimeout(r, 450));
+        const res = (await this.apiRequest<{ data?: unknown[] }>('GET', `/api/model?${q}`))?.data;
+        if (Array.isArray(res) && res.length > 0) {
+          this.warmedDirs.add(safeDir);
+          return;
+        }
+      }
+    } catch {
+      // ignore warmup errors
+    }
+  }
+
+  private async fetchStatsCli(days: number, full: boolean): Promise<OpenCodeUsageStats | null> {
+    const cli = this.detectCli();
+    if (!cli.path) return null;
+    return new Promise((resolve) => {
+      const args = ['stats', '--days', String(days), '--cost', '--json'];
+      if (full) args.push('--models', '--tools');
+      execFile(cli.path!, args, { encoding: 'utf8', timeout: 10_000, windowsHide: true }, (err, stdout) => {
+        if (err || !stdout) return resolve(null);
+        try {
+          resolve(parseStatsPayload(JSON.parse(stdout) as Record<string, unknown>));
+        } catch {
+          resolve(null);
+        }
+      });
+    });
+  }
+
+  private statsInFlight = false;
+
+  private refreshStatsBackground(force = false): void {
+    if (this.statsInFlight) return;
+    if (!force && this.statsCache && Date.now() - this.statsCache.fetchedAtMs < 180_000) return;
+    this.statsInFlight = true;
+    void Promise.all([this.fetchStatsCli(7, true), this.fetchStatsCli(0, false)])
+      .then(([stats7d, statsToday]) => {
+        this.statsCache = { stats7d, statsToday, fetchedAtMs: Date.now() };
+        if (this.cachedInspect) {
+          this.cachedInspect = { ...this.cachedInspect, stats7d, statsToday };
+        }
+      })
+      .finally(() => {
+        this.statsInFlight = false;
+      });
+  }
+
+  async inspect(cwd = '', force = false): Promise<OpenCodeInspectResult> {
+    const age = this.cachedInspect ? Date.now() - this.cachedInspect.fetchedAtMs : Infinity;
+    if (!force && this.cachedInspect) {
+      if (age >= 120_000 && !this.inspectInFlight) {
+        const bg = this.runInspect(cwd, false).then((res) => {
+          this.cachedInspect = res;
+          return res;
+        }).finally(() => {
+          if (this.inspectInFlight === bg) this.inspectInFlight = null;
+        });
+        this.inspectInFlight = bg;
+      }
+      return this.cachedInspect;
+    }
+    if (!force && this.inspectInFlight) return this.inspectInFlight;
+
+    const job = this.runInspect(cwd, force);
+    this.inspectInFlight = job;
+    try {
+      const res = await job;
+      this.cachedInspect = res;
+      return res;
+    } finally {
+      if (this.inspectInFlight === job) this.inspectInFlight = null;
+    }
+  }
+
+  private async runInspect(cwd: string, force: boolean): Promise<OpenCodeInspectResult> {
+    const cli = this.detectCli(force);
+    const emptyCaps: OpenCodeCapabilities = { agents: [], commands: [], skills: [], mcps: [], plugins: [] };
+    if (!cli.path) {
+      return {
+        status: { available: false, path: null, version: null, error: '未在 PATH 中找到 opencode CLI' },
+        models: [],
+        capabilities: emptyCaps,
+        quota: null,
+        stats7d: null,
+        statsToday: null,
+        fetchedAtMs: Date.now(),
+      };
+    }
+
+    const safeDir = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
+    const q = new URLSearchParams({ 'location[directory]': safeDir }).toString();
+
+    try {
+      await this.ensureServer();
+      await this.warmLocation(safeDir);
+
+      const [modelsRes, defaultModelRes, agentsRes, commandsRes, skillsRes, mcpRes, pluginsRes, usageLimitsRes] =
+        await Promise.all([
+          this.apiRequest<{ data?: Array<Record<string, unknown>> }>('GET', `/api/model?${q}`).catch(() => ({ data: [] })),
+          this.apiRequest<{ data?: Record<string, unknown> | null }>('GET', `/api/model/default?${q}`).catch(() => ({
+            data: null,
+          })),
+          this.apiRequest<{ data?: Array<Record<string, unknown>> }>('GET', `/api/agent?${q}`).catch(() => ({ data: [] })),
+          this.apiRequest<{ data?: Array<Record<string, unknown>> }>('GET', `/api/command?${q}`).catch(() => ({
+            data: [],
+          })),
+          this.apiRequest<{ data?: Array<Record<string, unknown>> }>('GET', `/api/skill?${q}`).catch(() => ({ data: [] })),
+          this.apiRequest<{ data?: Array<Record<string, unknown>> }>('GET', `/api/mcp?${q}`).catch(() => ({ data: [] })),
+          this.apiRequest<{ data?: Array<Record<string, unknown>> }>('GET', `/api/plugin?${q}`).catch(() => ({ data: [] })),
+          this.apiRequest<{ data?: Record<string, unknown> | null }>('GET', `/api/experimental/usage/limits?${q}`).catch(
+            () => ({ data: null }),
+          ),
+        ]);
+
+      const defaultModelObj = defaultModelRes?.data;
+      const defaultFullId =
+        defaultModelObj && defaultModelObj.providerID && defaultModelObj.id
+          ? `${defaultModelObj.providerID}/${defaultModelObj.id}`
+          : null;
+
+      const byId = new Map<string, ModelDescriptor>();
+      for (const m of modelsRes?.data || []) {
+        const providerId = String(m.providerID || '');
+        const modelId = String(m.id || m.modelID || '');
+        if (!providerId || !modelId) continue;
+        const fullId = `${providerId}/${modelId}`;
+        const variantsRaw = Array.isArray(m.variants) ? (m.variants as Array<Record<string, unknown>>) : [];
+        const efforts = variantsRaw.map((v) => String(v.id || '')).filter(Boolean);
+        const limit = (m.limit && typeof m.limit === 'object' ? m.limit : {}) as Record<string, unknown>;
+        const costArr = Array.isArray(m.cost) ? m.cost : m.cost ? [m.cost] : [];
+        const cost0 = (costArr[0] && typeof costArr[0] === 'object' ? costArr[0] : {}) as Record<string, unknown>;
+        const cacheCost = (cost0.cache && typeof cost0.cache === 'object' ? cost0.cache : {}) as Record<string, unknown>;
+        const ctxLimit = typeof limit.context === 'number' ? limit.context : undefined;
+        if (ctxLimit) this.modelContextMap.set(fullId, ctxLimit);
+        byId.set(fullId, {
+          id: fullId,
+          modelId,
+          providerId,
+          displayName: String(m.name || modelId),
+          efforts,
+          contextWindow: ctxLimit,
+          outputLimit: typeof limit.output === 'number' ? limit.output : undefined,
+          isDefault: fullId === defaultFullId,
+          cost:
+            typeof cost0.input === 'number' || typeof cost0.output === 'number'
+              ? {
+                  input: typeof cost0.input === 'number' ? cost0.input : undefined,
+                  output: typeof cost0.output === 'number' ? cost0.output : undefined,
+                  cacheRead: typeof cacheCost.read === 'number' ? cacheCost.read : undefined,
+                }
+              : undefined,
+        });
+      }
+
+      // Merge user custom providers from opencode.json (without secrets) so all configured models show up
+      const cfgExtra = readOpenCodeConfigModels();
+      for (const m of cfgExtra.models) {
+        if (!byId.has(m.id)) {
+          if (m.contextWindow) this.modelContextMap.set(m.id, m.contextWindow);
+          byId.set(m.id, m);
+        }
+      }
+
+      const agents = (agentsRes?.data || [])
+        .filter((a) => !a.hidden && a.id !== 'compaction' && a.id !== 'title' && a.id !== 'summary')
+        .map((a) => ({
+          id: String(a.id || a.name || ''),
+          name: String(a.name || a.id || ''),
+          mode: typeof a.mode === 'string' ? a.mode : undefined,
+          description: typeof a.description === 'string' ? a.description : undefined,
+        }))
+        .filter((a) => a.id);
+
+      const commands = (commandsRes?.data || [])
+        .map((c) => ({
+          name: String(c.name || ''),
+          description: typeof c.description === 'string' ? c.description : undefined,
+        }))
+        .filter((c) => c.name);
+
+      const skills = (skillsRes?.data || [])
+        .map((s) => ({
+          id: String(s.id || s.name || ''),
+          name: String(s.name || s.id || ''),
+          description: typeof s.description === 'string' ? s.description : undefined,
+        }))
+        .filter((s) => s.id);
+
+      const mcps = (mcpRes?.data || [])
+        .map((m) => ({
+          name: String(m.name || m.id || ''),
+          status: typeof m.status === 'string' ? m.status : undefined,
+        }))
+        .filter((m) => m.name);
+
+      const pluginsFromApi = (pluginsRes?.data || [])
+        .map((p) => ({
+          id: String(p.id || p.name || ''),
+          name: typeof p.name === 'string' ? p.name : undefined,
+        }))
+        .filter((p) => p.id);
+      const plugins = pluginsFromApi.length > 0 ? pluginsFromApi : cfgExtra.plugins;
+
+      // Refresh usage stats in background so inspect/force-refresh stays fast (<100ms)
+      this.refreshStatsBackground(force);
+
+      // Quota: check native /api/experimental/usage/limits first, then local usage-stat cache
+      let quota: OpenCodeQuota | null = null;
+      const ul = usageLimitsRes?.data;
+      if (ul && typeof ul === 'object') {
+        const windows: QuotaWindow[] = [];
+        for (const [k, v] of Object.entries(ul)) {
+          if (v && typeof v === 'object') {
+            const obj = v as Record<string, unknown>;
+            const pct = typeof obj.percent === 'number' ? obj.percent : obj.usedPercent;
+            if (typeof pct === 'number') {
+              windows.push({
+                key: k,
+                label: k,
+                windowMinutes: null,
+                usedPercent: Math.max(0, Math.min(100, pct)),
+                remainingPercent: Math.max(0, Math.min(100, 100 - pct)),
+                resetsAtMs: typeof obj.resetsAt === 'number' ? obj.resetsAt : null,
+              });
+            }
+          }
+        }
+        if (windows.length > 0) {
+          quota = { plan: 'OpenCode', windows, updatedMs: Date.now(), source: 'api' };
+        }
+      }
+      if (!quota) quota = readCachedOpenCodeQuota();
+
+      return {
+        status: {
+          available: true,
+          path: cli.path,
+          version: cli.version,
+          defaultModel: defaultFullId,
+          defaultAgent: agents.find((a) => a.id === 'build')?.id || agents[0]?.id || 'build',
+        },
+        models: Array.from(byId.values()),
+        capabilities: { agents, commands, skills, mcps, plugins },
+        quota,
+        stats7d: this.statsCache?.stats7d || null,
+        statsToday: this.statsCache?.statsToday || null,
+        fetchedAtMs: Date.now(),
+      };
+    } catch (err) {
+      return {
+        status: {
+          available: true,
+          path: cli.path,
+          version: cli.version,
+          error: err instanceof Error ? err.message : String(err),
+        },
+        models: readOpenCodeConfigModels().models,
+        capabilities: emptyCaps,
+        quota: readCachedOpenCodeQuota(),
+        stats7d: this.statsCache?.stats7d || null,
+        statsToday: this.statsCache?.statsToday || null,
+        fetchedAtMs: Date.now(),
+      };
+    }
+  }
+
+  async getSessionDiff(sessionId: string): Promise<DiffFile[]> {
+    if (!sessionId) return [];
+    try {
+      await this.ensureServer();
+      const res = await this.apiRequest<{ data?: Array<Record<string, unknown>> }>(
+        'GET',
+        `/api/session/${encodeURIComponent(sessionId)}/diff?context=3`,
+      );
+      return (res?.data || []).map((d) => {
+        const st = String(d.status || 'modified');
+        const kind: DiffFile['kind'] = st === 'added' ? 'added' : st === 'deleted' ? 'deleted' : 'modified';
+        const patch = String(d.patch || '');
+        const fallbackCounts = countPatchStats(patch);
+        return {
+          path: String(d.file || ''),
+          kind,
+          additions: typeof d.additions === 'number' ? d.additions : fallbackCounts.additions,
+          deletions: typeof d.deletions === 'number' ? d.deletions : fallbackCounts.deletions,
+          patch,
+          truncated: Boolean(d.more),
+          source: 'native' as const,
+        };
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  async getSessionContextUsage(sessionId: string): Promise<ContextUsage | null> {
+    if (!sessionId) return null;
+    try {
+      await this.ensureServer();
+      const res = await this.apiRequest<{ data?: Record<string, unknown> }>(
+        'GET',
+        `/api/experimental/session/${encodeURIComponent(sessionId)}/context/usage`,
+      );
+      const data = res?.data;
+      if (!data) return null;
+      const win = (data.window && typeof data.window === 'object' ? data.window : {}) as Record<string, unknown>;
+      const cache = (data.cache && typeof data.cache === 'object' ? data.cache : {}) as Record<string, unknown>;
+      const cacheLast = (cache.last && typeof cache.last === 'object' ? cache.last : {}) as Record<string, unknown>;
+      const modelRef = (win.model && typeof win.model === 'object' ? win.model : {}) as Record<string, unknown>;
+      const fullModelId = modelRef.providerID && modelRef.id ? `${modelRef.providerID}/${modelRef.id}` : '';
+
+      const used = Number(win.measured || data.estimatedTotal || 0);
+      const limit = Number(win.limit || (fullModelId ? this.modelContextMap.get(fullModelId) : 0) || 0);
+      const promptInfo = (data.prompt && typeof data.prompt === 'object' ? data.prompt : {}) as Record<string, unknown>;
+      const sumTokens = (arr: unknown) =>
+        Array.isArray(arr)
+          ? arr.reduce((acc, item) => acc + Number((item as Record<string, unknown>)?.tokens || 0), 0)
+          : undefined;
+
+      return {
+        usedTokens: used,
+        limitTokens: limit,
+        percent: limit > 0 ? Math.min(100, Math.round((used / limit) * 1000) / 10) : null,
+        lastOutput: Number(win.lastOutput || 0),
+        lastReasoning: Number(win.lastReasoning || 0),
+        cacheRead: Number(cacheLast.cacheRead || 0),
+        cacheWrite: Number(cacheLast.cacheWrite || 0),
+        compactions: Number(data.compactionCount || 0),
+        updatedMs: Date.now(),
+        breakdown: {
+          system: sumTokens(promptInfo.system),
+          tools: sumTokens(promptInfo.tools),
+          messages: sumTokens(promptInfo.messages),
+        },
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async compactSession(sessionId: string): Promise<void> {
+    await this.ensureServer();
+    await this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/compact`, { delivery: 'steer' });
+  }
+
+  async forkSession(sessionId: string): Promise<string> {
+    await this.ensureServer();
+    const res = await this.apiRequest<{ data?: { id?: string } }>(
+      'POST',
+      `/api/session/${encodeURIComponent(sessionId)}/fork`,
+      {},
+    );
+    const id = res?.data?.id;
+    if (!id) throw new Error('OpenCode 未返回分叉后的会话 ID');
+    return id;
+  }
+
+  async runSlashCommand(sessionId: string, name: string, text = ''): Promise<void> {
+    await this.ensureServer();
+    await this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/command`, {
+      name: name.replace(/^\//, ''),
+      text,
+      delivery: 'steer',
+    });
+  }
+
+  async revertSession(sessionId: string, action: 'stage' | 'commit' | 'clear', messageId?: string): Promise<void> {
+    await this.ensureServer();
+    const base = `/api/session/${encodeURIComponent(sessionId)}/revert`;
+    if (action === 'clear') {
+      await this.apiRequest('DELETE', base);
+    } else if (action === 'commit') {
+      await this.apiRequest('POST', `${base}/commit`, {});
+    } else {
+      let targetMsg = messageId;
+      if (!targetMsg) {
+        const msgs = await this.apiRequest<{ data?: Array<Record<string, unknown>> }>(
+          'GET',
+          `/api/session/${encodeURIComponent(sessionId)}/message`,
+        );
+        const userMsg = [...(msgs?.data || [])].reverse().find((m) => m.type === 'user');
+        targetMsg = userMsg ? String(userMsg.id) : undefined;
+      }
+      if (!targetMsg) throw new Error('找不到可回滚的 OpenCode 消息节点');
+      await this.apiRequest('POST', `${base}/stage`, { messageID: targetMsg, files: true });
+    }
+  }
+
+  startTurn(opts: OpenCodeTurnOptions, callbacks: OpenCodeTurnCallbacks): ActiveOpenCodeTurn {
+    let sessionId = opts.resumeSessionId || '';
+    let finished = false;
+    let interrupted = false;
+    let textBuf = '';
+    let needsTextBreak = false;
+    let reasoningBuf = '';
+    let reasoningId = `oc-r-${Date.now()}`;
+    let reasoningStartMs = 0;
+    const toolMap = new Map<string, TimelineEvent>();
+    const toolStartMs = new Map<string, number>();
+    const openPermissions = new Map<string, string>(); // questionId -> permissionID
+    const openForms = new Map<string, { formId: string; fieldIds: string[] }>(); // questionId -> form meta
+    let listener: ActiveSessionListener | null = null;
+    let pollTimer: NodeJS.Timeout | null = null;
+    let interruptTimer: NodeJS.Timeout | null = null;
+    let pollInFlight = false;
+    let consecutivePollErrors = 0;
+    let promptSentMs = 0;
+    let prevTimeIdle = 0;
+    let priorLastAssistantId = '';
+    let sawBusySincePrompt = false;
+
+    const detach = () => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (interruptTimer) {
+        clearTimeout(interruptTimer);
+        interruptTimer = null;
+      }
+      if (listener && sessionId) {
+        const set = this.sessionListeners.get(sessionId);
+        set?.delete(listener);
+        if (set && set.size === 0) this.sessionListeners.delete(sessionId);
+      }
+      listener = null;
+    };
+
+    const finish = async (status: 'completed' | 'aborted' | 'failed', errMsg = '') => {
+      if (finished) return;
+      finished = true;
+      detach();
+      if (sessionId) {
+        try {
+          const [diffs, ctx] = await Promise.all([
+            this.getSessionDiff(sessionId),
+            this.getSessionContextUsage(sessionId),
+          ]);
+          if (diffs.length > 0) callbacks.onDiffs(diffs);
+          if (ctx) {
+            callbacks.onUsage(ctx, {
+              input: ctx.usedTokens,
+              output: ctx.lastOutput || 0,
+              reasoning: ctx.lastReasoning || 0,
+              cacheRead: ctx.cacheRead || 0,
+              cacheWrite: ctx.cacheWrite || 0,
+              total: ctx.usedTokens,
+            });
+          }
+          if (!textBuf && status === 'completed') {
+            const msgs = await this.apiRequest<{ data?: Array<Record<string, unknown>> }>(
+              'GET',
+              `/api/session/${encodeURIComponent(sessionId)}/message`,
+            );
+            const lastAssistant = [...(msgs?.data || [])].reverse().find((m) => m.type === 'assistant');
+            const lastId = lastAssistant ? String(lastAssistant.id || '') : '';
+            const lastTs = Number(lastAssistant?.timeCreated || lastAssistant?.time_created || 0);
+            const isFreshMsg =
+              Boolean(lastAssistant) &&
+              (!priorLastAssistantId || lastId !== priorLastAssistantId) &&
+              (!lastTs || lastTs >= promptSentMs - 2000);
+            if (isFreshMsg && lastAssistant && Array.isArray(lastAssistant.content)) {
+              const parts = (lastAssistant.content as Array<Record<string, unknown>>)
+                .filter((p) => p.type === 'text' && typeof p.text === 'string')
+                .map((p) => String(p.text));
+              if (parts.length > 0) textBuf = parts.join('\n');
+            }
+          }
+        } catch {
+          // ignore post-finish fetch errors
+        }
+      }
+      callbacks.onDone(status, textBuf, errMsg);
+    };
+
+    const handleEvent = (evt: Record<string, unknown>) => {
+      if (finished) return;
+      const type = String(evt.type || '');
+      const data = (evt.data && typeof evt.data === 'object' ? evt.data : {}) as Record<string, unknown>;
+      const ts = Date.now();
+
+      if (type === 'session.text.delta') {
+        const delta = String(data.delta || data.text || '');
+        if (delta) {
+          if (needsTextBreak && textBuf && !textBuf.endsWith('\n') && !delta.startsWith('\n')) {
+            textBuf += '\n\n';
+          }
+          needsTextBreak = false;
+          textBuf += delta;
+          callbacks.onTextDelta(textBuf);
+        }
+      } else if (type === 'session.reasoning.started') {
+        reasoningId = `oc-r-${Date.now().toString(36)}`;
+        reasoningBuf = '';
+        reasoningStartMs = ts;
+      } else if (type === 'session.reasoning.delta') {
+        const delta = String(data.delta || data.text || '');
+        if (delta) {
+          if (!reasoningStartMs) reasoningStartMs = ts;
+          reasoningBuf += delta;
+          callbacks.onEvent({
+            id: reasoningId,
+            ts,
+            kind: 'reasoning',
+            title: '思考过程',
+            text: reasoningBuf.slice(-6000),
+            status: 'running',
+          });
+        }
+      } else if (type === 'session.reasoning.ended') {
+        if (reasoningBuf) {
+          callbacks.onEvent({
+            id: reasoningId,
+            ts,
+            kind: 'reasoning',
+            title: '思考过程',
+            text: reasoningBuf.slice(-6000),
+            status: 'ok',
+            durationMs: reasoningStartMs ? Math.max(1, ts - reasoningStartMs) : undefined,
+          });
+        }
+        reasoningStartMs = 0;
+      } else if (type === 'session.tool.called' || type === 'session.tool.input.ended') {
+        if (textBuf) needsTextBreak = true;
+        const callId = String(data.callID || data.callId || data.id || `tool-${ts}`);
+        const rawName = String(data.tool || data.toolName || data.name || '').trim();
+        const inputObj = data.input && typeof data.input === 'object' ? (data.input as Record<string, unknown>) : null;
+        const inputStr = data.input ? (typeof data.input === 'string' ? data.input : JSON.stringify(data.input)) : '';
+        const extractedCmd =
+          typeof inputObj?.command === 'string'
+            ? inputObj.command.trim()
+            : typeof inputObj?.cmd === 'string'
+              ? inputObj.cmd.trim()
+              : '';
+        const name = rawName || (extractedCmd ? 'shell' : 'tool');
+        const isShell =
+          Boolean(extractedCmd) || name === 'shell' || name === 'bash' || name === 'execute' || name === 'run_command';
+        const displayCmd = extractedCmd || inputStr;
+        if (!toolStartMs.has(callId)) toolStartMs.set(callId, ts);
+        const ev: TimelineEvent = {
+          id: callId,
+          ts,
+          kind: isShell ? 'command' : 'tool',
+          title: isShell ? displayCmd.slice(0, 140) || name : `${name}${inputStr ? `: ${inputStr.slice(0, 110)}` : ''}`,
+          command: isShell ? displayCmd : `${name}(${inputStr.slice(0, 240)})`,
+          status: 'running',
+        };
+        toolMap.set(callId, ev);
+        callbacks.onEvent(ev);
+      } else if (type === 'session.tool.progress') {
+        const callId = String(data.callID || data.callId || '');
+        const existing = toolMap.get(callId);
+        if (existing) {
+          const out = String(data.output || data.delta || data.message || '');
+          existing.output = ((existing.output || '') + out).slice(-8000);
+          callbacks.onEvent({ ...existing, ts });
+        }
+      } else if (type === 'session.tool.success' || type === 'session.tool.failed') {
+        if (textBuf) needsTextBreak = true;
+        const callId = String(data.callID || data.callId || data.id || `tool-${ts}`);
+        const startedAt = toolStartMs.get(callId) || ts;
+        const durationMs = Math.max(1, ts - startedAt);
+        const existing = toolMap.get(callId) || {
+          id: callId,
+          ts,
+          kind: 'tool' as const,
+          title: String(data.tool || data.name || 'tool'),
+        };
+        const output =
+          typeof data.output === 'string'
+            ? data.output
+            : data.error
+              ? String(typeof data.error === 'string' ? data.error : JSON.stringify(data.error))
+              : '';
+        existing.status = type === 'session.tool.success' ? 'ok' : 'error';
+        existing.durationMs = durationMs;
+        if (output) existing.output = output.slice(-8000);
+        callbacks.onEvent({ ...existing, ts });
+        // Refresh native diffs right after a file-editing tool succeeds
+        const toolName = String(data.tool || existing.title || '').toLowerCase();
+        if (
+          type === 'session.tool.success' &&
+          (toolName.includes('edit') || toolName.includes('write') || toolName.includes('patch') || toolName.includes('shell'))
+        ) {
+          void this.getSessionDiff(sessionId)
+            .then((d) => {
+              if (!finished && d.length > 0) callbacks.onDiffs(d);
+            })
+            .catch(() => {});
+        }
+      } else if (type === 'session.usage.updated') {
+        const tok = (data.tokens && typeof data.tokens === 'object' ? data.tokens : {}) as Record<string, unknown>;
+        const cache = (tok.cache && typeof tok.cache === 'object' ? tok.cache : {}) as Record<string, unknown>;
+        const tokenUsage: TokenUsage = {
+          input: Number(tok.input || 0),
+          output: Number(tok.output || 0),
+          reasoning: Number(tok.reasoning || 0),
+          cacheRead: Number(cache.read || 0),
+          cacheWrite: Number(cache.write || 0),
+          total: Number(tok.input || 0) + Number(tok.output || 0) + Number(tok.reasoning || 0) + Number(cache.read || 0),
+          costUsd: typeof data.cost === 'number' ? data.cost : undefined,
+        };
+        void this.getSessionContextUsage(sessionId)
+          .then((ctx) => {
+            if (!finished) callbacks.onUsage(ctx, tokenUsage);
+          })
+          .catch(() => {});
+      } else if (type === 'session.compaction.started') {
+        callbacks.onCompaction('started');
+        callbacks.onEvent({ id: `oc-cmp-${ts}`, ts, kind: 'compaction', title: 'OpenCode 正在压缩上下文...', status: 'running' });
+      } else if (type === 'session.compaction.ended') {
+        callbacks.onCompaction('completed');
+        callbacks.onEvent({ id: `oc-cmp-${ts}`, ts, kind: 'compaction', title: 'OpenCode 上下文压缩完成', status: 'ok' });
+      } else if (type === 'permission.asked') {
+        const reqId = String(data.id || '');
+        if (!reqId) return;
+        const qid = `oc-perm-${reqId}`;
+        openPermissions.set(qid, reqId);
+        const action = String(data.action || '操作');
+        const resource = String(data.resource || data.pattern || '');
+        callbacks.onQuestion({
+          questionId: qid,
+          kind: 'permission',
+          title: `OpenCode 权限请求：${action}`,
+          prompt: `OpenCode 请求执行权限：${action}${resource ? `\n目标：${resource}` : ''}`,
+          details: data,
+          options: [
+            { label: '允许本次 (once)', value: 'once', description: '仅批准本次操作' },
+            { label: '始终允许 (always)', value: 'always', description: '后续同类操作自动批准' },
+            { label: '拒绝 (reject)', value: 'reject', description: '拒绝该权限请求' },
+          ],
+          allowFreeText: true,
+          nativeRequestId: reqId,
+        });
+      } else if (type === 'permission.replied') {
+        const reqId = String(data.id || '');
+        const qid = `oc-perm-${reqId}`;
+        if (openPermissions.delete(qid)) callbacks.onQuestionResolved(qid);
+      } else if (type === 'form.created') {
+        const form = (data.form && typeof data.form === 'object' ? data.form : data) as Record<string, unknown>;
+        const formId = String(form.id || '');
+        if (!formId) return;
+        const qid = `oc-form-${formId}`;
+        const rawFields = Array.isArray(form.fields) ? (form.fields as Array<Record<string, unknown>>) : [];
+        const fields: QuestionField[] = rawFields.map((f, idx) => {
+          const fid = String(f.id || f.name || f.key || `field_${idx + 1}`);
+          const optsRaw = Array.isArray(f.options) ? (f.options as Array<Record<string, unknown>>) : [];
+          return {
+            id: fid,
+            label: String(f.label || f.title || fid),
+            prompt: String(f.description || f.prompt || f.label || ''),
+            options: optsRaw.map((o) => ({
+              label: String(o.label || o.value || o),
+              value: String(o.value || o.label || o),
+              description: typeof o.description === 'string' ? o.description : undefined,
+            })),
+            allowFreeText: true,
+          };
+        });
+        const firstField = fields[0];
+        openForms.set(qid, { formId, fieldIds: fields.map((f) => f.id) });
+        callbacks.onQuestion({
+          questionId: qid,
+          kind: 'form',
+          title: String(form.title || firstField?.label || 'OpenCode 提问'),
+          prompt:
+            String(form.description || '') ||
+            fields
+              .map((f) => (fields.length > 1 ? `[${f.label}] ${f.prompt || ''}` : f.prompt || f.label))
+              .filter(Boolean)
+              .join('\n\n') ||
+            '请回答 OpenCode 的提问',
+          details: form,
+          options: firstField?.options || [],
+          fields,
+          allowFreeText: true,
+          nativeRequestId: formId,
+        });
+      } else if (type === 'form.replied' || type === 'form.cancelled') {
+        const formId = String(data.formID || data.id || '');
+        const qid = `oc-form-${formId}`;
+        if (openForms.delete(qid)) callbacks.onQuestionResolved(qid);
+      } else if (type === 'session.execution.started' || type === 'session.busy') {
+        sawBusySincePrompt = true;
+      } else if (type === 'session.execution.succeeded') {
+        void finish('completed');
+      } else if (type === 'session.execution.interrupted') {
+        void finish('aborted');
+      } else if (type === 'session.execution.failed') {
+        const errText =
+          typeof data.error === 'string'
+            ? data.error
+            : data.error && typeof data.error === 'object'
+              ? String((data.error as Record<string, unknown>).message || JSON.stringify(data.error))
+              : 'OpenCode 执行失败';
+        void finish('failed', errText);
+      }
+    };
+
+    (async () => {
+      try {
+        await this.ensureServer();
+        if (finished || interrupted) {
+          void finish('aborted');
+          return;
+        }
+        await this.warmLocation(opts.workdir);
+        if (finished || interrupted) {
+          void finish('aborted');
+          return;
+        }
+
+        // Resolve model & variant: even when model follows CLI default, honor user's chosen thinking variant!
+        let parsedModel = opts.model ? parseModelString(opts.model) : null;
+        if (!parsedModel && opts.variant) {
+          let fallbackDefault = this.cachedInspect?.status.defaultModel || '';
+          if (!fallbackDefault) {
+            try {
+              const q = new URLSearchParams({ 'location[directory]': opts.workdir }).toString();
+              const defRes = await this.apiRequest<{ data?: { providerID?: string; id?: string } | null }>(
+                'GET',
+                `/api/model/default?${q}`,
+              );
+              if (defRes?.data?.providerID && defRes.data.id) {
+                fallbackDefault = `${defRes.data.providerID}/${defRes.data.id}`;
+              }
+            } catch {
+              // ignore
+            }
+          }
+          if (fallbackDefault) parsedModel = parseModelString(fallbackDefault);
+        }
+        if (finished || interrupted) {
+          void finish('aborted');
+          return;
+        }
+        const modelRef = parsedModel
+          ? {
+              providerID: parsedModel.providerID,
+              id: parsedModel.id,
+              ...(opts.variant ? { variant: opts.variant } : {}),
+            }
+          : undefined;
+
+        // Enforce read-only agent when mode === 'read-only'
+        let effectiveAgent = opts.agent || '';
+        let effectivePrompt = opts.prompt;
+        if (opts.mode === 'read-only') {
+          const availableAgents = this.cachedInspect?.capabilities.agents.map((a) => a.id) || [];
+          const readonlyAgents = new Set(['plan', 'explore', 'review', 'ask']);
+          if (!readonlyAgents.has(effectiveAgent.toLowerCase())) {
+            if (availableAgents.includes('plan')) effectiveAgent = 'plan';
+            else if (availableAgents.includes('explore')) effectiveAgent = 'explore';
+            else effectiveAgent = 'plan';
+          }
+          effectivePrompt = `[只读审查模式：严禁修改、新建或删除任何文件，仅允许只读分析与检查]\n\n${opts.prompt}`;
+        }
+
+        if (!sessionId) {
+          const created = await this.apiRequest<{ data?: { id?: string } }>('POST', '/api/session', {
+            title: opts.title.slice(0, 120),
+            location: { directory: opts.workdir },
+            ...(effectiveAgent ? { agent: effectiveAgent } : {}),
+            ...(modelRef ? { model: modelRef } : {}),
+          });
+          sessionId = String(created?.data?.id || '');
+          if (!sessionId) throw new Error('OpenCode 未返回会话 ID');
+        } else {
+          // Capture previous idle timestamp & last assistant message ID so resumed turns never reuse prior-turn state
+          try {
+            const [prev, prevMsgs] = await Promise.all([
+              this.apiRequest<{ data?: Record<string, unknown> }>('GET', `/api/session/${encodeURIComponent(sessionId)}`),
+              this.apiRequest<{ data?: Array<Record<string, unknown>> }>(
+                'GET',
+                `/api/session/${encodeURIComponent(sessionId)}/message`,
+              ).catch(() => ({ data: [] })),
+            ]);
+            const ps = prev?.data;
+            if (ps) {
+              prevTimeIdle = Number(ps.timeIdle || (ps.time as Record<string, unknown>)?.idle || 0);
+            }
+            const lastA = [...(prevMsgs?.data || [])].reverse().find((m) => m.type === 'assistant');
+            if (lastA?.id) priorLastAssistantId = String(lastA.id);
+          } catch {
+            prevTimeIdle = 0;
+          }
+          if (finished || interrupted) {
+            void finish('aborted');
+            return;
+          }
+          if (modelRef) {
+            await this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/model`, { model: modelRef });
+          }
+          if (effectiveAgent) {
+            await this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/agent`, { agent: effectiveAgent });
+          }
+        }
+
+        if (finished || interrupted) {
+          void finish('aborted');
+          return;
+        }
+
+        // Attach SSE listener BEFORE posting prompt so no early events are missed
+        listener = { dispatchId: opts.dispatchId, sessionId, onEvent: handleEvent };
+        let set = this.sessionListeners.get(sessionId);
+        if (!set) {
+          set = new Set();
+          this.sessionListeners.set(sessionId, set);
+        }
+        set.add(listener);
+        callbacks.onSessionReady(sessionId);
+
+        promptSentMs = Date.now();
+        await this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/prompt`, {
+          text: effectivePrompt,
+          delivery: 'steer',
+        });
+        if (finished || interrupted) {
+          void finish('aborted');
+          return;
+        }
+
+        // Safety fallback poll every 3s in case an SSE disconnect missed the terminal idle event
+        pollTimer = setInterval(async () => {
+          if (finished || !sessionId || pollInFlight) return;
+          pollInFlight = true;
+          try {
+            const sRes = await this.apiRequest<{ data?: Record<string, unknown> }>(
+              'GET',
+              `/api/session/${encodeURIComponent(sessionId)}`,
+            );
+            consecutivePollErrors = 0;
+            const s = sRes?.data;
+            if (!s) return;
+            const timeIdle = Number(s.timeIdle || (s.time as Record<string, unknown>)?.idle || 0);
+            const timeBusy = Number(s.timeBusy || (s.time as Record<string, unknown>)?.busy || 0);
+            const outcome = String(s.idleOutcome || s.idle_outcome || '');
+            if (timeBusy >= promptSentMs - 1000 && timeBusy > prevTimeIdle) {
+              sawBusySincePrompt = true;
+            }
+            const isFreshIdle =
+              timeIdle > 0 &&
+              timeIdle >= timeBusy &&
+              (timeIdle > Math.max(prevTimeIdle, promptSentMs - 500) || (sawBusySincePrompt && timeIdle > prevTimeIdle));
+            if (isFreshIdle && openPermissions.size === 0 && openForms.size === 0) {
+              if (interrupted || outcome === 'interrupted') void finish('aborted');
+              else if (outcome === 'failed') void finish('failed', 'OpenCode 执行未成功');
+              else if (outcome) void finish('completed');
+            }
+          } catch (err) {
+            consecutivePollErrors += 1;
+            if (consecutivePollErrors >= 5 && (!this.serverProc || this.serverProc.exitCode !== null)) {
+              void finish('failed', err instanceof Error ? err.message : 'OpenCode 服务连接断开');
+            }
+          } finally {
+            pollInFlight = false;
+          }
+        }, 3000);
+      } catch (err) {
+        if (interrupted) void finish('aborted');
+        else void finish('failed', err instanceof Error ? err.message : String(err));
+      }
+    })();
+
+    return {
+      dispatchId: opts.dispatchId,
+      get sessionId() {
+        return sessionId;
+      },
+      steer: async (message: string, delivery: 'steer' | 'queue' = 'steer') => {
+        if (finished || !sessionId) return { ok: false, error: '当前 OpenCode 会话未就绪或已结束' };
+        try {
+          await this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/prompt`, {
+            text: message,
+            delivery,
+          });
+          callbacks.onEvent({
+            id: `oc-steer-${Date.now()}`,
+            ts: Date.now(),
+            kind: 'steer',
+            title: delivery === 'queue' ? '已加入排队指令' : '插队指令已送达',
+            text: message,
+            status: 'ok',
+          });
+          return { ok: true };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      },
+      interrupt: async () => {
+        interrupted = true;
+        if (sessionId && !finished) {
+          try {
+            await this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/interrupt`, {});
+          } catch {
+            // ignore
+          }
+        }
+        if (!finished && !interruptTimer) {
+          interruptTimer = setTimeout(() => {
+            interruptTimer = null;
+            if (!finished) void finish('aborted');
+          }, 1500);
+        }
+      },
+      answerQuestion: async (questionId: string, answers: Record<string, string[]> | string) => {
+        if (!sessionId) return false;
+        const rawText = typeof answers === 'string' ? answers : Object.values(answers).flat().join(', ');
+        const permId = openPermissions.get(questionId);
+        if (permId) {
+          const low = rawText.toLowerCase();
+          const decision =
+            low.includes('reject') || low.includes('decline') || rawText.includes('拒绝')
+              ? 'reject'
+              : low.includes('always') || rawText.includes('始终')
+                ? 'always'
+                : 'once';
+          await this.apiRequest(
+            'POST',
+            `/api/session/${encodeURIComponent(sessionId)}/permission/${encodeURIComponent(permId)}/reply`,
+            { decision },
+          );
+          openPermissions.delete(questionId);
+          callbacks.onQuestionResolved(questionId);
+          return true;
+        }
+        const formEntry = openForms.get(questionId);
+        if (formEntry) {
+          const answerObj: Record<string, unknown> = {};
+          const knownIds = formEntry.fieldIds.length > 0 ? formEntry.fieldIds : ['value'];
+          if (typeof answers === 'string') {
+            for (const fid of knownIds) answerObj[fid] = answers;
+          } else {
+            for (const [k, v] of Object.entries(answers)) {
+              const targetKey = k === 'answer' && knownIds[0] ? knownIds[0] : k;
+              answerObj[targetKey] = Array.isArray(v) ? (v.length === 1 ? v[0] : v) : v;
+            }
+            for (const fid of knownIds) {
+              if (!(fid in answerObj)) {
+                const firstVal = Object.values(answers).flat();
+                if (firstVal.length > 0) answerObj[fid] = firstVal.length === 1 ? firstVal[0] : firstVal;
+              }
+            }
+          }
+          await this.apiRequest(
+            'POST',
+            `/api/session/${encodeURIComponent(sessionId)}/form/${encodeURIComponent(formEntry.formId)}/reply`,
+            { answer: answerObj },
+          );
+          openForms.delete(questionId);
+          callbacks.onQuestionResolved(questionId);
+          return true;
+        }
+        return false;
+      },
+    };
+  }
+
+  async deleteNativeSession(sessionId: string): Promise<{ ok: boolean }> {
+    const sid = (sessionId || '').trim();
+    if (!sid) return { ok: false };
+    let apiDeleted = false;
+    try {
+      await this.ensureServer();
+      await this.apiRequest('DELETE', `/api/session/${encodeURIComponent(sid)}`);
+      apiDeleted = true;
+    } catch {
+      // Fallback to direct SQLite cleanup below if API is unreachable or returned 404
+    }
+
+    // Avoid unnecessary SQLite write contention when the live OpenCode daemon already deleted it
+    if (apiDeleted) return { ok: true };
+
+    const dbPath = opencodeDbPath();
+    if (fs.existsSync(dbPath)) {
+      let db: DatabaseSync | null = null;
+      try {
+        db = new DatabaseSync(dbPath, { open: true, readOnly: false });
+        db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          const treeRows = db
+            .prepare(
+              `WITH RECURSIVE sub(id) AS (
+                 SELECT id FROM session_v2 WHERE id = ?
+                 UNION ALL
+                 SELECT s.id FROM session_v2 s JOIN sub ON s.parent_id = sub.id
+               )
+               SELECT id FROM sub`,
+            )
+            .all(sid) as Array<{ id?: string }>;
+          const ids = treeRows.map((r) => String(r.id || '')).filter(Boolean);
+          for (const id of ids.reverse()) {
+            try {
+              db.prepare('DELETE FROM event_sequence WHERE aggregate_id = ?').run(id);
+            } catch {
+              // ignore optional table
+            }
+            try {
+              db.prepare('DELETE FROM job WHERE aggregate_id = ?').run(id);
+            } catch {
+              // ignore optional table
+            }
+            const res = db.prepare('DELETE FROM session_v2 WHERE id = ?').run(id);
+            if (Number(res.changes) > 0) apiDeleted = true;
+          }
+          db.exec('COMMIT');
+        } catch (err) {
+          try {
+            db.exec('ROLLBACK');
+          } catch {
+            // ignore
+          }
+          throw err;
+        }
+      } catch {
+        // ignore if locked or missing
+      } finally {
+        try {
+          db?.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    return { ok: apiDeleted };
+  }
+
+  async clearAllNativeSessions(excludeIds: Set<string> = new Set()): Promise<{ deletedSessions: number }> {
+    const dbPath = opencodeDbPath();
+    if (!fs.existsSync(dbPath)) return { deletedSessions: 0 };
+
+    let allIds: string[] = [];
+    const protectedIds = new Set<string>(excludeIds);
+    let readDb: DatabaseSync | null = null;
+    try {
+      readDb = new DatabaseSync(dbPath, { open: true, readOnly: true });
+      readDb.exec('PRAGMA busy_timeout = 5000;');
+      const allRows = readDb
+        .prepare('SELECT id, parent_id FROM session_v2 ORDER BY time_updated DESC')
+        .all() as Array<{ id?: string; parent_id?: string | null }>;
+      // Protect all descendants of excluded sessions too
+      let grew = true;
+      while (grew) {
+        grew = false;
+        for (const r of allRows) {
+          const id = String(r.id || '');
+          const pid = r.parent_id ? String(r.parent_id) : '';
+          if (id && pid && protectedIds.has(pid) && !protectedIds.has(id)) {
+            protectedIds.add(id);
+            grew = true;
+          }
+        }
+      }
+      allIds = allRows
+        .filter((r) => !r.parent_id && r.id && !protectedIds.has(String(r.id)))
+        .map((r) => String(r.id));
+    } catch {
+      allIds = [];
+    } finally {
+      try {
+        readDb?.close();
+      } catch {
+        // ignore
+      }
+    }
+
+    let deletedSessions = 0;
+    let serverReady = false;
+    try {
+      await this.ensureServer();
+      serverReady = true;
+    } catch {
+      serverReady = false;
+    }
+
+    if (serverReady) {
+      for (const sid of allIds) {
+        try {
+          await this.apiRequest('DELETE', `/api/session/${encodeURIComponent(sid)}`);
+          deletedSessions += 1;
+        } catch {
+          // fallback handled in DB sweep below
+        }
+      }
+    }
+
+    let writeDb: DatabaseSync | null = null;
+    try {
+      writeDb = new DatabaseSync(dbPath, { open: true, readOnly: false });
+      writeDb.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
+      const remaining = writeDb.prepare('SELECT id FROM session_v2').all() as Array<{ id?: string }>;
+      for (const r of remaining) {
+        const sid = String(r.id || '');
+        if (!sid || protectedIds.has(sid)) continue;
+        const res = writeDb.prepare('DELETE FROM session_v2 WHERE id = ?').run(sid);
+        deletedSessions += Number(res.changes || 0);
+      }
+    } catch {
+      // ignore
+    } finally {
+      try {
+        writeDb?.close();
+      } catch {
+        // ignore
+      }
+    }
+
+    return { deletedSessions };
+  }
+
+  readExternalSessionHistory(sessionId: string, limit = 40): SessionTurnMessage[] {
+    const sid = (sessionId || '').trim();
+    if (!sid) return [];
+    const dbPath = opencodeDbPath();
+    if (!fs.existsSync(dbPath)) return [];
+    let db: DatabaseSync | null = null;
+    try {
+      db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+      db.exec('PRAGMA busy_timeout = 5000;');
+      const msgRows = db
+        .prepare(
+          `SELECT id, type, seq, time_created, data FROM session_message
+           WHERE session_id = ? AND type IN ('user', 'assistant')
+           ORDER BY seq ASC`,
+        )
+        .all(sid) as Array<{ id: string; type: string; seq: number; time_created: number; data: string }>;
+      const partRows = db
+        .prepare(
+          `SELECT message_id, ordinal, type, data FROM session_part
+           WHERE session_id = ? AND type = 'text'
+           ORDER BY message_id, ordinal ASC`,
+        )
+        .all(sid) as Array<{ message_id: string; ordinal: number; type: string; data: string }>;
+
+      const partsByMsg = new Map<string, string[]>();
+      for (const p of partRows) {
+        let text = '';
+        try {
+          const parsed = JSON.parse(p.data) as Record<string, unknown>;
+          if (typeof parsed.text === 'string') text = parsed.text;
+          else if (typeof parsed.content === 'string') text = parsed.content;
+        } catch {
+          text = '';
+        }
+        if (text.trim()) {
+          const arr = partsByMsg.get(p.message_id) || [];
+          arr.push(text.trim());
+          partsByMsg.set(p.message_id, arr);
+        }
+      }
+
+      const out: SessionTurnMessage[] = [];
+      for (const m of msgRows) {
+        const parts = partsByMsg.get(m.id) || [];
+        let text = parts.join('\n\n').trim();
+        let modelStr = '';
+        try {
+          const parsed = JSON.parse(m.data) as Record<string, unknown>;
+          if (!text && typeof parsed.text === 'string') text = parsed.text.trim();
+          const mObj = parsed.model as Record<string, unknown> | undefined;
+          if (mObj?.providerID && mObj?.id) modelStr = `${mObj.providerID}/${mObj.id}`;
+        } catch {
+          // ignore
+        }
+        if (!text) continue;
+        // Strip internal read-only system prefix from user messages for clean display
+        if (m.type === 'user') {
+          text = text.replace(/^\[只读审查模式：[^\]]*\]\s*/s, '').trim();
+        }
+        if (!text) continue;
+        out.push({
+          role: m.type === 'user' ? 'user' : 'assistant',
+          text,
+          ts: Number(m.time_created || 0) || undefined,
+          model: modelStr || undefined,
+        });
+      }
+      return out.slice(-limit);
+    } catch {
+      return [];
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  listExternalSessions(limit = 20, excludeNativeIds: Set<string> = new Set()): DispatchRecord[] {
+    const dbPath = opencodeDbPath();
+    if (!fs.existsSync(dbPath)) return [];
+    let db: DatabaseSync | null = null;
+    try {
+      db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+      db.exec('PRAGMA busy_timeout = 5000;');
+      const rows = db
+        .prepare(
+          `SELECT id, title, directory, agent, model, cost, tokens_input, tokens_output, tokens_reasoning,
+                  tokens_cache_read, tokens_cache_write, time_created, time_updated, idle_outcome
+           FROM session_v2
+           WHERE parent_id IS NULL AND time_archived IS NULL
+           ORDER BY time_updated DESC LIMIT ?`,
+        )
+        .all(limit + excludeNativeIds.size) as Array<Record<string, unknown>>;
+
+      const out: DispatchRecord[] = [];
+      for (const r of rows) {
+        const sid = String(r.id || '');
+        if (!sid || excludeNativeIds.has(sid)) continue;
+        let modelStr = '';
+        let variant = '';
+        if (typeof r.model === 'string' && r.model) {
+          try {
+            const mObj = JSON.parse(r.model) as Record<string, unknown>;
+            if (mObj.providerID && mObj.id) modelStr = `${mObj.providerID}/${mObj.id}`;
+            if (typeof mObj.variant === 'string') variant = mObj.variant;
+          } catch {
+            modelStr = r.model;
+          }
+        }
+        const inTok = Number(r.tokens_input || 0);
+        const outTok = Number(r.tokens_output || 0);
+        const reasTok = Number(r.tokens_reasoning || 0);
+        const cacheR = Number(r.tokens_cache_read || 0);
+        const cacheW = Number(r.tokens_cache_write || 0);
+        const ctxLimit = this.modelContextMap.get(modelStr) || 0;
+        const createdMs = Number(r.time_created || 0);
+        const updatedMs = Number(r.time_updated || createdMs);
+        out.push({
+          dispatchId: `ext-oc-${sid}`,
+          conversationId: '',
+          parentDispatchId: '',
+          executor: 'opencode',
+          status: r.idle_outcome === 'failed' ? 'failed' : 'completed',
+          mode: 'write',
+          prompt: String(r.title || '外部 OpenCode 会话'),
+          title: String(r.title || sid.slice(0, 14)),
+          sourceCwd: String(r.directory || ''),
+          workdir: String(r.directory || ''),
+          workspaceKind: 'in-place',
+          workspaceModeRequested: '',
+          baseCommit: '',
+          model: modelStr,
+          effort: variant,
+          codexSpeed: 'inherit',
+          codexSandbox: 'inherit',
+          codexApproval: 'inherit',
+          opencodeAgent: String(r.agent || 'build'),
+          nativeSessionId: sid,
+          nativeTurnId: '',
+          events: [],
+          diffs: [],
+          contextUsage:
+            inTok + cacheR > 0
+              ? {
+                  usedTokens: inTok + cacheR,
+                  limitTokens: ctxLimit,
+                  percent: ctxLimit > 0 ? Math.min(100, Math.round(((inTok + cacheR) / ctxLimit) * 1000) / 10) : null,
+                  cacheRead: cacheR,
+                  cacheWrite: cacheW,
+                  compactions: 0,
+                  updatedMs,
+                }
+              : null,
+          tokens: {
+            input: inTok,
+            output: outTok,
+            reasoning: reasTok,
+            cacheRead: cacheR,
+            cacheWrite: cacheW,
+            total: inTok + outTok + reasTok + cacheR,
+            costUsd: Number(r.cost || 0),
+          },
+          finalMessage: '（本机 OpenCode 外部会话 — 可直接选中查看 Diff、上下文用量或继续对话）',
+          error: '',
+          compactingState: 'idle',
+          compactingError: '',
+          createdMs,
+          startedMs: createdMs,
+          endedMs: updatedMs,
+          updatedMs,
+          revision: 1,
+          external: true,
+        });
+        if (out.length >= limit) break;
+      }
+      return out;
+    } catch {
+      return [];
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "name": "agent-supervisor",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:server": "esbuild src/server.ts --bundle --platform=node --target=node22 --format=esm --outfile=dist/server.mjs --external:node:sqlite --banner:js=\"import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);\"",
+    "build:notifier": "esbuild src/notifier.ts --bundle --platform=node --target=node22 --format=esm --outfile=dist/notifier.mjs --external:node:sqlite --banner:js=\"import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);\"",
+    "build:ui": "node ui-src/build.mjs",
+    "build": "npm run build:server && npm run build:notifier && npm run build:ui",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "@modelcontextprotocol/sdk": "^1.27.0",
+    "highlight.js": "^11.12.0",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

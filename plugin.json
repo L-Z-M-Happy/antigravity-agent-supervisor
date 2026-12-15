@@ -1,0 +1,13 @@
+{
+  "name": "agent-supervisor",
+  "displayName": "Agent监管器",
+  "version": "1.0.0",
+  "description": "在 Antigravity 侧边栏统一调度与监管本机 Codex 与 OpenCode：实时任务进度、红绿 Diff 代码审查、全模型与思考强度切换、上下文长度与压缩、额度监控及全部原生能力。",
+  "logo": "assets/logo.svg",
+  "author": "L-Z-M-Happy",
+  "suggestedPrompts": [
+    "打开 Agent监管器 侧边栏面板",
+    "用 Codex 或 OpenCode 完成这个功能并展示实时进度与 Diff 代码审查",
+    "查看当前 Codex 和 OpenCode 的可用模型、上下文用量与剩余额度"
+  ]
+}

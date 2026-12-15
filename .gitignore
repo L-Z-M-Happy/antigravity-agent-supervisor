@@ -1,0 +1,8 @@
+node_modules/
+.opencode/
+.codex/
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store

@@ -1,0 +1,311 @@
+export type Executor = 'codex' | 'opencode';
+export type DefaultExecutor = 'ask' | Executor;
+export type TaskMode = 'write' | 'read-only';
+export type WorkspaceMode = 'auto' | 'worktree' | 'in-place';
+export type WorkspaceKind = 'in-place' | 'worktree' | 'plain';
+export type ModelPolicy = 'inherit' | 'custom';
+export type CodexSpeed = 'inherit' | 'standard' | 'fast';
+export type CodexSandbox = 'inherit' | 'read-only' | 'workspace-write' | 'danger-full-access';
+export type CodexApproval = 'inherit' | 'on-request' | 'never';
+export type TaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'aborted';
+
+export interface DiffFile {
+  path: string;
+  oldPath?: string;
+  kind: 'added' | 'modified' | 'deleted' | 'renamed';
+  additions: number;
+  deletions: number;
+  patch: string;
+  truncated?: boolean;
+  source: 'native' | 'git';
+}
+
+export interface TimelineEvent {
+  id: string;
+  ts: number;
+  kind:
+    | 'reasoning'
+    | 'commentary'
+    | 'command'
+    | 'tool'
+    | 'file_change'
+    | 'compaction'
+    | 'steer'
+    | 'question'
+    | 'error'
+    | 'info';
+  title?: string;
+  text?: string;
+  command?: string;
+  output?: string;
+  exitCode?: number | null;
+  status?: 'running' | 'ok' | 'error';
+  changes?: DiffFile[];
+  durationMs?: number;
+}
+
+export interface TokenUsage {
+  input: number;
+  output: number;
+  reasoning: number;
+  cacheRead: number;
+  cacheWrite: number;
+  total: number;
+  costUsd?: number;
+}
+
+export interface ContextUsage {
+  usedTokens: number;
+  limitTokens: number;
+  percent: number | null;
+  lastOutput?: number;
+  lastReasoning?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  compacting?: boolean;
+  compactions: number;
+  updatedMs: number;
+  breakdown?: {
+    system?: number;
+    tools?: number;
+    messages?: number;
+  };
+}
+
+export interface QuestionOption {
+  label: string;
+  value: string;
+  description?: string;
+}
+
+export interface QuestionField {
+  id: string;
+  label: string;
+  prompt?: string;
+  options?: QuestionOption[];
+  allowFreeText?: boolean;
+}
+
+export interface PendingQuestion {
+  questionId: string;
+  dispatchId: string;
+  conversationId: string;
+  executor: Executor;
+  kind: 'approval' | 'user_input' | 'permission' | 'form';
+  title: string;
+  prompt: string;
+  details?: Record<string, unknown>;
+  options: QuestionOption[];
+  fields?: QuestionField[];
+  allowFreeText?: boolean;
+  nativeRequestId?: string;
+  status: 'open' | 'answered' | 'expired';
+  answerSummary?: string;
+  createdMs: number;
+  answeredMs?: number;
+}
+
+export interface SessionTurnMessage {
+  role: 'user' | 'assistant';
+  text: string;
+  ts?: number;
+  model?: string;
+  effort?: string;
+  dispatchId?: string;
+  eventsCount?: number;
+  diffsCount?: number;
+}
+
+export interface QuotaWindow {
+  key: string;
+  label: string;
+  windowMinutes: number | null;
+  usedPercent: number;
+  remainingPercent: number;
+  resetsAtMs: number | null;
+  status?: string;
+}
+
+export interface CodexQuota {
+  planType: string | null;
+  accountType?: string | null;
+  email?: string | null;
+  ordinaryUsageAllowed?: boolean;
+  credits?: { hasCredits?: boolean; unlimited?: boolean; balance?: string } | null;
+  primary: QuotaWindow | null;
+  secondary: QuotaWindow | null;
+  updatedMs: number;
+  source: 'rpc' | 'rollout';
+}
+
+export interface OpenCodeUsageStats {
+  sessions: number;
+  prompts: number;
+  steps: number;
+  cost: number;
+  tokens: {
+    input: number;
+    output: number;
+    reasoning: number;
+    cacheRead: number;
+    cacheWrite: number;
+  };
+  models: Array<{
+    model: string;
+    steps: number;
+    cost: number;
+    tokens: number;
+  }>;
+  tools: Array<{
+    name: string;
+    calls: number;
+    succeeded: number;
+    failed: number;
+    durationP50?: number;
+  }>;
+  updatedMs: number;
+}
+
+export interface OpenCodeQuota {
+  plan?: string | null;
+  windows: QuotaWindow[];
+  updatedMs: number;
+  source: 'api' | 'cache' | 'stats';
+}
+
+export interface ModelDescriptor {
+  id: string;
+  modelId: string;
+  providerId?: string;
+  displayName: string;
+  description?: string;
+  efforts: string[];
+  defaultEffort?: string;
+  contextWindow?: number;
+  outputLimit?: number;
+  isDefault?: boolean;
+  cost?: {
+    input?: number;
+    output?: number;
+    cacheRead?: number;
+  };
+}
+
+export interface OpenCodeCapabilities {
+  agents: Array<{ id: string; name: string; mode?: string; description?: string }>;
+  commands: Array<{ name: string; description?: string }>;
+  skills: Array<{ id: string; name: string; description?: string }>;
+  mcps: Array<{ name: string; status?: string }>;
+  plugins: Array<{ id: string; name?: string }>;
+}
+
+export interface ExecutorStatus {
+  available: boolean;
+  path: string | null;
+  version: string | null;
+  error?: string | null;
+  defaultModel?: string | null;
+  defaultEffort?: string | null;
+  defaultSpeed?: string | null;
+  defaultSandbox?: string | null;
+  defaultApproval?: string | null;
+  defaultAgent?: string | null;
+}
+
+export interface ChatSettings {
+  conversationId: string;
+  executor: DefaultExecutor;
+  workspaceMode: WorkspaceMode;
+  codexPolicy: ModelPolicy;
+  codexModel: string;
+  codexEffort: string;
+  codexSpeed: CodexSpeed;
+  codexSandbox: CodexSandbox;
+  codexApproval: CodexApproval;
+  opencodePolicy: ModelPolicy;
+  opencodeModel: string;
+  opencodeVariant: string;
+  opencodeAgent: string;
+  updatedMs: number;
+}
+
+export interface GlobalDefaults {
+  executor: DefaultExecutor;
+  workspaceMode: WorkspaceMode;
+  codexPolicy: ModelPolicy;
+  codexModel: string;
+  codexEffort: string;
+  codexSpeed: CodexSpeed;
+  codexSandbox: CodexSandbox;
+  codexApproval: CodexApproval;
+  opencodePolicy: ModelPolicy;
+  opencodeModel: string;
+  opencodeVariant: string;
+  opencodeAgent: string;
+}
+
+export interface DispatchRecord {
+  dispatchId: string;
+  conversationId: string;
+  parentDispatchId: string;
+  executor: Executor | '';
+  status: TaskStatus;
+  mode: TaskMode;
+  prompt: string;
+  title: string;
+  sourceCwd: string;
+  workdir: string;
+  workspaceKind: WorkspaceKind;
+  workspaceModeRequested: WorkspaceMode | '';
+  baseCommit: string;
+  model: string;
+  effort: string;
+  codexSpeed: CodexSpeed;
+  codexSandbox: CodexSandbox;
+  codexApproval: CodexApproval;
+  opencodeAgent: string;
+  nativeSessionId: string;
+  nativeTurnId: string;
+  events: TimelineEvent[];
+  diffs: DiffFile[];
+  contextUsage: ContextUsage | null;
+  tokens: TokenUsage | null;
+  finalMessage: string;
+  error: string;
+  compactingState: 'idle' | 'queued' | 'running' | 'completed' | 'failed';
+  compactingError: string;
+  createdMs: number;
+  startedMs: number | null;
+  endedMs: number | null;
+  updatedMs: number;
+  revision: number;
+  external?: boolean;
+}
+
+export interface SupervisorSnapshot {
+  changed: boolean;
+  fingerprint: string;
+  serverTimeMs: number;
+  conversationId: string;
+  historyScope: 'current' | 'all';
+  query: string;
+  focusDispatchId?: string;
+  executors: {
+    codex: ExecutorStatus;
+    opencode: ExecutorStatus;
+  };
+  settings: ChatSettings;
+  globalDefaults: GlobalDefaults;
+  codexModels: ModelDescriptor[];
+  opencodeModels: ModelDescriptor[];
+  opencodeCapabilities: OpenCodeCapabilities;
+  codexQuota: CodexQuota | null;
+  opencodeQuota: OpenCodeQuota | null;
+  opencodeStats7d: OpenCodeUsageStats | null;
+  opencodeStatsToday: OpenCodeUsageStats | null;
+  tasks: DispatchRecord[];
+  externalSessions: DispatchRecord[];
+  pendingQuestions: PendingQuestion[];
+  activeCwd: string;
+  notifierActive?: boolean;
+}

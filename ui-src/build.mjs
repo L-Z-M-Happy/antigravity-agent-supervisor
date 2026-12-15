@@ -1,0 +1,220 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import esbuild from 'esbuild';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const pluginRoot = path.resolve(here, '..');
+const outDir = path.join(pluginRoot, 'ui');
+fs.mkdirSync(outDir, { recursive: true });
+
+const built = await esbuild.build({
+  stdin: {
+    contents: fs.readFileSync(path.join(here, 'app.ts'), 'utf8'),
+    resolveDir: here,
+    sourcefile: 'app.ts',
+    loader: 'ts',
+  },
+  plugins: [
+    {
+      name: 'ext-apps-singlefile',
+      setup(build) {
+        build.onResolve({ filter: /^@modelcontextprotocol\/ext-apps$/ }, () => ({
+          path: 'sdk',
+          namespace: 'ext-apps-singlefile',
+        }));
+        build.onLoad({ filter: /.*/, namespace: 'ext-apps-singlefile' }, () => ({
+          contents: fs.readFileSync(
+            path.join(pluginRoot, 'node_modules/@modelcontextprotocol/ext-apps/dist/src/app-with-deps.js'),
+            'utf8',
+          ),
+          loader: 'js',
+        }));
+      },
+    },
+  ],
+  bundle: true,
+  format: 'iife',
+  target: 'es2020',
+  minify: true,
+  write: false,
+});
+
+const js = built.outputFiles[0].text.replace(/<\/script>/gi, '<\\/script>');
+const css = fs.readFileSync(path.join(here, 'styles.css'), 'utf8').replace(/<\/style>/gi, '<\\/style>');
+const logoSvg = fs.readFileSync(path.join(pluginRoot, 'assets', 'logo.svg'), 'utf8').trim();
+
+const html = `<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Agent监管器</title>
+<style>${css}</style>
+</head>
+<body>
+<div class="app-shell">
+  <div class="spectrum-bar" id="spectrum-bar"></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo" id="brand-logo">${logoSvg}</div>
+      <div class="brand-title">
+        <span class="brand-title-text">Agent监管器</span>
+        <span class="dot pulse" id="running-pulse" hidden></span>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <div class="exec-switch" id="exec-switch" data-active="codex" role="group" aria-label="选择执行器">
+        <div class="exec-thumb" aria-hidden="true"></div>
+        <button type="button" class="exec-btn active" data-exec="codex" id="btn-exec-codex">
+          <span class="dot" id="dot-codex"></span><span>Codex</span>
+        </button>
+        <button type="button" class="exec-btn" data-exec="opencode" id="btn-exec-opencode">
+          <span class="dot" id="dot-opencode"></span><span>OpenCode</span>
+        </button>
+      </div>
+
+      <button type="button" class="quiet-pill" id="btn-quota" title="查看实时额度与用量统计">
+        <span class="hide-xs">额度</span><strong id="quota-val">—</strong>
+      </button>
+
+      <button type="button" class="ghost-btn" id="btn-sessions" title="会话管理与清除历史">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
+      </button>
+      <button type="button" class="ghost-btn" id="btn-refresh" title="强制刷新模型与额度">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="subbar">
+    <nav class="nav-tabs" role="tablist">
+      <button type="button" class="nav-tab active" data-tab="tasks" id="tab-tasks" role="tab" aria-selected="true">
+        <span>进度</span><span class="tab-count" id="badge-tasks">0</span>
+      </button>
+      <button type="button" class="nav-tab" data-tab="diff" id="tab-diff" role="tab" aria-selected="false">
+        <span>代码审查</span><span class="tab-count" id="badge-diff">0</span>
+      </button>
+      <button type="button" class="nav-tab" data-tab="native" id="tab-native" role="tab" aria-selected="false">
+        <span>原生能力</span>
+      </button>
+    </nav>
+    <div class="subbar-right">
+      <button type="button" class="quiet-pill" id="btn-workspace" title="点击切换 Git 工作区策略：智能 / Worktree / 原地">
+        <span id="ws-val">智能工作区</span>
+      </button>
+      <button type="button" class="turn-jump-btn" id="btn-turn-jump" aria-expanded="false" title="对话历史跳转（切换查看任意一轮内容）" hidden>
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <rect x="2.2" y="3.2" width="11.6" height="1.6" rx="0.8" fill="currentColor" opacity="0.38"/>
+          <rect x="2.2" y="7.2" width="11.6" height="1.6" rx="0.8" fill="currentColor" opacity="0.58"/>
+          <rect x="2.2" y="11.2" width="11.6" height="1.8" rx="0.9" fill="currentColor"/>
+        </svg>
+      </button>
+    </div>
+    <div class="turn-jump-popover" id="turn-jump-popover" hidden></div>
+  </div>
+
+  <div class="main-body">
+    <aside class="task-sidebar">
+      <div class="side-controls">
+        <input type="search" class="search-input" id="side-search" placeholder="搜索当前目录会话 / 模型…" />
+      </div>
+      <div class="side-list" id="side-list"></div>
+    </aside>
+
+    <main class="pane-scroll" id="pane-main">
+      <div class="pane-inner" id="pane-inner"></div>
+    </main>
+  </div>
+
+  <!-- Sleek Bottom Composer Dock with Inline Model Picker & Animated Thinking Slider -->
+  <footer class="composer-dock" id="composer-dock">
+    <div class="composer-popover" id="composer-popover" hidden></div>
+
+    <div class="composer-card">
+      <div class="composer-input-row">
+        <textarea class="composer-input" id="composer-input" rows="1" placeholder="输入任务指令，或对当前会话继续追问 / 运行中插队…"></textarea>
+        <div class="composer-actions">
+          <button type="button" class="stop-btn" id="composer-stop" hidden title="停止当前任务">
+            <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><rect x="1.5" y="1.5" width="9" height="9" rx="2"/></svg>
+            <span id="composer-stop-label">停止</span>
+          </button>
+          <button type="button" class="send-btn" id="composer-send" title="发送 (Ctrl+Enter)">
+            <span id="composer-send-label">发送</span>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="composer-controls">
+        <div class="composer-left">
+          <button type="button" class="inline-trigger" id="btn-pick-model" aria-expanded="false" title="选择模型与配置">
+            <span class="inline-trigger-label" id="pick-model-label">默认模型</span>
+            <svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></svg>
+          </button>
+
+          <!-- Codex-style Animated Thinking Effort Slider -->
+          <div class="effort-slider-wrap" id="effort-slider-wrap" data-tone="medium" title="拖动或点击滑动条切换思考强度">
+            <div class="effort-track" id="effort-track" role="slider" tabindex="0" aria-label="思考强度" aria-valuemin="0" aria-valuemax="4" aria-valuenow="0">
+              <div class="effort-rail">
+                <div class="effort-fill" id="effort-fill"></div>
+                <div class="effort-ticks" id="effort-ticks"></div>
+                <div class="effort-thumb" id="effort-thumb"></div>
+              </div>
+            </div>
+            <span class="effort-readout" id="effort-readout">默认</span>
+          </div>
+
+          <button type="button" class="inline-trigger" id="btn-exec-extra" title="Codex Fast 速度 / OpenCode Agent">
+            <span class="inline-trigger-label" id="exec-extra-label">⚡ 标准</span>
+          </button>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:5px">
+          <button type="button" class="quiet-pill" id="btn-steer-delivery" hidden title="OpenCode 运行中投递方式：立刻插队 (steer) 或 排队执行 (queue)">
+            <span id="steer-delivery-label">插队</span>
+          </button>
+          <button type="button" class="quiet-pill" id="btn-composer-mode" title="点击切换：智能操作 / 新建派单 / 只读审查">
+            <span id="composer-mode-label">智能</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </footer>
+</div>
+
+<!-- Quota & Telemetry Sheet -->
+<dialog class="modal" id="modal-quota">
+  <div class="modal-head">
+    <h3>实时额度与用量统计</h3>
+    <button type="button" class="ghost-btn" id="modal-quota-close">✕</button>
+  </div>
+  <div class="modal-body" id="modal-quota-body"></div>
+  <div class="modal-foot">
+    <button type="button" class="btn subtle" id="modal-quota-refresh">刷新数据</button>
+    <button type="button" class="btn primary" id="modal-quota-ok">关闭</button>
+  </div>
+</dialog>
+
+<!-- Session Management & Clear History Modal -->
+<dialog class="modal" id="modal-sessions">
+  <div class="modal-head">
+    <h3>会话管理</h3>
+    <button type="button" class="ghost-btn" id="modal-sessions-close">✕</button>
+  </div>
+  <div class="modal-body" id="modal-sessions-body"></div>
+  <div class="modal-foot">
+    <button type="button" class="btn subtle" id="modal-sessions-refresh">刷新列表</button>
+    <button type="button" class="btn primary" id="modal-sessions-ok">完成</button>
+  </div>
+</dialog>
+
+<div class="toast" id="toast" hidden></div>
+<script>${js}</script>
+</body>
+</html>`;
+
+fs.writeFileSync(path.join(outDir, 'app.html'), html, 'utf8');
+console.log(`Built ui/app.html (${(Buffer.byteLength(html) / 1024).toFixed(1)} KB)`);

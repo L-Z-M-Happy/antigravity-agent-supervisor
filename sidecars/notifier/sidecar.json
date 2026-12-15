@@ -1,0 +1,9 @@
+{
+  "display_name": "Agent监管器完成通知",
+  "description": "当 Codex 或 OpenCode 任务完成、失败或需要审批时，自动向原 Antigravity 对话推送详细任务结果，避免定时轮询浪费 Token。",
+  "command": "node",
+  "args": [
+    "../../dist/notifier.mjs"
+  ],
+  "restart_policy": "on-failure"
+}

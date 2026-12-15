@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "hub": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/dist/server.mjs"
+      ],
+      "env": {
+        "AGENT_SUPERVISOR_DATA_DIR": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}
