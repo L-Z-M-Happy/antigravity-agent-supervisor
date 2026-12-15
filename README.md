@@ -8,6 +8,18 @@
 
 插件直接走两个工具各自的原生接口，不改你本机原有的 Codex / OpenCode 配置、插件和登录状态；面板里也只显示和管理当前 Antigravity 对话、当前工作目录下发起的会话，不会混入你在终端或其他应用里的记录。
 
+![任务进度与执行计划](./assets/screenshots/progress.png)
+
+## 界面预览
+
+**代码 Diff 审查（双栏行号、语法高亮与 Worktree 合回）**
+
+![代码 Diff 审查](./assets/screenshots/diff.png)
+
+**原生能力、额度与用量统计**
+
+![原生能力与用量统计](./assets/screenshots/native.png)
+
 ## 主要功能
 
 - **双执行器独立视图**：顶部切换 `Codex` / `OpenCode`，两边的会话列表、待审批项和 Diff 互相隔离；左侧会话栏支持折叠最小化，顶部可按轮次跳转历史对话。
