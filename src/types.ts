@@ -6,8 +6,24 @@ export type WorkspaceKind = 'in-place' | 'worktree' | 'plain';
 export type ModelPolicy = 'inherit' | 'custom';
 export type CodexSpeed = 'inherit' | 'standard' | 'fast';
 export type CodexSandbox = 'inherit' | 'read-only' | 'workspace-write' | 'danger-full-access';
-export type CodexApproval = 'inherit' | 'on-request' | 'never';
+export type CodexApproval = 'inherit' | 'untrusted' | 'on-request' | 'never';
 export type TaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'aborted';
+
+export interface AttachmentUpload {
+  name: string;
+  data: string;
+}
+
+/** Per-field change counters used by stream_task so unchanged large payloads are never resent. */
+export interface TaskStreamVersions {
+  events: number;
+  plan: number;
+  text: number;
+  diffs: number;
+  usage: number;
+  meta: number;
+  questions: number;
+}
 
 export interface DiffFile {
   path: string;
@@ -96,7 +112,7 @@ export interface PendingQuestion {
   dispatchId: string;
   conversationId: string;
   executor: Executor;
-  kind: 'approval' | 'user_input' | 'permission' | 'form';
+  kind: 'approval' | 'user_input' | 'permission' | 'form' | 'elicitation';
   title: string;
   prompt: string;
   details?: Record<string, unknown>;
@@ -271,6 +287,8 @@ export interface DispatchRecord {
   opencodeAgent: string;
   nativeSessionId: string;
   nativeTurnId: string;
+  /** True only when the plugin itself created the native Codex/OpenCode session (safe to delete natively). */
+  nativeOwned?: boolean;
   events: TimelineEvent[];
   planSteps?: PlanStep[];
   planExplanation?: string;
@@ -288,6 +306,10 @@ export interface DispatchRecord {
   revision: number;
   notifyParent?: boolean;
   external?: boolean;
+  /** Lightweight poll_state entries omit heavy payload (events/diffs/reply) until selected; stream_task fills them. */
+  summaryOnly?: boolean;
+  diffCount?: number;
+  eventCount?: number;
 }
 
 export interface AntigravityConversationInfo {

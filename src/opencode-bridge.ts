@@ -2,18 +2,18 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { execFile, execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { countPatchStats, resolveExecutable } from './workspace.js';
+import { appendFileReferences, type StoredAttachment } from './attachments.js';
 import {
   extractPlanFromToolInput,
   extractPlanUpdateFromText,
-  stripSupervisorPromptPrefix,
 } from './plan-utils.js';
 import type {
   ContextUsage,
   DiffFile,
-  DispatchRecord,
   ExecutorStatus,
   ModelDescriptor,
   OpenCodeCapabilities,
@@ -23,7 +23,6 @@ import type {
   PlanStep,
   QuestionField,
   QuotaWindow,
-  SessionTurnMessage,
   TaskMode,
   TimelineEvent,
   TokenUsage,
@@ -42,7 +41,7 @@ export interface OpenCodeInspectResult {
 export interface ActiveOpenCodeTurn {
   dispatchId: string;
   sessionId: string;
-  steer: (message: string, delivery?: 'steer' | 'queue') => Promise<{ ok: boolean; error?: string }>;
+  steer: (message: string, delivery?: 'steer' | 'queue', attachments?: StoredAttachment[]) => Promise<{ ok: boolean; error?: string }>;
   interrupt: () => Promise<void>;
   answerQuestion: (questionId: string, answers: Record<string, string[]> | string) => Promise<boolean>;
 }
@@ -63,6 +62,7 @@ export interface OpenCodeTurnCallbacks {
 export interface OpenCodeTurnOptions {
   dispatchId: string;
   prompt: string;
+  attachments?: StoredAttachment[];
   title: string;
   workdir: string;
   mode?: TaskMode;
@@ -89,11 +89,70 @@ function parseModelString(raw: string): { providerID: string; id: string } | nul
   return providerID && id ? { providerID, id } : null;
 }
 
+function terminateChildProcess(child: ChildProcessWithoutNullStreams, graceMs = 300, termMs = 1500): void {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  let settled = false;
+  let termTimer: NodeJS.Timeout | null = null;
+  let killTimer: NodeJS.Timeout | null = null;
+  const cleanup = () => {
+    settled = true;
+    if (termTimer) clearTimeout(termTimer);
+    if (killTimer) clearTimeout(killTimer);
+    termTimer = null;
+    killTimer = null;
+  };
+  child.once('exit', cleanup);
+  termTimer = setTimeout(() => {
+    termTimer = null;
+    if (settled || child.exitCode !== null || child.signalCode !== null) return;
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+    killTimer = setTimeout(() => {
+      killTimer = null;
+      if (settled || child.exitCode !== null || child.signalCode !== null) return;
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }, termMs);
+    killTimer.unref?.();
+  }, graceMs);
+  termTimer.unref?.();
+}
+
+function extractSingleDecision(answers: Record<string, string[]> | string): string {
+  if (typeof answers === 'string') {
+    const token = answers.trim();
+    if (!token) throw new Error('审批选项不能为空。');
+    return token;
+  }
+  const values = Object.values(answers)
+    .flat()
+    .map((v) => String(v).trim())
+    .filter(Boolean);
+  const unique = Array.from(new Set(values));
+  if (unique.length !== 1) throw new Error('权限审批必须且只能选择一项明确的操作。');
+  return unique[0];
+}
+
+function normalizePermissionDecision(raw: string): 'once' | 'always' | 'reject' {
+  const key = raw.trim().toLowerCase();
+  if (key === 'once') return 'once';
+  if (key === 'always') return 'always';
+  if (key === 'reject' || key === 'decline') return 'reject';
+  throw new Error('无效的权限选项：仅支持 once / always / reject。');
+}
+
 function readOpenCodeConfigModels(): { models: ModelDescriptor[]; plugins: Array<{ id: string; name?: string }> } {
   const models: ModelDescriptor[] = [];
   const plugins: Array<{ id: string; name?: string }> = [];
   try {
-    const cfgPath = path.join(os.homedir(), '.config', 'opencode', 'opencode.json');
+    const cfgHome = process.env.XDG_CONFIG_HOME?.trim() || path.join(os.homedir(), '.config');
+    const cfgPath = path.join(cfgHome, 'opencode', 'opencode.json');
     if (!fs.existsSync(cfgPath)) return { models, plugins };
     const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
     const rawPlugins = Array.isArray(cfg.plugins) ? cfg.plugins : [];
@@ -327,11 +386,7 @@ export class OpenCodeBridge {
       this.serverPort = 0;
       this.serverAuth = '';
       this.serverReadyPromise = null;
-      try {
-        oldProc.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
+      terminateChildProcess(oldProc, 0, 1500);
     }
   }
 
@@ -504,6 +559,8 @@ export class OpenCodeBridge {
             buffer = buffer.slice(m.index + m[0].length);
             this.handleSseBlock(rawBlock);
           }
+          // Guard against unbounded growth from a malformed/dropped SSE stream.
+          if (buffer.length > 1_500_000) buffer = '';
         });
         const onClosed = () => {
           if (this.sseReq !== req) return;
@@ -557,6 +614,23 @@ export class OpenCodeBridge {
         // isolate listener errors
       }
     }
+  }
+
+  private sendPrompt(
+    sessionId: string,
+    message: string,
+    delivery: 'steer' | 'queue',
+    attachments: StoredAttachment[] = [],
+  ): Promise<unknown> {
+    const text = appendFileReferences(message, attachments.filter(({ kind }) => kind === 'file'));
+    const files = attachments
+      .filter(({ kind }) => kind !== 'file')
+      .map(({ name, path }) => ({ name, uri: pathToFileURL(path).href }));
+    return this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/prompt`, {
+      text,
+      delivery,
+      ...(files.length ? { files } : {}),
+    });
   }
 
   private apiRequest<T = unknown>(
@@ -629,6 +703,14 @@ export class OpenCodeBridge {
     });
   }
 
+  private markWarmed(dir: string): void {
+    if (this.warmedDirs.size >= 120) {
+      const oldest = this.warmedDirs.values().next().value as string | undefined;
+      if (oldest) this.warmedDirs.delete(oldest);
+    }
+    this.warmedDirs.add(dir);
+  }
+
   private async warmLocation(dir: string): Promise<void> {
     const safeDir = dir && fs.existsSync(dir) ? dir : os.homedir();
     if (this.warmedDirs.has(safeDir)) return;
@@ -636,16 +718,15 @@ export class OpenCodeBridge {
     try {
       const first = (await this.apiRequest<{ data?: unknown[] }>('GET', `/api/model?${q}`))?.data;
       if (Array.isArray(first) && first.length > 0) {
-        // Give user plugins up to 1.8s on very first location boot to finish populating config
-        await new Promise((r) => setTimeout(r, 1500));
-        this.warmedDirs.add(safeDir);
+        // Models are already loaded for this location; mark warm immediately instead of sleeping 1.5s.
+        this.markWarmed(safeDir);
         return;
       }
-      for (let i = 0; i < 8; i++) {
-        await new Promise((r) => setTimeout(r, 450));
+      for (let i = 0; i < 6; i++) {
+        await new Promise((r) => setTimeout(r, 300));
         const res = (await this.apiRequest<{ data?: unknown[] }>('GET', `/api/model?${q}`))?.data;
         if (Array.isArray(res) && res.length > 0) {
-          this.warmedDirs.add(safeDir);
+          this.markWarmed(safeDir);
           return;
         }
       }
@@ -775,7 +856,13 @@ export class OpenCodeBridge {
         const cost0 = (costArr[0] && typeof costArr[0] === 'object' ? costArr[0] : {}) as Record<string, unknown>;
         const cacheCost = (cost0.cache && typeof cost0.cache === 'object' ? cost0.cache : {}) as Record<string, unknown>;
         const ctxLimit = typeof limit.context === 'number' ? limit.context : undefined;
-        if (ctxLimit) this.modelContextMap.set(fullId, ctxLimit);
+        if (ctxLimit) {
+          if (this.modelContextMap.size >= 2000) {
+            const oldest = this.modelContextMap.keys().next().value as string | undefined;
+            if (oldest) this.modelContextMap.delete(oldest);
+          }
+          this.modelContextMap.set(fullId, ctxLimit);
+        }
         byId.set(fullId, {
           id: fullId,
           modelId,
@@ -800,7 +887,13 @@ export class OpenCodeBridge {
       const cfgExtra = readOpenCodeConfigModels();
       for (const m of cfgExtra.models) {
         if (!byId.has(m.id)) {
-          if (m.contextWindow) this.modelContextMap.set(m.id, m.contextWindow);
+          if (m.contextWindow) {
+            if (this.modelContextMap.size >= 2000) {
+              const oldest = this.modelContextMap.keys().next().value as string | undefined;
+              if (oldest) this.modelContextMap.delete(oldest);
+            }
+            this.modelContextMap.set(m.id, m.contextWindow);
+          }
           byId.set(m.id, m);
         }
       }
@@ -1047,6 +1140,7 @@ export class OpenCodeBridge {
     let interruptTimer: NodeJS.Timeout | null = null;
     let pollInFlight = false;
     let consecutivePollErrors = 0;
+    let consecutiveReconcileErrors = 0;
     let promptSentMs = 0;
     let prevTimeIdle = 0;
     let priorLastAssistantId = '';
@@ -1083,10 +1177,180 @@ export class OpenCodeBridge {
       listener = null;
     };
 
+    const emitPermissionQuestion = (data: Record<string, unknown>) => {
+      const reqId = String(data.id || '');
+      if (!reqId) return;
+      const qid = `oc-perm-${reqId}`;
+      if (openPermissions.has(qid)) {
+        openPermissions.set(qid, reqId);
+        return;
+      }
+      openPermissions.set(qid, reqId);
+      const action = String(data.action || '操作');
+      const resources = Array.isArray(data.resources)
+        ? data.resources.map(String)
+        : typeof data.resource === 'string'
+          ? [data.resource]
+          : typeof data.pattern === 'string'
+            ? [data.pattern]
+            : [];
+      const resource = resources.filter(Boolean).join(', ');
+      const message = typeof data.message === 'string' && data.message.trim() ? data.message.trim() : '';
+      callbacks.onQuestion({
+        questionId: qid,
+        kind: 'permission',
+        title: `OpenCode 权限请求：${action}`,
+        prompt: `OpenCode 请求执行权限：${action}${resource ? `\n目标：${resource}` : ''}${message ? `\n说明：${message}` : ''}`,
+        details: data,
+        options: [
+          { label: '允许本次 (once)', value: 'once', description: '仅批准本次操作' },
+          { label: '始终允许 (always)', value: 'always', description: '后续同类操作自动批准' },
+          { label: '拒绝 (reject)', value: 'reject', description: '拒绝该权限请求' },
+        ],
+        allowFreeText: false,
+        nativeRequestId: reqId,
+      });
+    };
+
+    const emitFormQuestion = (form: Record<string, unknown>) => {
+      const formId = String(form.id || '');
+      if (!formId) return;
+      const qid = `oc-form-${formId}`;
+      if (openForms.has(qid)) return;
+      const rawFields = Array.isArray(form.fields) ? (form.fields as Array<Record<string, unknown>>) : [];
+      const fields: QuestionField[] = rawFields.map((f, idx) => {
+        const fid = String(f.id || f.key || f.name || `field_${idx + 1}`);
+        const optsRaw = Array.isArray(f.options) ? (f.options as Array<Record<string, unknown>>) : [];
+        return {
+          id: fid,
+          label: String(f.label || f.title || fid),
+          prompt: String(f.description || f.prompt || f.label || ''),
+          options: optsRaw.map((o) => ({
+            label: String(o.label || o.value || o),
+            value: String(o.value || o.label || o),
+            description: typeof o.description === 'string' ? o.description : undefined,
+          })),
+          allowFreeText: true,
+        };
+      });
+      if (fields.length === 0) {
+        fields.push({
+          id: 'value',
+          label: String(form.title || '回复'),
+          prompt: String(form.description || ''),
+          allowFreeText: true,
+        });
+      }
+      const firstField = fields[0];
+      openForms.set(qid, { formId, fieldIds: fields.map((f) => f.id) });
+      callbacks.onQuestion({
+        questionId: qid,
+        kind: 'form',
+        title: String(form.title || firstField?.label || 'OpenCode 提问'),
+        prompt:
+          String(form.description || '') ||
+          fields
+            .map((f) => (fields.length > 1 ? `[${f.label}] ${f.prompt || ''}` : f.prompt || f.label))
+            .filter(Boolean)
+            .join('\n\n') ||
+          '请回答 OpenCode 的提问',
+        details: form,
+        options: firstField?.options || [],
+        fields,
+        allowFreeText: true,
+        nativeRequestId: formId,
+      });
+    };
+
+    const reconcilePendingQuestions = async (targetSessionId: string): Promise<boolean> => {
+      try {
+        const [permRes, formRes] = await Promise.all([
+          this.apiRequest<{ data?: Array<Record<string, unknown>> }>(
+            'GET',
+            `/api/session/${encodeURIComponent(targetSessionId)}/permission`,
+            undefined,
+            4000,
+          ),
+          this.apiRequest<{ data?: Array<Record<string, unknown>> }>(
+            'GET',
+            `/api/session/${encodeURIComponent(targetSessionId)}/form`,
+            undefined,
+            4000,
+          ),
+        ]);
+        if (finished) return true;
+        if (!Array.isArray(permRes?.data) || !Array.isArray(formRes?.data)) return false;
+        const perms = permRes!.data;
+        const permIds = new Set<string>();
+        for (const item of perms) {
+          const id = String(item?.id || '');
+          if (!id) continue;
+          permIds.add(id);
+          emitPermissionQuestion(item);
+        }
+        for (const [qid, permId] of Array.from(openPermissions.entries())) {
+          if (!permIds.has(permId)) {
+            openPermissions.delete(qid);
+            callbacks.onQuestionResolved(qid);
+          }
+        }
+        const forms = formRes!.data;
+        const formIds = new Set<string>();
+        for (const item of forms) {
+          const id = String(item?.id || '');
+          if (!id) continue;
+          formIds.add(id);
+          emitFormQuestion(item);
+        }
+        for (const [qid, info] of Array.from(openForms.entries())) {
+          if (!formIds.has(info.formId)) {
+            openForms.delete(qid);
+            callbacks.onQuestionResolved(qid);
+          }
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    const cleanupPendingOnDaemon = async (reason: string, timeoutMs = 3000): Promise<void> => {
+      if (!sessionId) {
+        openPermissions.clear();
+        openForms.clear();
+        return;
+      }
+      const perms = Array.from(openPermissions.values());
+      const forms = Array.from(openForms.values());
+      openPermissions.clear();
+      openForms.clear();
+      await Promise.allSettled([
+        ...perms.map((permId) =>
+          this.apiRequest(
+            'POST',
+            `/api/session/${encodeURIComponent(sessionId)}/permission/${encodeURIComponent(permId)}/reply`,
+            { decision: 'reject', message: reason },
+            timeoutMs,
+          ),
+        ),
+        ...forms.map((info) =>
+          this.apiRequest(
+            'DELETE',
+            `/api/session/${encodeURIComponent(sessionId)}/form/${encodeURIComponent(info.formId)}?message=${encodeURIComponent(reason)}`,
+            undefined,
+            timeoutMs,
+          ),
+        ),
+      ]);
+    };
+
     const finish = async (status: 'completed' | 'aborted' | 'failed', errMsg = '') => {
       if (finished) return;
       finished = true;
       detach();
+      if (openPermissions.size > 0 || openForms.size > 0) {
+        await cleanupPendingOnDaemon(status === 'aborted' ? 'Interrupted by user' : 'Task finished', 1500);
+      }
       if (sessionId) {
         try {
           const [diffs, ctx] = await Promise.all([
@@ -1133,6 +1397,10 @@ export class OpenCodeBridge {
           // ignore post-finish fetch errors
         }
       }
+      toolMap.clear();
+      toolStartMs.clear();
+      openPermissions.clear();
+      openForms.clear();
       callbacks.onDone(status, textBuf, errMsg);
     };
 
@@ -1165,6 +1433,7 @@ export class OpenCodeBridge {
         if (delta) {
           if (!reasoningStartMs) reasoningStartMs = ts;
           reasoningBuf += delta;
+          if (reasoningBuf.length > 8000) reasoningBuf = reasoningBuf.slice(-8000);
           callbacks.onEvent({
             id: reasoningId,
             ts,
@@ -1213,6 +1482,9 @@ export class OpenCodeBridge {
           status: 'running',
         };
         toolMap.set(callId, ev);
+        if (toolMap.size > 180) {
+          for (const oldKey of Array.from(toolMap.keys()).slice(0, toolMap.size - 120)) toolMap.delete(oldKey);
+        }
         callbacks.onEvent(ev);
         const extractedPlan = extractPlanFromToolInput(rawName || name, data.input);
         if (extractedPlan) emitPlan(extractedPlan.steps, extractedPlan.isNative);
@@ -1286,70 +1558,14 @@ export class OpenCodeBridge {
         callbacks.onCompaction('completed');
         callbacks.onEvent({ id: `oc-cmp-${ts}`, ts, kind: 'compaction', title: 'OpenCode 上下文压缩完成', status: 'ok' });
       } else if (type === 'permission.asked') {
-        const reqId = String(data.id || '');
-        if (!reqId) return;
-        const qid = `oc-perm-${reqId}`;
-        openPermissions.set(qid, reqId);
-        const action = String(data.action || '操作');
-        const resource = String(data.resource || data.pattern || '');
-        callbacks.onQuestion({
-          questionId: qid,
-          kind: 'permission',
-          title: `OpenCode 权限请求：${action}`,
-          prompt: `OpenCode 请求执行权限：${action}${resource ? `\n目标：${resource}` : ''}`,
-          details: data,
-          options: [
-            { label: '允许本次 (once)', value: 'once', description: '仅批准本次操作' },
-            { label: '始终允许 (always)', value: 'always', description: '后续同类操作自动批准' },
-            { label: '拒绝 (reject)', value: 'reject', description: '拒绝该权限请求' },
-          ],
-          allowFreeText: true,
-          nativeRequestId: reqId,
-        });
+        emitPermissionQuestion(data);
       } else if (type === 'permission.replied') {
         const reqId = String(data.id || '');
         const qid = `oc-perm-${reqId}`;
         if (openPermissions.delete(qid)) callbacks.onQuestionResolved(qid);
       } else if (type === 'form.created') {
         const form = (data.form && typeof data.form === 'object' ? data.form : data) as Record<string, unknown>;
-        const formId = String(form.id || '');
-        if (!formId) return;
-        const qid = `oc-form-${formId}`;
-        const rawFields = Array.isArray(form.fields) ? (form.fields as Array<Record<string, unknown>>) : [];
-        const fields: QuestionField[] = rawFields.map((f, idx) => {
-          const fid = String(f.id || f.name || f.key || `field_${idx + 1}`);
-          const optsRaw = Array.isArray(f.options) ? (f.options as Array<Record<string, unknown>>) : [];
-          return {
-            id: fid,
-            label: String(f.label || f.title || fid),
-            prompt: String(f.description || f.prompt || f.label || ''),
-            options: optsRaw.map((o) => ({
-              label: String(o.label || o.value || o),
-              value: String(o.value || o.label || o),
-              description: typeof o.description === 'string' ? o.description : undefined,
-            })),
-            allowFreeText: true,
-          };
-        });
-        const firstField = fields[0];
-        openForms.set(qid, { formId, fieldIds: fields.map((f) => f.id) });
-        callbacks.onQuestion({
-          questionId: qid,
-          kind: 'form',
-          title: String(form.title || firstField?.label || 'OpenCode 提问'),
-          prompt:
-            String(form.description || '') ||
-            fields
-              .map((f) => (fields.length > 1 ? `[${f.label}] ${f.prompt || ''}` : f.prompt || f.label))
-              .filter(Boolean)
-              .join('\n\n') ||
-            '请回答 OpenCode 的提问',
-          details: form,
-          options: firstField?.options || [],
-          fields,
-          allowFreeText: true,
-          nativeRequestId: formId,
-        });
+        emitFormQuestion(form);
       } else if (type === 'form.replied' || type === 'form.cancelled') {
         const formId = String(data.formID || data.id || '');
         const qid = `oc-form-${formId}`;
@@ -1486,16 +1702,14 @@ export class OpenCodeBridge {
         callbacks.onSessionReady(sessionId);
 
         promptSentMs = Date.now();
-        await this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/prompt`, {
-          text: effectivePrompt,
-          delivery: 'steer',
-        });
+        await this.sendPrompt(sessionId, effectivePrompt, 'steer', opts.attachments);
         if (finished || interrupted) {
           void finish('aborted');
           return;
         }
 
-        // Safety fallback poll every 3s in case an SSE disconnect missed the terminal idle event
+        // Safety fallback poll every 3s: reconciles pending permissions/forms against the daemon API
+        // (so missed SSE replies never strand a turn in running forever) and finishes on fresh idle.
         pollTimer = setInterval(async () => {
           if (finished || !sessionId || pollInFlight) return;
           pollInFlight = true;
@@ -1505,6 +1719,12 @@ export class OpenCodeBridge {
               `/api/session/${encodeURIComponent(sessionId)}`,
             );
             consecutivePollErrors = 0;
+            // Reconcile pending permissions/forms on every poll so missed SSE ask/reply events
+            // can never strand a turn (or hide an approval) forever.
+            const reconciled = await reconcilePendingQuestions(sessionId);
+            if (finished) return;
+            if (reconciled) consecutiveReconcileErrors = 0;
+            else consecutiveReconcileErrors += 1;
             const s = sRes?.data;
             if (!s) return;
             const timeIdle = Number(s.timeIdle || (s.time as Record<string, unknown>)?.idle || 0);
@@ -1517,10 +1737,17 @@ export class OpenCodeBridge {
               timeIdle > 0 &&
               timeIdle >= timeBusy &&
               (timeIdle > Math.max(prevTimeIdle, promptSentMs - 500) || (sawBusySincePrompt && timeIdle > prevTimeIdle));
-            if (isFreshIdle && openPermissions.size === 0 && openForms.size === 0) {
-              if (interrupted || outcome === 'interrupted') void finish('aborted');
-              else if (outcome === 'failed') void finish('failed', 'OpenCode 执行未成功');
-              else if (outcome) void finish('completed');
+            if (isFreshIdle) {
+              const noLocalPending = openPermissions.size === 0 && openForms.size === 0;
+              if (noLocalPending || (!reconciled && consecutiveReconcileErrors >= 3)) {
+                if (!noLocalPending) {
+                  openPermissions.clear();
+                  openForms.clear();
+                }
+                if (interrupted || outcome === 'interrupted') void finish('aborted');
+                else if (outcome === 'failed') void finish('failed', 'OpenCode 执行未成功');
+                else void finish('completed');
+              }
             }
           } catch (err) {
             consecutivePollErrors += 1;
@@ -1542,13 +1769,10 @@ export class OpenCodeBridge {
       get sessionId() {
         return sessionId;
       },
-      steer: async (message: string, delivery: 'steer' | 'queue' = 'steer') => {
+      steer: async (message: string, delivery: 'steer' | 'queue' = 'steer', attachments?: StoredAttachment[]) => {
         if (finished || !sessionId) return { ok: false, error: '当前 OpenCode 会话未就绪或已结束' };
         try {
-          await this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/prompt`, {
-            text: message,
-            delivery,
-          });
+          await this.sendPrompt(sessionId, message, delivery, attachments);
           callbacks.onEvent({
             id: `oc-steer-${Date.now()}`,
             ts: Date.now(),
@@ -1565,6 +1789,8 @@ export class OpenCodeBridge {
       interrupt: async () => {
         interrupted = true;
         if (sessionId && !finished) {
+          // Reject pending permissions / cancel pending forms first so the daemon session cannot stay blocked.
+          await cleanupPendingOnDaemon('Interrupted by user', 3000);
           try {
             await this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/interrupt`, {});
           } catch {
@@ -1580,16 +1806,9 @@ export class OpenCodeBridge {
       },
       answerQuestion: async (questionId: string, answers: Record<string, string[]> | string) => {
         if (!sessionId) return false;
-        const rawText = typeof answers === 'string' ? answers : Object.values(answers).flat().join(', ');
         const permId = openPermissions.get(questionId);
         if (permId) {
-          const low = rawText.toLowerCase();
-          const decision =
-            low.includes('reject') || low.includes('decline') || rawText.includes('拒绝')
-              ? 'reject'
-              : low.includes('always') || rawText.includes('始终')
-                ? 'always'
-                : 'once';
+          const decision = normalizePermissionDecision(extractSingleDecision(answers));
           await this.apiRequest(
             'POST',
             `/api/session/${encodeURIComponent(sessionId)}/permission/${encodeURIComponent(permId)}/reply`,
@@ -1617,6 +1836,9 @@ export class OpenCodeBridge {
               }
             }
           }
+          if (Object.keys(answerObj).length === 0 || Object.values(answerObj).every((v) => v === '' || v == null)) {
+            throw new Error('请填写回答内容。');
+          }
           await this.apiRequest(
             'POST',
             `/api/session/${encodeURIComponent(sessionId)}/form/${encodeURIComponent(formEntry.formId)}/reply`,
@@ -1633,7 +1855,7 @@ export class OpenCodeBridge {
 
   async deleteNativeSession(sessionId: string): Promise<{ ok: boolean }> {
     const sid = (sessionId || '').trim();
-    if (!sid) return { ok: false };
+    if (!sid || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/.test(sid)) return { ok: false };
     let apiDeleted = false;
     try {
       await this.ensureServer();
@@ -1700,277 +1922,5 @@ export class OpenCodeBridge {
     }
 
     return { ok: apiDeleted };
-  }
-
-  async clearAllNativeSessions(excludeIds: Set<string> = new Set()): Promise<{ deletedSessions: number }> {
-    const dbPath = opencodeDbPath();
-    if (!fs.existsSync(dbPath)) return { deletedSessions: 0 };
-
-    let allIds: string[] = [];
-    const protectedIds = new Set<string>(excludeIds);
-    let readDb: DatabaseSync | null = null;
-    try {
-      readDb = new DatabaseSync(dbPath, { open: true, readOnly: true });
-      readDb.exec('PRAGMA busy_timeout = 5000;');
-      const allRows = readDb
-        .prepare('SELECT id, parent_id FROM session_v2 ORDER BY time_updated DESC')
-        .all() as Array<{ id?: string; parent_id?: string | null }>;
-      // Protect all descendants of excluded sessions too
-      let grew = true;
-      while (grew) {
-        grew = false;
-        for (const r of allRows) {
-          const id = String(r.id || '');
-          const pid = r.parent_id ? String(r.parent_id) : '';
-          if (id && pid && protectedIds.has(pid) && !protectedIds.has(id)) {
-            protectedIds.add(id);
-            grew = true;
-          }
-        }
-      }
-      allIds = allRows
-        .filter((r) => !r.parent_id && r.id && !protectedIds.has(String(r.id)))
-        .map((r) => String(r.id));
-    } catch {
-      allIds = [];
-    } finally {
-      try {
-        readDb?.close();
-      } catch {
-        // ignore
-      }
-    }
-
-    let deletedSessions = 0;
-    let serverReady = false;
-    try {
-      await this.ensureServer();
-      serverReady = true;
-    } catch {
-      serverReady = false;
-    }
-
-    if (serverReady) {
-      for (const sid of allIds) {
-        try {
-          await this.apiRequest('DELETE', `/api/session/${encodeURIComponent(sid)}`);
-          deletedSessions += 1;
-        } catch {
-          // fallback handled in DB sweep below
-        }
-      }
-    }
-
-    let writeDb: DatabaseSync | null = null;
-    try {
-      writeDb = new DatabaseSync(dbPath, { open: true, readOnly: false });
-      writeDb.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
-      const remaining = writeDb.prepare('SELECT id FROM session_v2').all() as Array<{ id?: string }>;
-      for (const r of remaining) {
-        const sid = String(r.id || '');
-        if (!sid || protectedIds.has(sid)) continue;
-        const res = writeDb.prepare('DELETE FROM session_v2 WHERE id = ?').run(sid);
-        deletedSessions += Number(res.changes || 0);
-      }
-    } catch {
-      // ignore
-    } finally {
-      try {
-        writeDb?.close();
-      } catch {
-        // ignore
-      }
-    }
-
-    return { deletedSessions };
-  }
-
-  readExternalSessionHistory(sessionId: string, limit = 40): SessionTurnMessage[] {
-    const sid = (sessionId || '').trim();
-    if (!sid) return [];
-    const dbPath = opencodeDbPath();
-    if (!fs.existsSync(dbPath)) return [];
-    let db: DatabaseSync | null = null;
-    try {
-      db = new DatabaseSync(dbPath, { open: true, readOnly: true });
-      db.exec('PRAGMA busy_timeout = 5000;');
-      const msgRows = db
-        .prepare(
-          `SELECT id, type, seq, time_created, data FROM session_message
-           WHERE session_id = ? AND type IN ('user', 'assistant')
-           ORDER BY seq ASC`,
-        )
-        .all(sid) as Array<{ id: string; type: string; seq: number; time_created: number; data: string }>;
-      const partRows = db
-        .prepare(
-          `SELECT message_id, ordinal, type, data FROM session_part
-           WHERE session_id = ? AND type = 'text'
-           ORDER BY message_id, ordinal ASC`,
-        )
-        .all(sid) as Array<{ message_id: string; ordinal: number; type: string; data: string }>;
-
-      const partsByMsg = new Map<string, string[]>();
-      for (const p of partRows) {
-        let text = '';
-        try {
-          const parsed = JSON.parse(p.data) as Record<string, unknown>;
-          if (typeof parsed.text === 'string') text = parsed.text;
-          else if (typeof parsed.content === 'string') text = parsed.content;
-        } catch {
-          text = '';
-        }
-        if (text.trim()) {
-          const arr = partsByMsg.get(p.message_id) || [];
-          arr.push(text.trim());
-          partsByMsg.set(p.message_id, arr);
-        }
-      }
-
-      const out: SessionTurnMessage[] = [];
-      for (const m of msgRows) {
-        const parts = partsByMsg.get(m.id) || [];
-        let text = parts.join('\n\n').trim();
-        let modelStr = '';
-        try {
-          const parsed = JSON.parse(m.data) as Record<string, unknown>;
-          if (!text && typeof parsed.text === 'string') text = parsed.text.trim();
-          const mObj = parsed.model as Record<string, unknown> | undefined;
-          if (mObj?.providerID && mObj?.id) modelStr = `${mObj.providerID}/${mObj.id}`;
-        } catch {
-          // ignore
-        }
-        if (!text) continue;
-        // Strip internal supervisor/read-only system prefixes from user messages for clean display
-        if (m.type === 'user') {
-          text = stripSupervisorPromptPrefix(text);
-        }
-        if (!text) continue;
-        out.push({
-          role: m.type === 'user' ? 'user' : 'assistant',
-          text,
-          ts: Number(m.time_created || 0) || undefined,
-          model: modelStr || undefined,
-        });
-      }
-      return out.slice(-limit);
-    } catch {
-      return [];
-    } finally {
-      try {
-        db?.close();
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  listExternalSessions(limit = 20, excludeNativeIds: Set<string> = new Set()): DispatchRecord[] {
-    const dbPath = opencodeDbPath();
-    if (!fs.existsSync(dbPath)) return [];
-    let db: DatabaseSync | null = null;
-    try {
-      db = new DatabaseSync(dbPath, { open: true, readOnly: true });
-      db.exec('PRAGMA busy_timeout = 5000;');
-      const rows = db
-        .prepare(
-          `SELECT id, title, directory, agent, model, cost, tokens_input, tokens_output, tokens_reasoning,
-                  tokens_cache_read, tokens_cache_write, time_created, time_updated, idle_outcome
-           FROM session_v2
-           WHERE parent_id IS NULL AND time_archived IS NULL
-           ORDER BY time_updated DESC LIMIT ?`,
-        )
-        .all(limit + excludeNativeIds.size) as Array<Record<string, unknown>>;
-
-      const out: DispatchRecord[] = [];
-      for (const r of rows) {
-        const sid = String(r.id || '');
-        if (!sid || excludeNativeIds.has(sid)) continue;
-        let modelStr = '';
-        let variant = '';
-        if (typeof r.model === 'string' && r.model) {
-          try {
-            const mObj = JSON.parse(r.model) as Record<string, unknown>;
-            if (mObj.providerID && mObj.id) modelStr = `${mObj.providerID}/${mObj.id}`;
-            if (typeof mObj.variant === 'string') variant = mObj.variant;
-          } catch {
-            modelStr = r.model;
-          }
-        }
-        const inTok = Number(r.tokens_input || 0);
-        const outTok = Number(r.tokens_output || 0);
-        const reasTok = Number(r.tokens_reasoning || 0);
-        const cacheR = Number(r.tokens_cache_read || 0);
-        const cacheW = Number(r.tokens_cache_write || 0);
-        const ctxLimit = this.modelContextMap.get(modelStr) || 0;
-        const createdMs = Number(r.time_created || 0);
-        const updatedMs = Number(r.time_updated || createdMs);
-        out.push({
-          dispatchId: `ext-oc-${sid}`,
-          conversationId: '',
-          parentDispatchId: '',
-          executor: 'opencode',
-          status: r.idle_outcome === 'failed' ? 'failed' : 'completed',
-          mode: 'write',
-          prompt: String(r.title || '外部 OpenCode 会话'),
-          title: String(r.title || sid.slice(0, 14)),
-          sourceCwd: String(r.directory || ''),
-          workdir: String(r.directory || ''),
-          workspaceKind: 'in-place',
-          workspaceModeRequested: '',
-          baseCommit: '',
-          model: modelStr,
-          effort: variant,
-          codexSpeed: 'inherit',
-          codexSandbox: 'inherit',
-          codexApproval: 'inherit',
-          opencodeAgent: String(r.agent || 'build'),
-          nativeSessionId: sid,
-          nativeTurnId: '',
-          events: [],
-          diffs: [],
-          contextUsage:
-            inTok + cacheR > 0
-              ? {
-                  usedTokens: inTok + cacheR,
-                  limitTokens: ctxLimit,
-                  percent: ctxLimit > 0 ? Math.min(100, Math.round(((inTok + cacheR) / ctxLimit) * 1000) / 10) : null,
-                  cacheRead: cacheR,
-                  cacheWrite: cacheW,
-                  compactions: 0,
-                  updatedMs,
-                }
-              : null,
-          tokens: {
-            input: inTok,
-            output: outTok,
-            reasoning: reasTok,
-            cacheRead: cacheR,
-            cacheWrite: cacheW,
-            total: inTok + outTok + reasTok + cacheR,
-            costUsd: Number(r.cost || 0),
-          },
-          finalMessage: '（本机 OpenCode 外部会话 — 可直接选中查看 Diff、上下文用量或继续对话）',
-          error: '',
-          compactingState: 'idle',
-          compactingError: '',
-          createdMs,
-          startedMs: createdMs,
-          endedMs: updatedMs,
-          updatedMs,
-          revision: 1,
-          external: true,
-        });
-        if (out.length >= limit) break;
-      }
-      return out;
-    } catch {
-      return [];
-    } finally {
-      try {
-        db?.close();
-      } catch {
-        // ignore
-      }
-    }
   }
 }

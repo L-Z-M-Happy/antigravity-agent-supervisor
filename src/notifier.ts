@@ -19,6 +19,7 @@ let shuttingDown = false;
 let listenReady = false;
 let activeQueuePromise: Promise<void> | null = null;
 let retryTimer: NodeJS.Timeout | null = null;
+let lastMaintenanceMs = 0;
 
 function resolveAgentApiBin(): string {
   const localBin = path.join(os.homedir(), '.gemini', 'antigravity', 'bin', 'agentapi');
@@ -90,10 +91,27 @@ async function processQueue(): Promise<void> {
   let needsQuickRetry = false;
   const run = (async () => {
     try {
-      store.expireStaleNotifications(24 * 3600 * 1000);
+      const nowTick = Date.now();
+      if (nowTick - lastMaintenanceMs >= 60_000) {
+        lastMaintenanceMs = nowTick;
+        store.expireStaleNotifications(24 * 3600 * 1000);
+        store.pruneFinishedNotifications(7 * 24 * 3600 * 1000);
+      }
+      if (idleSince.size > 200) {
+        for (const key of Array.from(idleSince.keys()).slice(0, idleSince.size - 100)) idleSince.delete(key);
+      }
       const pending = store.listPendingNotifications(20);
       for (const item of pending) {
         if (shuttingDown) break;
+        // Re-check question state before waking: answered/expired approvals must never notify.
+        if (item.id.startsWith('q:')) {
+          const qid = item.id.slice(2);
+          if (!store.isQuestionOpen(qid)) {
+            store.cancelNotification(item.id);
+            idleSince.delete(item.conversationId);
+            continue;
+          }
+        }
         const now = Date.now();
         // Exponential backoff on repeated failures (min 10s after first error, capped at 90s)
         const backoffMs = item.retryCount > 0 ? Math.min(90_000, 10_000 * item.retryCount) : 90_000;
@@ -119,6 +137,11 @@ async function processQueue(): Promise<void> {
 
         // Atomically claim the row so overlapping notifier instances can never double-deliver
         if (!store.claimNotification(item.id, item.attemptedMs)) {
+          continue;
+        }
+        if (item.id.startsWith('q:') && !store.isQuestionOpen(item.id.slice(2))) {
+          store.cancelNotification(item.id);
+          idleSince.delete(item.conversationId);
           continue;
         }
         try {

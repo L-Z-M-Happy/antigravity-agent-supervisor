@@ -97,6 +97,16 @@
 
 <p align="center"><img src="./assets/divider.svg" alt="" width="100%" /></p>
 
+### 侧边栏附件
+
+把文件拖到输入框、粘贴截图，或点击回形针选取文件。消息可以只包含附件，不限制文件数量与总大小（附件按顺序编码并逐个写入本机副本，避免同时占用多份内存）。PNG、JPEG、GIF、WebP 以原生图片发送给 Codex 和 OpenCode。OpenCode 也接收原生 PDF 附件，其余文件通过执行器可读取的本机路径提供。删除监管器会话时会清理该会话上传的文件副本。
+
+### Codex 会话权限
+
+在 Codex 模式下，底部控制栏提供独立的 **权限** 按钮（也可在审批弹窗或「原生能力」页快速打开）。支持一键切换 **工作区自动（免审批）**、**完全访问（无沙盒 · 免审批）**、**工作区安全（按需审批）**、**只读保护** 或 **跟随 CLI 默认**，并可单独调整沙盒范围与审批策略（`never` / `on-request` / `untrusted`）。新任务与多轮续聊立即生效，且可保存为全局默认，不改动本机 `~/.codex/config.toml`。
+
+底部输入框不再保留重复的「智能 / 新建 / 只读」模式按钮：只读分析直接使用 Codex 的「只读保护」权限或 OpenCode 的 Agent 选择器（如 `plan` / `explore`）完成，输入框始终按当前会话自动执行首次派单、运行中插队与完成后续聊。
+
 ## 快速安装
 
 **环境要求**：Google Antigravity · `Node.js >= 22` · 本机已安装并登录 `codex` 或 `opencode`（至少其一）
@@ -130,10 +140,10 @@ bash install.sh</code></pre>
 
 ## MCP 工具
 
-共注册 **20 个 MCP 工具**（11 个供模型与面板共用 + 9 个供侧边栏前端调用）：
+共注册 **20 个 MCP 工具**（9 个供模型与面板共用 + 11 个供侧边栏前端调用）：
 
 <details open>
-<summary><strong>查看常用 MCP 工具清单（11 个）</strong></summary>
+<summary><strong>查看常用 MCP 工具清单（9 个）</strong></summary>
 
 <br/>
 
@@ -148,10 +158,8 @@ bash install.sh</code></pre>
 | `get_task_diff` | 获取任务或工作区的完整统一 Diff（含新增文件与中文路径） |
 | `set_executor` | 切换当前对话默认执行器（`codex` / `opencode` / `ask`） |
 | `list_models` | 读取本机 Codex / OpenCode 全部可用模型、思考档位、能力与额度 |
-| `apply_worktree` | 将隔离 Worktree 中的改动经冲突预检后合回主目录或丢弃 |
-| `clear_sessions` | 清理当前对话与当前目录的插件会话（可选同步清除原生会话） |
 
-<sub>面板内部专用工具：<code>poll_state</code> · <code>stream_task</code> · <code>save_settings</code> · <code>confirm_pending</code> · <code>compact_context</code> · <code>fork_session</code> · <code>run_opencode_action</code> · <code>delete_task</code> · <code>get_session_history</code></sub>
+<sub>面板内部专用工具（对模型隐藏，强制校验当前对话与目录范围）：<code>poll_state</code> · <code>stream_task</code> · <code>save_settings</code> · <code>confirm_pending</code> · <code>compact_context</code> · <code>fork_session</code> · <code>run_opencode_action</code> · <code>delete_task</code> · <code>apply_worktree</code> · <code>clear_sessions</code> · <code>get_session_history</code></sub>
 
 </details>
 

@@ -5,7 +5,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { RESOURCE_MIME_TYPE, RESOURCE_URI_META_KEY } from '@modelcontextprotocol/ext-apps/server';
 import { z } from 'zod';
-import { SupervisorCoordinator } from './coordinator.js';
+import { SupervisorCoordinator, type CallScope } from './coordinator.js';
 import type {
   CodexApproval,
   CodexSandbox,
@@ -34,6 +34,23 @@ const PANE_META: Record<string, unknown> = {
 
 const MODEL_AND_APP_META: Record<string, unknown> = { ui: { visibility: ['model', 'app'] } };
 const APP_ONLY_META: Record<string, unknown> = { ui: { visibility: ['app'] } };
+const attachmentsSchema = z
+  .array(
+    z.object({
+      name: z.string().min(1).max(255),
+      data: z.string(),
+    }),
+  )
+  .optional()
+  .describe('侧边栏上传的附件，包含原文件名和 Base64 内容（不限制数量与总大小）。');
+
+function requireScope(args: { conversation_id?: string; cwd?: string }, requireCwd = false): CallScope {
+  const conversationId = (args.conversation_id || '').trim();
+  if (!conversationId) throw new Error('缺少 conversation_id，已拒绝跨对话访问。');
+  const cwd = (args.cwd || '').trim();
+  if (requireCwd && !cwd) throw new Error('缺少 cwd，已拒绝跨目录访问。');
+  return { conversationId, cwd: cwd || undefined };
+}
 
 const coordinator = new SupervisorCoordinator();
 
@@ -139,23 +156,20 @@ addTool(
     title: 'Agent监管器',
     description:
       '打开 Agent监管器 侧边栏面板，或向本机 Codex / OpenCode 派发一个新的任务。' +
-      '不传 prompt 时仅打开/刷新面板；传入 prompt 时立即派单（若本对话处于“询问”模式且双执行器均可用，将在侧边栏等待用户点选 Codex 或 OpenCode）。' +
+      '没有消息和附件时仅打开/刷新面板；传入消息或附件时派单（若本对话处于“询问”模式且双执行器均可用，将在侧边栏等待用户点选 Codex 或 OpenCode）。' +
       '新任务请传唯一 dispatch_id；重试同一请求沿用原 dispatch_id。',
     schema: {
       conversation_id: z.string().optional().describe('当前 Antigravity 对话 ID（Hook 会自动注入）。'),
       dispatch_id: z.string().optional().describe('唯一任务 ID；省略时自动生成。重试同一请求请沿用原 ID。'),
-      prompt: z.string().optional().describe('派发给执行器的明确任务指令；留空则仅打开监管器面板。'),
+      prompt: z.string().optional().describe('派发给执行器的明确任务指令；可单独发送附件。'),
+      attachments: attachmentsSchema,
       cwd: z.string().optional().describe('目标工作区绝对路径。'),
       executor: z.enum(['', 'codex', 'opencode']).optional().describe('显式指定本单执行器（codex 或 opencode）；留空遵循本对话设定。'),
       mode: z.enum(['write', 'read-only']).optional().describe('任务模式：write（写代码）或 read-only（只读审查）。'),
       model: z.string().optional().describe('可选模型 ID 覆盖（Codex 如 gpt-6.3-astra；OpenCode 如 provider/model）。'),
       effort: z.string().optional().describe('思考/推理强度（如 low / medium / high / xhigh / max / ultra / persistent）。'),
       codex_speed: z.enum(['inherit', 'standard', 'fast']).optional().describe('Codex 速度档位：fast / standard / inherit。'),
-      codex_sandbox: z.enum(['inherit', 'read-only', 'workspace-write', 'danger-full-access']).optional().describe('Codex 沙盒策略。'),
-      codex_approval: z.enum(['inherit', 'on-request', 'never']).optional().describe('Codex 审批策略。'),
-      opencode_agent: z.string().optional().describe('OpenCode Agent 名称（如 build / plan / general / explore）。'),
       workspace_mode: z.enum(['auto', 'worktree', 'in-place']).optional().describe('Git 写任务工作区模式：auto / worktree / in-place。'),
-      resume_session_id: z.string().optional().describe('可选，续跑同执行器的原生会话 ID。'),
       notify_parent: z.boolean().optional().describe('任务完成后是否自动推送详细报告到 Antigravity 主对话（默认 true；侧边栏用户手动单独对话时传 false）。'),
     },
     meta: PANE_META,
@@ -165,22 +179,19 @@ addTool(
     try {
       const cid = args.conversation_id || '';
       if (args.cwd) coordinator.rememberCwd(cid, args.cwd);
-      if (args.prompt && args.prompt.trim()) {
+      if (args.prompt?.trim() || args.attachments?.length) {
         const receipt = await coordinator.submitDispatch({
           conversationId: cid,
           dispatchId: args.dispatch_id,
-          prompt: args.prompt,
+          prompt: args.prompt || '',
+          attachments: args.attachments,
           cwd: args.cwd,
           executor: (args.executor || '') as Executor | '',
           mode: (args.mode || 'write') as TaskMode,
           model: args.model,
           effort: args.effort,
           codexSpeed: args.codex_speed as CodexSpeed | undefined,
-          codexSandbox: args.codex_sandbox as CodexSandbox | undefined,
-          codexApproval: args.codex_approval as CodexApproval | undefined,
-          opencodeAgent: args.opencode_agent,
           workspaceMode: args.workspace_mode as WorkspaceMode | undefined,
-          resumeSessionId: args.resume_session_id,
           notifyParent: args.notify_parent,
         });
         const snap = await coordinator.buildSnapshot({
@@ -219,12 +230,13 @@ addTool(
     schema: {
       parent_dispatch_id: z.string().describe('已结束的父任务 dispatch_id。'),
       reply: z.string().describe('继续发送给执行器的后续要求或追问。'),
+      attachments: attachmentsSchema,
       dispatch_id: z.string().optional().describe('新的子任务 ID，留空自动生成。'),
       conversation_id: z.string().optional().describe('当前 Antigravity 对话 ID。'),
+      cwd: z.string().optional().describe('当前工作目录绝对路径。'),
       model: z.string().optional().describe('可选，本次续跑切换的新模型 ID。'),
       effort: z.string().optional().describe('可选，本次续跑使用的思考强度。'),
       codex_speed: z.enum(['inherit', 'standard', 'fast']).optional().describe('可选，Codex 速度覆盖。'),
-      opencode_agent: z.string().optional().describe('可选，OpenCode Agent 切换。'),
       notify_parent: z.boolean().optional().describe('续跑完成后是否通知 Antigravity 主对话（默认 true；侧边栏用户手动对话时传 false）。'),
     },
     meta: MODEL_AND_APP_META,
@@ -234,12 +246,13 @@ addTool(
       const receipt = await coordinator.continueDispatch({
         parentDispatchId: args.parent_dispatch_id,
         conversationId: args.conversation_id || '',
+        cwd: args.cwd,
         reply: args.reply,
+        attachments: args.attachments,
         dispatchId: args.dispatch_id,
         model: args.model,
         effort: args.effort,
         codexSpeed: args.codex_speed as CodexSpeed | undefined,
-        opencodeAgent: args.opencode_agent,
         notifyParent: args.notify_parent,
       });
       return okResult(receipt.message, { receipt });
@@ -258,7 +271,9 @@ addTool(
     schema: {
       dispatch_id: z.string().describe('目标任务 dispatch_id。'),
       message: z.string().describe('要送达的补充指令或纠偏内容。'),
+      attachments: attachmentsSchema,
       conversation_id: z.string().optional().describe('当前 Antigravity 对话 ID。'),
+      cwd: z.string().optional().describe('当前工作目录绝对路径。'),
       delivery_mode: z.enum(['steer', 'queue']).optional().describe('投递方式：steer（立刻插队）或 queue（当前步骤结束后排队执行，OpenCode 原生支持）。'),
       fallback: z.enum(['continue', 'fail']).optional().describe('任务已结束时的策略：continue（自动续跑）或 fail（报错）。'),
       notify_parent: z.boolean().optional().describe('若触发自动续跑，完成后是否通知 Antigravity 主对话（默认 true；侧边栏手动输入时传 false）。'),
@@ -270,7 +285,9 @@ addTool(
       const res = await coordinator.steerDispatch({
         dispatchId: args.dispatch_id,
         conversationId: args.conversation_id || '',
+        cwd: args.cwd,
         message: args.message,
+        attachments: args.attachments,
         deliveryMode: args.delivery_mode,
         fallback: args.fallback || 'continue',
         notifyParent: args.notify_parent,
@@ -290,14 +307,18 @@ addTool(
     description: '将用户本人的决定转发给 Codex 或 OpenCode 的待处理审批/提问。绝不可未经用户同意自行审批。',
     schema: {
       question_id: z.string().describe('待处理问题的 question_id。'),
-      answers: z.union([z.string(), z.record(z.string(), z.array(z.string()))]).describe('用户的决定或回答内容（审批如 accept/decline/once/always/reject）。'),
+      answers: z.union([z.string(), z.record(z.string(), z.array(z.string()))]).describe('用户的决定或回答内容（审批必须严格为 accept/acceptForSession/decline、once/always/reject 或 turn/session/decline）。'),
       conversation_id: z.string().optional().describe('当前对话 ID。'),
+      cwd: z.string().optional().describe('当前工作目录绝对路径。'),
     },
     meta: MODEL_AND_APP_META,
   },
   async (args) => {
     try {
-      const res = await coordinator.replyQuestion(args.question_id, args.answers);
+      const res = await coordinator.replyQuestion(args.question_id, args.answers, {
+        conversationId: args.conversation_id,
+        cwd: args.cwd,
+      });
       return okResult(res.message, res);
     } catch (err) {
       return errResult(err);
@@ -314,6 +335,7 @@ addTool(
     schema: {
       dispatch_id: z.string().describe('要中止的任务 dispatch_id。'),
       conversation_id: z.string().optional().describe('当前对话 ID。'),
+      cwd: z.string().optional().describe('当前工作目录绝对路径。'),
       reason: z.string().optional().describe('中止原因。'),
     },
     meta: MODEL_AND_APP_META,
@@ -321,8 +343,14 @@ addTool(
   },
   async (args) => {
     try {
-      const res = await coordinator.cancelDispatch(args.dispatch_id, args.reason || '');
-      return okResult(`已请求中止任务 ${args.dispatch_id}（状态：${res.status}）。`, res);
+      const res = await coordinator.cancelDispatch(args.dispatch_id, args.reason || '', {
+        conversationId: args.conversation_id,
+        cwd: args.cwd,
+      });
+      const text = res.stopping
+        ? `已向执行器发送中止请求（${args.dispatch_id}），等待执行器确认停止…`
+        : `任务 ${args.dispatch_id} 已停止（状态：${res.status}）。`;
+      return okResult(text, res);
     } catch (err) {
       return errResult(err);
     }
@@ -338,6 +366,7 @@ addTool(
     schema: {
       dispatch_id: z.string().describe('要查询的 dispatch_id。'),
       conversation_id: z.string().optional().describe('当前对话 ID。'),
+      cwd: z.string().optional().describe('当前工作目录绝对路径。'),
       offset: z.number().int().min(0).optional().describe('最终回复的字符偏移量。'),
       limit: z.number().int().min(100).max(20000).optional().describe('本次返回的最终回复最大字符数（默认 4000）。'),
     },
@@ -346,8 +375,10 @@ addTool(
   },
   async (args) => {
     try {
-      const rec = coordinator.getLiveOrStoredDispatch(args.dispatch_id);
-      if (!rec) throw new Error(`找不到任务：${args.dispatch_id}`);
+      const rec = coordinator.assertDispatchAccess(args.dispatch_id, {
+        conversationId: args.conversation_id,
+        cwd: args.cwd,
+      });
       const offset = args.offset ?? 0;
       const limit = args.limit ?? 4000;
       const page = rec.finalMessage.slice(offset, offset + limit);
@@ -426,8 +457,9 @@ addTool(
   },
   async (args) => {
     try {
+      const scope = requireScope({ conversation_id: args.conversation_id });
       const res = coordinator.saveSettings({
-        conversationId: args.conversation_id || '',
+        conversationId: scope.conversationId,
         scope: 'chat',
         patch: { executor: args.executor as DefaultExecutor },
       });
@@ -537,7 +569,7 @@ addTool(
       codex_effort: z.string().optional(),
       codex_speed: z.enum(['inherit', 'standard', 'fast']).optional(),
       codex_sandbox: z.enum(['inherit', 'read-only', 'workspace-write', 'danger-full-access']).optional(),
-      codex_approval: z.enum(['inherit', 'on-request', 'never']).optional(),
+      codex_approval: z.enum(['inherit', 'untrusted', 'on-request', 'never']).optional(),
       opencode_policy: z.enum(['inherit', 'custom']).optional(),
       opencode_model: z.string().optional(),
       opencode_variant: z.string().optional(),
@@ -561,8 +593,9 @@ addTool(
       if (args.opencode_variant !== undefined) patch.opencodeVariant = args.opencode_variant;
       if (args.opencode_agent !== undefined) patch.opencodeAgent = args.opencode_agent;
 
+      const scope = requireScope({ conversation_id: args.conversation_id });
       const res = coordinator.saveSettings({
-        conversationId: args.conversation_id,
+        conversationId: scope.conversationId,
         scope: args.scope || 'chat',
         patch,
       });
@@ -581,12 +614,15 @@ addTool(
     schema: {
       dispatch_id: z.string(),
       executor: z.enum(['codex', 'opencode']),
+      conversation_id: z.string().optional().describe('当前对话 ID。'),
+      cwd: z.string().optional().describe('当前工作目录绝对路径。'),
     },
     meta: APP_ONLY_META,
   },
   async (args) => {
     try {
-      const receipt = await coordinator.confirmPendingDispatch(args.dispatch_id, args.executor);
+      const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd });
+      const receipt = await coordinator.confirmPendingDispatch(args.dispatch_id, args.executor, scope);
       return okResult(receipt.message, { receipt });
     } catch (err) {
       return errResult(err);
@@ -602,12 +638,15 @@ addTool(
     schema: {
       dispatch_id: z.string(),
       action: z.enum(['start', 'queue', 'cancel']).default('start'),
+      conversation_id: z.string().optional().describe('当前对话 ID。'),
+      cwd: z.string().optional().describe('当前工作目录绝对路径。'),
     },
     meta: APP_ONLY_META,
   },
   async (args) => {
     try {
-      const res = await coordinator.compactContext(args.dispatch_id, args.action || 'start');
+      const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd });
+      const res = await coordinator.compactContext(args.dispatch_id, args.action || 'start', scope);
       return okResult(res.message, res);
     } catch (err) {
       return errResult(err);
@@ -622,12 +661,15 @@ addTool(
     description: 'Panel-UI-only: 从当前 Codex 或 OpenCode 原生会话分叉出新分支会话。',
     schema: {
       dispatch_id: z.string(),
+      conversation_id: z.string().optional().describe('当前对话 ID。'),
+      cwd: z.string().optional().describe('当前工作目录绝对路径。'),
     },
     meta: APP_ONLY_META,
   },
   async (args) => {
     try {
-      const res = await coordinator.forkSession(args.dispatch_id);
+      const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd });
+      const res = await coordinator.forkSession(args.dispatch_id, scope);
       return okResult(`已分叉出新会话 ${res.newSessionId}`, res);
     } catch (err) {
       return errResult(err);
@@ -645,16 +687,21 @@ addTool(
       action: z.enum(['command', 'revert_stage', 'revert_commit', 'revert_clear']),
       command_name: z.string().optional(),
       command_args: z.string().optional(),
+      conversation_id: z.string().optional().describe('当前对话 ID。'),
+      cwd: z.string().optional().describe('当前工作目录绝对路径。'),
     },
     meta: APP_ONLY_META,
   },
   async (args) => {
     try {
+      const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd });
       const res = await coordinator.runOpenCodeAction({
         dispatchId: args.dispatch_id,
         action: args.action,
         commandName: args.command_name,
         commandArgs: args.command_args,
+        conversationId: scope.conversationId,
+        cwd: scope.cwd,
       });
       return okResult(res.message, res);
     } catch (err) {
@@ -680,13 +727,13 @@ addTool(
   },
   async (args) => {
     try {
+      // Destructive APP_ONLY tool: both conversation and directory scope are mandatory.
+      const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd }, true);
       const res = await coordinator.deleteTask(
         args.dispatch_id,
         args.cleanup_worktree !== false,
         args.delete_native !== false,
-        args.conversation_id !== undefined || args.cwd !== undefined
-          ? { conversationId: args.conversation_id, cwd: args.cwd }
-          : undefined,
+        scope,
       );
       return okResult(res.message, res);
     } catch (err) {
@@ -708,15 +755,16 @@ addTool(
       conversation_id: z.string().optional().describe('当前 Antigravity 对话 ID。'),
       cwd: z.string().optional().describe('当前工作区目录绝对路径。'),
     },
-    meta: MODEL_AND_APP_META,
+    meta: APP_ONLY_META,
     annotations: { destructiveHint: true },
   },
   async (args) => {
     try {
+      const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd }, true);
       const res = await coordinator.clearSessions({
         scope: args.scope || 'current_chat',
-        conversationId: args.conversation_id || '',
-        cwd: args.cwd || '',
+        conversationId: scope.conversationId,
+        cwd: scope.cwd,
         executor: (args.executor || 'all') as Executor | 'all',
         deleteNative: args.delete_native !== false,
         cleanupWorktrees: args.cleanup_worktrees !== false,
@@ -737,13 +785,15 @@ addTool(
       dispatch_id: z.string().describe('运行在隔离 Worktree 中的任务 dispatch_id。'),
       action: z.enum(['apply', 'apply_and_cleanup', 'discard']).default('apply_and_cleanup').describe('操作：apply（应用并保留 Worktree）/ apply_and_cleanup（应用并清理 Worktree）/ discard（仅丢弃 Worktree）。'),
       conversation_id: z.string().optional().describe('当前对话 ID。'),
+      cwd: z.string().optional().describe('当前工作目录绝对路径。'),
     },
-    meta: MODEL_AND_APP_META,
+    meta: APP_ONLY_META,
     annotations: { destructiveHint: true },
   },
   async (args) => {
     try {
-      const res = coordinator.applyWorktreeChanges(args.dispatch_id, args.action || 'apply_and_cleanup');
+      const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd }, true);
+      const res = coordinator.applyWorktreeChanges(args.dispatch_id, args.action || 'apply_and_cleanup', scope);
       return okResult(res.message, res);
     } catch (err) {
       return errResult(err);
@@ -758,13 +808,16 @@ addTool(
     description: 'Panel-UI-only: 读取同一插件会话的多轮完整对话记录。',
     schema: {
       dispatch_id: z.string(),
+      conversation_id: z.string().optional().describe('当前对话 ID。'),
+      cwd: z.string().optional().describe('当前工作目录绝对路径。'),
     },
     meta: APP_ONLY_META,
     annotations: { readOnlyHint: true, idempotentHint: true },
   },
   async (args) => {
     try {
-      const res = coordinator.getSessionHistory(args.dispatch_id);
+      const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd });
+      const res = coordinator.getSessionHistory(args.dispatch_id, scope);
       return okResult(`共 ${res.messages.length} 条历史消息`, res as unknown as Record<string, unknown>);
     } catch (err) {
       return errResult(err);
@@ -780,13 +833,22 @@ addTool(
     schema: {
       dispatch_id: z.string(),
       last_revision: z.number().int().min(0).optional(),
+      known_versions: z.record(z.string(), z.number()).optional().describe('客户端已持有的字段版本号，用于只回传发生变化的字段。'),
+      conversation_id: z.string().optional().describe('当前对话 ID。'),
+      cwd: z.string().optional().describe('当前工作目录绝对路径。'),
     },
     meta: APP_ONLY_META,
     annotations: { readOnlyHint: true, idempotentHint: true },
   },
   async (args) => {
     try {
-      const res = coordinator.getTaskStream(args.dispatch_id, args.last_revision ?? 0);
+      const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd });
+      const res = coordinator.getTaskStream(
+        args.dispatch_id,
+        args.last_revision ?? 0,
+        scope,
+        args.known_versions,
+      );
       return okResult(res.changed ? 'delta' : 'same', res as unknown as Record<string, unknown>);
     } catch (err) {
       return errResult(err);

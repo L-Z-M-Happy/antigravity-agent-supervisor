@@ -133,6 +133,12 @@ const html = `<!doctype html>
     <div class="turn-jump-popover" id="turn-jump-popover" hidden></div>
   </div>
 
+  <div class="panel-error-bar" id="panel-error-bar" role="alert" hidden>
+    <span class="panel-error-ico" aria-hidden="true">!</span>
+    <span class="panel-error-text" id="panel-error-text"></span>
+    <button type="button" class="panel-error-close" id="panel-error-close" aria-label="关闭错误提示">✕</button>
+  </div>
+
   <div class="main-body" id="main-body">
     <aside class="task-sidebar" id="task-sidebar">
       <div class="side-controls">
@@ -150,10 +156,16 @@ const html = `<!doctype html>
   <footer class="composer-dock" id="composer-dock">
     <div class="composer-popover" id="composer-popover" hidden></div>
 
-    <div class="composer-card">
+    <div class="composer-card" id="composer-card">
+      <div class="composer-attachments" id="composer-attachments" aria-label="待发送附件" hidden></div>
+      <div class="composer-error" id="composer-error" role="alert" hidden></div>
       <div class="composer-input-row">
         <textarea class="composer-input" id="composer-input" rows="1" placeholder="输入任务指令，或对当前会话继续追问 / 运行中插队…"></textarea>
         <div class="composer-actions">
+          <input type="file" id="composer-file" multiple hidden>
+          <button type="button" class="quiet-pill composer-attach" id="composer-attach" aria-label="添加附件" title="添加附件，也可直接拖入文件或粘贴图片">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 13 6-6a2 2 0 0 1 3 3l-7 7a4 4 0 0 1-6-6l8-8a6 6 0 0 1 8 8l-8 8"/></svg>
+          </button>
           <button type="button" class="stop-btn" id="composer-stop" hidden title="停止当前任务">
             <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><rect x="1.5" y="1.5" width="9" height="9" rx="2"/></svg>
             <span id="composer-stop-label">停止</span>
@@ -190,11 +202,13 @@ const html = `<!doctype html>
         </div>
 
         <div style="display:flex;align-items:center;gap:5px">
+          <button type="button" class="inline-trigger perm-trigger" id="btn-codex-perm" aria-expanded="false" hidden title="设置 Codex 会话权限（沙盒与审批策略）">
+            <svg class="perm-ico" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8 13 3.8v4c0 3.2-2.1 5.6-5 6.5-2.9-.9-5-3.3-5-6.5v-4L8 1.8Z"/></svg>
+            <span class="inline-trigger-label" id="codex-perm-label">默认权限</span>
+            <svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></svg>
+          </button>
           <button type="button" class="quiet-pill" id="btn-steer-delivery" hidden title="OpenCode 运行中投递方式：立刻插队 (steer) 或 排队执行 (queue)">
             <span id="steer-delivery-label">插队</span>
-          </button>
-          <button type="button" class="quiet-pill" id="btn-composer-mode" title="点击切换：智能操作 / 新建派单 / 只读审查">
-            <span id="composer-mode-label">智能</span>
           </button>
         </div>
       </div>

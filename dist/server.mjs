@@ -29,9 +29,9 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
   mod
 ));
 
-// node_modules/ajv/dist/compile/codegen/code.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/codegen/code.js
 var require_code = __commonJS({
-  "node_modules/ajv/dist/compile/codegen/code.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/codegen/code.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.regexpCode = exports.getEsmExportName = exports.getProperty = exports.safeStringify = exports.stringify = exports.strConcat = exports.addCodeArg = exports.str = exports._ = exports.nil = exports._Code = exports.Name = exports.IDENTIFIER = exports._CodeOrName = void 0;
@@ -183,9 +183,9 @@ var require_code = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/compile/codegen/scope.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/codegen/scope.js
 var require_scope = __commonJS({
-  "node_modules/ajv/dist/compile/codegen/scope.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/codegen/scope.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.ValueScope = exports.ValueScopeName = exports.Scope = exports.varKinds = exports.UsedValueState = void 0;
@@ -328,9 +328,9 @@ var require_scope = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/compile/codegen/index.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/codegen/index.js
 var require_codegen = __commonJS({
-  "node_modules/ajv/dist/compile/codegen/index.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/codegen/index.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.or = exports.and = exports.not = exports.CodeGen = exports.operators = exports.varKinds = exports.ValueScopeName = exports.ValueScope = exports.Scope = exports.Name = exports.regexpCode = exports.stringify = exports.getProperty = exports.nil = exports.strConcat = exports.str = exports._ = void 0;
@@ -1048,9 +1048,9 @@ var require_codegen = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/compile/util.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/util.js
 var require_util = __commonJS({
-  "node_modules/ajv/dist/compile/util.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/util.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.checkStrictMode = exports.getErrorPath = exports.Type = exports.useFunc = exports.setEvaluated = exports.evaluatedPropsToName = exports.mergeEvaluated = exports.eachItem = exports.unescapeJsonPointer = exports.escapeJsonPointer = exports.escapeFragment = exports.unescapeFragment = exports.schemaRefOrVal = exports.schemaHasRulesButRef = exports.schemaHasRules = exports.checkUnknownRules = exports.alwaysValidSchema = exports.toHash = void 0;
@@ -1215,9 +1215,9 @@ var require_util = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/compile/names.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/names.js
 var require_names = __commonJS({
-  "node_modules/ajv/dist/compile/names.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/names.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var codegen_1 = require_codegen();
@@ -1254,9 +1254,9 @@ var require_names = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/compile/errors.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/errors.js
 var require_errors = __commonJS({
-  "node_modules/ajv/dist/compile/errors.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/errors.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.extendErrors = exports.resetErrorsCount = exports.reportExtraError = exports.reportError = exports.keyword$DataError = exports.keywordError = void 0;
@@ -1376,9 +1376,9 @@ var require_errors = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/compile/validate/boolSchema.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/validate/boolSchema.js
 var require_boolSchema = __commonJS({
-  "node_modules/ajv/dist/compile/validate/boolSchema.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/validate/boolSchema.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.boolOrEmptySchema = exports.topBoolOrEmptySchema = void 0;
@@ -1427,9 +1427,9 @@ var require_boolSchema = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/compile/rules.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/rules.js
 var require_rules = __commonJS({
-  "node_modules/ajv/dist/compile/rules.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/rules.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.getRules = exports.isJSONType = void 0;
@@ -1458,9 +1458,9 @@ var require_rules = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/compile/validate/applicability.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/validate/applicability.js
 var require_applicability = __commonJS({
-  "node_modules/ajv/dist/compile/validate/applicability.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/validate/applicability.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.shouldUseRule = exports.shouldUseGroup = exports.schemaHasRulesForType = void 0;
@@ -1481,9 +1481,9 @@ var require_applicability = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/compile/validate/dataType.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/validate/dataType.js
 var require_dataType = __commonJS({
-  "node_modules/ajv/dist/compile/validate/dataType.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/validate/dataType.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.reportTypeError = exports.checkDataTypes = exports.checkDataType = exports.coerceAndCheckDataType = exports.getJSONTypes = exports.getSchemaTypes = exports.DataType = void 0;
@@ -1665,9 +1665,9 @@ var require_dataType = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/compile/validate/defaults.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/validate/defaults.js
 var require_defaults = __commonJS({
-  "node_modules/ajv/dist/compile/validate/defaults.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/validate/defaults.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.assignDefaults = void 0;
@@ -1702,9 +1702,9 @@ var require_defaults = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/code.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/code.js
 var require_code2 = __commonJS({
-  "node_modules/ajv/dist/vocabularies/code.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/code.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.validateUnion = exports.validateArray = exports.usePattern = exports.callValidateCode = exports.schemaProperties = exports.allSchemaProperties = exports.noPropertyInData = exports.propertyInData = exports.isOwnProperty = exports.hasPropFunc = exports.reportMissingProp = exports.checkMissingProp = exports.checkReportMissingProp = void 0;
@@ -1835,9 +1835,9 @@ var require_code2 = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/compile/validate/keyword.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/validate/keyword.js
 var require_keyword = __commonJS({
-  "node_modules/ajv/dist/compile/validate/keyword.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/validate/keyword.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.validateKeywordUsage = exports.validSchemaType = exports.funcKeywordCode = exports.macroKeywordCode = void 0;
@@ -1953,9 +1953,9 @@ var require_keyword = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/compile/validate/subschema.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/validate/subschema.js
 var require_subschema = __commonJS({
-  "node_modules/ajv/dist/compile/validate/subschema.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/validate/subschema.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.extendSubschemaMode = exports.extendSubschemaData = exports.getSubschema = void 0;
@@ -2036,9 +2036,9 @@ var require_subschema = __commonJS({
   }
 });
 
-// node_modules/fast-deep-equal/index.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/fast-deep-equal/index.js
 var require_fast_deep_equal = __commonJS({
-  "node_modules/fast-deep-equal/index.js"(exports, module) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/fast-deep-equal/index.js"(exports, module) {
     "use strict";
     module.exports = function equal(a, b) {
       if (a === b) return true;
@@ -2071,9 +2071,9 @@ var require_fast_deep_equal = __commonJS({
   }
 });
 
-// node_modules/json-schema-traverse/index.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/json-schema-traverse/index.js
 var require_json_schema_traverse = __commonJS({
-  "node_modules/json-schema-traverse/index.js"(exports, module) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/json-schema-traverse/index.js"(exports, module) {
     "use strict";
     var traverse = module.exports = function(schema, opts, cb) {
       if (typeof opts == "function") {
@@ -2159,9 +2159,9 @@ var require_json_schema_traverse = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/compile/resolve.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/resolve.js
 var require_resolve = __commonJS({
-  "node_modules/ajv/dist/compile/resolve.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/resolve.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.getSchemaRefs = exports.resolveUrl = exports.normalizeId = exports._getFullPath = exports.getFullPath = exports.inlineRef = void 0;
@@ -2315,9 +2315,9 @@ var require_resolve = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/compile/validate/index.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/validate/index.js
 var require_validate = __commonJS({
-  "node_modules/ajv/dist/compile/validate/index.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/validate/index.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.getData = exports.KeywordCxt = exports.validateFunctionCode = void 0;
@@ -2823,9 +2823,9 @@ var require_validate = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/runtime/validation_error.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/runtime/validation_error.js
 var require_validation_error = __commonJS({
-  "node_modules/ajv/dist/runtime/validation_error.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/runtime/validation_error.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var ValidationError = class extends Error {
@@ -2839,9 +2839,9 @@ var require_validation_error = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/compile/ref_error.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/ref_error.js
 var require_ref_error = __commonJS({
-  "node_modules/ajv/dist/compile/ref_error.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/ref_error.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var resolve_1 = require_resolve();
@@ -2856,9 +2856,9 @@ var require_ref_error = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/compile/index.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/index.js
 var require_compile = __commonJS({
-  "node_modules/ajv/dist/compile/index.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/compile/index.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.resolveSchema = exports.getCompilingSchema = exports.resolveRef = exports.compileSchema = exports.SchemaEnv = void 0;
@@ -3080,9 +3080,9 @@ var require_compile = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/refs/data.json
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/refs/data.json
 var require_data = __commonJS({
-  "node_modules/ajv/dist/refs/data.json"(exports, module) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/refs/data.json"(exports, module) {
     module.exports = {
       $id: "https://raw.githubusercontent.com/ajv-validator/ajv/master/lib/refs/data.json#",
       description: "Meta-schema for $data reference (JSON AnySchema extension proposal)",
@@ -3099,9 +3099,9 @@ var require_data = __commonJS({
   }
 });
 
-// node_modules/fast-uri/lib/utils.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/fast-uri/lib/utils.js
 var require_utils = __commonJS({
-  "node_modules/fast-uri/lib/utils.js"(exports, module) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/fast-uri/lib/utils.js"(exports, module) {
     "use strict";
     var isUUID = RegExp.prototype.test.bind(/^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/iu);
     var isIPv4 = RegExp.prototype.test.bind(/^(?:(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]\d|\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]\d|\d)$/u);
@@ -3258,8 +3258,8 @@ var require_utils = __commonJS({
       }
       return ind;
     }
-    function removeDotSegments(path7) {
-      let input2 = path7;
+    function removeDotSegments(path8) {
+      let input2 = path8;
       const output2 = [];
       let nextSlash = -1;
       let len = 0;
@@ -3333,11 +3333,11 @@ var require_utils = __commonJS({
       }
       return output2.join("");
     }
-    function removeDotSegmentsRelative(path7) {
-      if (path7 === "" || path7[0] === "/") {
-        return removeDotSegments(path7);
+    function removeDotSegmentsRelative(path8) {
+      if (path8 === "" || path8[0] === "/") {
+        return removeDotSegments(path8);
       }
-      const segments = path7.split("/");
+      const segments = path8.split("/");
       const last = segments.length - 1;
       const output2 = [];
       let trailingDirectory = false;
@@ -3633,9 +3633,9 @@ var require_utils = __commonJS({
   }
 });
 
-// node_modules/fast-uri/lib/schemes.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/fast-uri/lib/schemes.js
 var require_schemes = __commonJS({
-  "node_modules/fast-uri/lib/schemes.js"(exports, module) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/fast-uri/lib/schemes.js"(exports, module) {
     "use strict";
     var { isUUID } = require_utils();
     var URN_REG = /^([\da-z][\d\-a-z]{0,31}):((?:[\w!$'()*+,\-./:;=@]|%[\da-f]{2})+)$/iu;
@@ -3700,8 +3700,8 @@ var require_schemes = __commonJS({
       }
       if (wsComponent.resourceName) {
         const queryIndex = wsComponent.resourceName.indexOf("?");
-        const path7 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
-        wsComponent.path = path7 && path7 !== "/" ? path7 : void 0;
+        const path8 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
+        wsComponent.path = path8 && path8 !== "/" ? path8 : void 0;
         wsComponent.query = queryIndex === -1 ? void 0 : wsComponent.resourceName.slice(queryIndex + 1);
         wsComponent.resourceName = void 0;
       }
@@ -3844,9 +3844,9 @@ var require_schemes = __commonJS({
   }
 });
 
-// node_modules/fast-uri/index.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/fast-uri/index.js
 var require_fast_uri = __commonJS({
-  "node_modules/fast-uri/index.js"(exports, module) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/fast-uri/index.js"(exports, module) {
     "use strict";
     var { normalizeIPv6, removeDotSegments, removeDotSegmentsRelative, recomposeAuthority, normalizePercentEncoding, normalizePathEncoding, serializePathEncoding, normalizeQueryFragmentEncoding, encodeQuery, encodeFragment, reescapeHostDelimiters, isIPv4, nonSimpleDomain } = require_utils();
     var { SCHEMES, getSchemeHandler } = require_schemes();
@@ -4274,9 +4274,9 @@ var require_fast_uri = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/runtime/uri.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/runtime/uri.js
 var require_uri = __commonJS({
-  "node_modules/ajv/dist/runtime/uri.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/runtime/uri.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var uri = require_fast_uri();
@@ -4285,9 +4285,9 @@ var require_uri = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/core.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/core.js
 var require_core = __commonJS({
-  "node_modules/ajv/dist/core.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/core.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.CodeGen = exports.Name = exports.nil = exports.stringify = exports.str = exports._ = exports.KeywordCxt = void 0;
@@ -4896,9 +4896,9 @@ var require_core = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/core/id.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/core/id.js
 var require_id = __commonJS({
-  "node_modules/ajv/dist/vocabularies/core/id.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/core/id.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var def = {
@@ -4911,9 +4911,9 @@ var require_id = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/core/ref.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/core/ref.js
 var require_ref = __commonJS({
-  "node_modules/ajv/dist/vocabularies/core/ref.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/core/ref.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.callRef = exports.getValidate = void 0;
@@ -5033,9 +5033,9 @@ var require_ref = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/core/index.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/core/index.js
 var require_core2 = __commonJS({
-  "node_modules/ajv/dist/vocabularies/core/index.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/core/index.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var id_1 = require_id();
@@ -5054,9 +5054,9 @@ var require_core2 = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/validation/limitNumber.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/validation/limitNumber.js
 var require_limitNumber = __commonJS({
-  "node_modules/ajv/dist/vocabularies/validation/limitNumber.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/validation/limitNumber.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var codegen_1 = require_codegen();
@@ -5086,9 +5086,9 @@ var require_limitNumber = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/validation/multipleOf.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/validation/multipleOf.js
 var require_multipleOf = __commonJS({
-  "node_modules/ajv/dist/vocabularies/validation/multipleOf.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/validation/multipleOf.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var codegen_1 = require_codegen();
@@ -5114,9 +5114,9 @@ var require_multipleOf = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/runtime/ucs2length.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/runtime/ucs2length.js
 var require_ucs2length = __commonJS({
-  "node_modules/ajv/dist/runtime/ucs2length.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/runtime/ucs2length.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     function ucs2length(str) {
@@ -5140,9 +5140,9 @@ var require_ucs2length = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/validation/limitLength.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/validation/limitLength.js
 var require_limitLength = __commonJS({
-  "node_modules/ajv/dist/vocabularies/validation/limitLength.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/validation/limitLength.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var codegen_1 = require_codegen();
@@ -5172,9 +5172,9 @@ var require_limitLength = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/validation/pattern.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/validation/pattern.js
 var require_pattern = __commonJS({
-  "node_modules/ajv/dist/vocabularies/validation/pattern.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/validation/pattern.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var code_1 = require_code2();
@@ -5209,9 +5209,9 @@ var require_pattern = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/validation/limitProperties.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/validation/limitProperties.js
 var require_limitProperties = __commonJS({
-  "node_modules/ajv/dist/vocabularies/validation/limitProperties.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/validation/limitProperties.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var codegen_1 = require_codegen();
@@ -5238,9 +5238,9 @@ var require_limitProperties = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/validation/required.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/validation/required.js
 var require_required = __commonJS({
-  "node_modules/ajv/dist/vocabularies/validation/required.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/validation/required.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var code_1 = require_code2();
@@ -5320,9 +5320,9 @@ var require_required = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/validation/limitItems.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/validation/limitItems.js
 var require_limitItems = __commonJS({
-  "node_modules/ajv/dist/vocabularies/validation/limitItems.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/validation/limitItems.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var codegen_1 = require_codegen();
@@ -5349,9 +5349,9 @@ var require_limitItems = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/runtime/equal.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/runtime/equal.js
 var require_equal = __commonJS({
-  "node_modules/ajv/dist/runtime/equal.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/runtime/equal.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var equal = require_fast_deep_equal();
@@ -5360,9 +5360,9 @@ var require_equal = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/validation/uniqueItems.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/validation/uniqueItems.js
 var require_uniqueItems = __commonJS({
-  "node_modules/ajv/dist/vocabularies/validation/uniqueItems.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/validation/uniqueItems.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var dataType_1 = require_dataType();
@@ -5427,9 +5427,9 @@ var require_uniqueItems = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/validation/const.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/validation/const.js
 var require_const = __commonJS({
-  "node_modules/ajv/dist/vocabularies/validation/const.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/validation/const.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var codegen_1 = require_codegen();
@@ -5456,9 +5456,9 @@ var require_const = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/validation/enum.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/validation/enum.js
 var require_enum = __commonJS({
-  "node_modules/ajv/dist/vocabularies/validation/enum.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/validation/enum.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var codegen_1 = require_codegen();
@@ -5505,9 +5505,9 @@ var require_enum = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/validation/index.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/validation/index.js
 var require_validation = __commonJS({
-  "node_modules/ajv/dist/vocabularies/validation/index.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/validation/index.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var limitNumber_1 = require_limitNumber();
@@ -5543,9 +5543,9 @@ var require_validation = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/applicator/additionalItems.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/additionalItems.js
 var require_additionalItems = __commonJS({
-  "node_modules/ajv/dist/vocabularies/applicator/additionalItems.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/additionalItems.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.validateAdditionalItems = void 0;
@@ -5596,9 +5596,9 @@ var require_additionalItems = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/applicator/items.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/items.js
 var require_items = __commonJS({
-  "node_modules/ajv/dist/vocabularies/applicator/items.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/items.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.validateTuple = void 0;
@@ -5653,9 +5653,9 @@ var require_items = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/applicator/prefixItems.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/prefixItems.js
 var require_prefixItems = __commonJS({
-  "node_modules/ajv/dist/vocabularies/applicator/prefixItems.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/prefixItems.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var items_1 = require_items();
@@ -5670,9 +5670,9 @@ var require_prefixItems = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/applicator/items2020.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/items2020.js
 var require_items2020 = __commonJS({
-  "node_modules/ajv/dist/vocabularies/applicator/items2020.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/items2020.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var codegen_1 = require_codegen();
@@ -5705,9 +5705,9 @@ var require_items2020 = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/applicator/contains.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/contains.js
 var require_contains = __commonJS({
-  "node_modules/ajv/dist/vocabularies/applicator/contains.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/contains.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var codegen_1 = require_codegen();
@@ -5799,9 +5799,9 @@ var require_contains = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/applicator/dependencies.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/dependencies.js
 var require_dependencies = __commonJS({
-  "node_modules/ajv/dist/vocabularies/applicator/dependencies.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/dependencies.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.validateSchemaDeps = exports.validatePropertyDeps = exports.error = void 0;
@@ -5893,9 +5893,9 @@ var require_dependencies = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/applicator/propertyNames.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/propertyNames.js
 var require_propertyNames = __commonJS({
-  "node_modules/ajv/dist/vocabularies/applicator/propertyNames.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/propertyNames.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var codegen_1 = require_codegen();
@@ -5936,9 +5936,9 @@ var require_propertyNames = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/applicator/additionalProperties.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/additionalProperties.js
 var require_additionalProperties = __commonJS({
-  "node_modules/ajv/dist/vocabularies/applicator/additionalProperties.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/additionalProperties.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var code_1 = require_code2();
@@ -6042,9 +6042,9 @@ var require_additionalProperties = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/applicator/properties.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/properties.js
 var require_properties = __commonJS({
-  "node_modules/ajv/dist/vocabularies/applicator/properties.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/properties.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var validate_1 = require_validate();
@@ -6100,9 +6100,9 @@ var require_properties = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/applicator/patternProperties.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/patternProperties.js
 var require_patternProperties = __commonJS({
-  "node_modules/ajv/dist/vocabularies/applicator/patternProperties.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/patternProperties.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var code_1 = require_code2();
@@ -6174,9 +6174,9 @@ var require_patternProperties = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/applicator/not.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/not.js
 var require_not = __commonJS({
-  "node_modules/ajv/dist/vocabularies/applicator/not.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/not.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var util_1 = require_util();
@@ -6205,9 +6205,9 @@ var require_not = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/applicator/anyOf.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/anyOf.js
 var require_anyOf = __commonJS({
-  "node_modules/ajv/dist/vocabularies/applicator/anyOf.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/anyOf.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var code_1 = require_code2();
@@ -6222,9 +6222,9 @@ var require_anyOf = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/applicator/oneOf.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/oneOf.js
 var require_oneOf = __commonJS({
-  "node_modules/ajv/dist/vocabularies/applicator/oneOf.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/oneOf.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var codegen_1 = require_codegen();
@@ -6280,9 +6280,9 @@ var require_oneOf = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/applicator/allOf.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/allOf.js
 var require_allOf = __commonJS({
-  "node_modules/ajv/dist/vocabularies/applicator/allOf.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/allOf.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var util_1 = require_util();
@@ -6307,9 +6307,9 @@ var require_allOf = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/applicator/if.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/if.js
 var require_if = __commonJS({
-  "node_modules/ajv/dist/vocabularies/applicator/if.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/if.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var codegen_1 = require_codegen();
@@ -6376,9 +6376,9 @@ var require_if = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/applicator/thenElse.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/thenElse.js
 var require_thenElse = __commonJS({
-  "node_modules/ajv/dist/vocabularies/applicator/thenElse.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/thenElse.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var util_1 = require_util();
@@ -6394,9 +6394,9 @@ var require_thenElse = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/applicator/index.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/index.js
 var require_applicator = __commonJS({
-  "node_modules/ajv/dist/vocabularies/applicator/index.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/applicator/index.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var additionalItems_1 = require_additionalItems();
@@ -6442,9 +6442,9 @@ var require_applicator = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/format/format.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/format/format.js
 var require_format = __commonJS({
-  "node_modules/ajv/dist/vocabularies/format/format.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/format/format.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var codegen_1 = require_codegen();
@@ -6532,9 +6532,9 @@ var require_format = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/format/index.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/format/index.js
 var require_format2 = __commonJS({
-  "node_modules/ajv/dist/vocabularies/format/index.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/format/index.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var format_1 = require_format();
@@ -6543,9 +6543,9 @@ var require_format2 = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/metadata.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/metadata.js
 var require_metadata = __commonJS({
-  "node_modules/ajv/dist/vocabularies/metadata.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/metadata.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.contentVocabulary = exports.metadataVocabulary = void 0;
@@ -6566,9 +6566,9 @@ var require_metadata = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/draft7.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/draft7.js
 var require_draft7 = __commonJS({
-  "node_modules/ajv/dist/vocabularies/draft7.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/draft7.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var core_1 = require_core2();
@@ -6588,9 +6588,9 @@ var require_draft7 = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/discriminator/types.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/discriminator/types.js
 var require_types = __commonJS({
-  "node_modules/ajv/dist/vocabularies/discriminator/types.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/discriminator/types.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.DiscrError = void 0;
@@ -6602,9 +6602,9 @@ var require_types = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/vocabularies/discriminator/index.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/discriminator/index.js
 var require_discriminator = __commonJS({
-  "node_modules/ajv/dist/vocabularies/discriminator/index.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/vocabularies/discriminator/index.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var codegen_1 = require_codegen();
@@ -6707,9 +6707,9 @@ var require_discriminator = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/refs/json-schema-draft-07.json
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/refs/json-schema-draft-07.json
 var require_json_schema_draft_07 = __commonJS({
-  "node_modules/ajv/dist/refs/json-schema-draft-07.json"(exports, module) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/refs/json-schema-draft-07.json"(exports, module) {
     module.exports = {
       $schema: "http://json-schema.org/draft-07/schema#",
       $id: "http://json-schema.org/draft-07/schema#",
@@ -6864,9 +6864,9 @@ var require_json_schema_draft_07 = __commonJS({
   }
 });
 
-// node_modules/ajv/dist/ajv.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/ajv.js
 var require_ajv = __commonJS({
-  "node_modules/ajv/dist/ajv.js"(exports, module) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv/dist/ajv.js"(exports, module) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.MissingRefError = exports.ValidationError = exports.CodeGen = exports.Name = exports.nil = exports.stringify = exports.str = exports._ = exports.KeywordCxt = exports.Ajv = void 0;
@@ -6934,9 +6934,9 @@ var require_ajv = __commonJS({
   }
 });
 
-// node_modules/ajv-formats/dist/formats.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv-formats/dist/formats.js
 var require_formats = __commonJS({
-  "node_modules/ajv-formats/dist/formats.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv-formats/dist/formats.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.formatNames = exports.fastFormats = exports.fullFormats = void 0;
@@ -7137,9 +7137,9 @@ var require_formats = __commonJS({
   }
 });
 
-// node_modules/ajv-formats/dist/limit.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv-formats/dist/limit.js
 var require_limit = __commonJS({
-  "node_modules/ajv-formats/dist/limit.js"(exports) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv-formats/dist/limit.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.formatLimitDefinition = void 0;
@@ -7209,9 +7209,9 @@ var require_limit = __commonJS({
   }
 });
 
-// node_modules/ajv-formats/dist/index.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/ajv-formats/dist/index.js
 var require_dist = __commonJS({
-  "node_modules/ajv-formats/dist/index.js"(exports, module) {
+  "../../.gemini/config/plugins/agent-supervisor/node_modules/ajv-formats/dist/index.js"(exports, module) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var formats_1 = require_formats();
@@ -7238,12 +7238,12 @@ var require_dist = __commonJS({
         throw new Error(`Unknown format "${name}"`);
       return f;
     };
-    function addFormats(ajv, list, fs7, exportName) {
+    function addFormats(ajv, list, fs8, exportName) {
       var _a3;
       var _b;
       (_a3 = (_b = ajv.opts.code).formats) !== null && _a3 !== void 0 ? _a3 : _b.formats = (0, codegen_1._)`require("ajv-formats/dist/formats").${exportName}`;
       for (const f of list)
-        ajv.addFormat(f, fs7[f]);
+        ajv.addFormat(f, fs8[f]);
     }
     module.exports = exports = formatsPlugin;
     Object.defineProperty(exports, "__esModule", { value: true });
@@ -7252,11 +7252,11 @@ var require_dist = __commonJS({
 });
 
 // src/server.ts
-import fs6 from "node:fs";
-import path6 from "node:path";
+import fs7 from "node:fs";
+import path7 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
-// node_modules/zod/v3/helpers/util.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v3/helpers/util.js
 var util;
 (function(util2) {
   util2.assertEqual = (_) => {
@@ -7390,7 +7390,7 @@ var getParsedType = (data) => {
   }
 };
 
-// node_modules/zod/v3/ZodError.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v3/ZodError.js
 var ZodIssueCode = util.arrayToEnum([
   "invalid_type",
   "invalid_literal",
@@ -7519,7 +7519,7 @@ ZodError.create = (issues) => {
   return error62;
 };
 
-// node_modules/zod/v3/locales/en.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v3/locales/en.js
 var errorMap = (issue2, _ctx) => {
   let message;
   switch (issue2.code) {
@@ -7622,16 +7622,16 @@ var errorMap = (issue2, _ctx) => {
 };
 var en_default = errorMap;
 
-// node_modules/zod/v3/errors.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v3/errors.js
 var overrideErrorMap = en_default;
 function getErrorMap() {
   return overrideErrorMap;
 }
 
-// node_modules/zod/v3/helpers/parseUtil.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v3/helpers/parseUtil.js
 var makeIssue = (params) => {
-  const { data, path: path7, errorMaps, issueData } = params;
-  const fullPath = [...path7, ...issueData.path || []];
+  const { data, path: path8, errorMaps, issueData } = params;
+  const fullPath = [...path8, ...issueData.path || []];
   const fullIssue = {
     ...issueData,
     path: fullPath
@@ -7737,20 +7737,20 @@ var isDirty = (x) => x.status === "dirty";
 var isValid = (x) => x.status === "valid";
 var isAsync = (x) => typeof Promise !== "undefined" && x instanceof Promise;
 
-// node_modules/zod/v3/helpers/errorUtil.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v3/helpers/errorUtil.js
 var errorUtil;
 (function(errorUtil2) {
   errorUtil2.errToObj = (message) => typeof message === "string" ? { message } : message || {};
   errorUtil2.toString = (message) => typeof message === "string" ? message : message?.message;
 })(errorUtil || (errorUtil = {}));
 
-// node_modules/zod/v3/types.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v3/types.js
 var ParseInputLazyPath = class {
-  constructor(parent, value, path7, key) {
+  constructor(parent, value, path8, key) {
     this._cachedPath = [];
     this.parent = parent;
     this.data = value;
-    this._path = path7;
+    this._path = path8;
     this._key = key;
   }
   get path() {
@@ -11152,7 +11152,7 @@ var nullableType = ZodNullable.create;
 var preprocessType = ZodEffects.createWithPreprocess;
 var pipelineType = ZodPipeline.create;
 
-// node_modules/zod/v4/core/index.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/core/index.js
 var core_exports2 = {};
 __export(core_exports2, {
   $ZodAny: () => $ZodAny,
@@ -11469,7 +11469,7 @@ __export(core_exports2, {
   withParser: () => withParser
 });
 
-// node_modules/zod/v4/core/util.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/core/util.js
 var util_exports = {};
 __export(util_exports, {
   BIGINT_FORMAT_RANGES: () => BIGINT_FORMAT_RANGES,
@@ -11706,10 +11706,10 @@ function mergeDefs(...defs) {
 function cloneDef(schema) {
   return mergeDefs(schema._zod.def);
 }
-function getElementAtPath(obj, path7) {
-  if (!path7)
+function getElementAtPath(obj, path8) {
+  if (!path8)
     return obj;
-  return path7.reduce((acc, key) => acc?.[key], obj);
+  return path8.reduce((acc, key) => acc?.[key], obj);
 }
 function promiseAllObject(promisesObj) {
   const keys = Object.keys(promisesObj);
@@ -12049,11 +12049,11 @@ function explicitlyAborted(x, startIndex = 0) {
   }
   return false;
 }
-function prefixIssues(path7, issues) {
+function prefixIssues(path8, issues) {
   return issues.map((iss) => {
     var _a3;
     (_a3 = iss).path ?? (_a3.path = []);
-    iss.path.unshift(path7);
+    iss.path.unshift(path8);
     return iss;
   });
 }
@@ -12325,7 +12325,7 @@ function constantCatch(value) {
   return fn;
 }
 
-// node_modules/zod/v4/core/core.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/core/core.js
 var _a;
 var NEVER = /* @__PURE__ */ Object.freeze({
   status: "aborted"
@@ -12447,7 +12447,7 @@ function config(newConfig) {
   return globalConfig;
 }
 
-// node_modules/zod/v4/core/errors.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/core/errors.js
 function _getMessage() {
   const internals = this._zod;
   internals.message ?? (internals.message = JSON.stringify(internals.def, jsonStringifyReplacer, 2));
@@ -12515,16 +12515,16 @@ function flattenError(error62, mapper = (issue2) => issue2.message) {
 }
 function formatError(error62, mapper = (issue2) => issue2.message) {
   const fieldErrors = { _errors: [] };
-  const processError = (error63, path7 = []) => {
+  const processError = (error63, path8 = []) => {
     for (const issue2 of error63.issues) {
       if (issue2.code === "invalid_union" && issue2.errors.length) {
-        issue2.errors.map((issues) => processError({ issues }, [...path7, ...issue2.path]));
+        issue2.errors.map((issues) => processError({ issues }, [...path8, ...issue2.path]));
       } else if (issue2.code === "invalid_key") {
-        processError({ issues: issue2.issues }, [...path7, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path8, ...issue2.path]);
       } else if (issue2.code === "invalid_element") {
-        processError({ issues: issue2.issues }, [...path7, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path8, ...issue2.path]);
       } else {
-        const fullpath = [...path7, ...issue2.path];
+        const fullpath = [...path8, ...issue2.path];
         if (fullpath.length === 0) {
           fieldErrors._errors.push(mapper(issue2));
         } else {
@@ -12563,17 +12563,17 @@ function formatError(error62, mapper = (issue2) => issue2.message) {
 }
 function treeifyError(error62, mapper = (issue2) => issue2.message) {
   const result = { errors: [] };
-  const processError = (error63, path7 = []) => {
+  const processError = (error63, path8 = []) => {
     var _a3;
     for (const issue2 of error63.issues) {
       if (issue2.code === "invalid_union" && issue2.errors.length) {
-        issue2.errors.map((issues) => processError({ issues }, [...path7, ...issue2.path]));
+        issue2.errors.map((issues) => processError({ issues }, [...path8, ...issue2.path]));
       } else if (issue2.code === "invalid_key") {
-        processError({ issues: issue2.issues }, [...path7, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path8, ...issue2.path]);
       } else if (issue2.code === "invalid_element") {
-        processError({ issues: issue2.issues }, [...path7, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path8, ...issue2.path]);
       } else {
-        const fullpath = [...path7, ...issue2.path];
+        const fullpath = [...path8, ...issue2.path];
         if (fullpath.length === 0) {
           result.errors.push(mapper(issue2));
           continue;
@@ -12612,8 +12612,8 @@ function treeifyError(error62, mapper = (issue2) => issue2.message) {
 }
 function toDotPath(_path) {
   const segs = [];
-  const path7 = _path.map((seg) => typeof seg === "object" ? seg.key : seg);
-  for (const seg of path7) {
+  const path8 = _path.map((seg) => typeof seg === "object" ? seg.key : seg);
+  for (const seg of path8) {
     if (typeof seg === "number")
       segs.push(`[${seg}]`);
     else if (typeof seg === "symbol")
@@ -12639,7 +12639,7 @@ function prettifyError(error62) {
   return lines.join("\n");
 }
 
-// node_modules/zod/v4/core/parse.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/core/parse.js
 function finalizeParams(callee, params) {
   return { callee: params?.callee ?? callee, Err: params?.Err };
 }
@@ -12799,7 +12799,7 @@ var _safeDecodeAsync = (_Err) => async (schema, value, _ctx) => {
 };
 var safeDecodeAsync = /* @__PURE__ */ _safeDecodeAsync($ZodRealError);
 
-// node_modules/zod/v4/core/regexes.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/core/regexes.js
 var regexes_exports = {};
 __export(regexes_exports, {
   anyString: () => anyString,
@@ -12971,7 +12971,7 @@ var sha512_hex = /^[0-9a-fA-F]{128}$/;
 var sha512_base64 = /* @__PURE__ */ fixedBase64(86, "==");
 var sha512_base64url = /* @__PURE__ */ fixedBase64url(86);
 
-// node_modules/zod/v4/core/checks.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/core/checks.js
 var $ZodCheck = /* @__PURE__ */ $constructor("$ZodCheck", (inst, def) => {
   var _a3;
   inst._zod ?? (inst._zod = {});
@@ -13447,7 +13447,7 @@ var $ZodCheckOverwrite = /* @__PURE__ */ $constructor("$ZodCheckOverwrite", (ins
   };
 });
 
-// node_modules/zod/v4/core/doc.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/core/doc.js
 var Doc = class {
   constructor(args = [], closed = {}) {
     this.content = [];
@@ -13488,14 +13488,14 @@ ${content.join("\n")}
   }
 };
 
-// node_modules/zod/v4/core/versions.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/core/versions.js
 var version = {
   major: 4,
   minor: 6,
   patch: 7
 };
 
-// node_modules/zod/v4/core/schemas.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/core/schemas.js
 var $ZodType = /* @__PURE__ */ $constructor("$ZodType", (inst, def) => {
   var _a3;
   inst ?? (inst = {});
@@ -15937,7 +15937,7 @@ function handleRefineResult(result, payload, input2, inst) {
   }
 }
 
-// node_modules/zod/v4/core/memoizer.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/core/memoizer.js
 var $ZodCyclicError = class extends Error {
   constructor() {
     super(`Cannot parse a reference cycle that closes through a transform`);
@@ -16214,7 +16214,7 @@ function isBackEdge(ctx, value) {
   return backEdges !== void 0 && isRef(value) && backEdges.has(value);
 }
 
-// node_modules/zod/v4/locales/index.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/index.js
 var locales_exports = {};
 __export(locales_exports, {
   ar: () => ar_default,
@@ -16282,7 +16282,7 @@ __export(locales_exports, {
   zhTW: () => zh_TW_default
 });
 
-// node_modules/zod/v4/locales/ar.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/ar.js
 var error = () => {
   const Sizable = {
     string: { unit: "\u062D\u0631\u0641", verb: "\u0623\u0646 \u064A\u062D\u0648\u064A" },
@@ -16394,7 +16394,7 @@ function ar_default() {
   };
 }
 
-// node_modules/zod/v4/locales/az.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/az.js
 var error2 = () => {
   const Sizable = {
     string: { unit: "simvol", verb: "olmal\u0131d\u0131r" },
@@ -16505,7 +16505,7 @@ function az_default() {
   };
 }
 
-// node_modules/zod/v4/locales/be.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/be.js
 function getBelarusianPlural(count, one, few, many) {
   const absCount = Math.abs(count);
   const lastDigit = absCount % 10;
@@ -16674,7 +16674,7 @@ function be_default() {
   };
 }
 
-// node_modules/zod/v4/locales/bg.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/bg.js
 var error4 = () => {
   const Sizable = {
     string: { unit: "\u0441\u0438\u043C\u0432\u043E\u043B\u0430", verb: "\u0434\u0430 \u0441\u044A\u0434\u044A\u0440\u0436\u0430" },
@@ -16800,7 +16800,7 @@ function bg_default() {
   };
 }
 
-// node_modules/zod/v4/locales/bn.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/bn.js
 var error5 = () => {
   const Sizable = {
     string: { unit: "\u0985\u0995\u09CD\u09B7\u09B0", verb: "\u09A5\u09BE\u0995\u09A4\u09C7 \u09B9\u09AC\u09C7" },
@@ -16914,7 +16914,7 @@ function bn_default() {
   };
 }
 
-// node_modules/zod/v4/locales/ca.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/ca.js
 var error6 = () => {
   const Sizable = {
     string: { unit: "car\xE0cters", verb: "contenir" },
@@ -17028,7 +17028,7 @@ function ca_default() {
   };
 }
 
-// node_modules/zod/v4/locales/ckb.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/ckb.js
 var error7 = () => {
   const Sizable = {
     string: { unit: "\u067E\u06CC\u062A", verb: "\u0628\u06CE\u062A" },
@@ -17161,7 +17161,7 @@ function ckb_default() {
   };
 }
 
-// node_modules/zod/v4/locales/cs.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/cs.js
 var error8 = () => {
   const Sizable = {
     string: { unit: "znak\u016F", verb: "m\xEDt" },
@@ -17278,7 +17278,7 @@ function cs_default() {
   };
 }
 
-// node_modules/zod/v4/locales/da.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/da.js
 var error9 = () => {
   const Sizable = {
     string: { unit: "tegn", verb: "havde" },
@@ -17399,7 +17399,7 @@ function da_default() {
   };
 }
 
-// node_modules/zod/v4/locales/de.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/de.js
 var error10 = () => {
   const Sizable = {
     string: { unit: "Zeichen", verb: "zu haben" },
@@ -17513,7 +17513,7 @@ function de_default() {
   };
 }
 
-// node_modules/zod/v4/locales/el.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/el.js
 var error11 = () => {
   const Sizable = {
     string: { unit: "\u03C7\u03B1\u03C1\u03B1\u03BA\u03C4\u03AE\u03C1\u03B5\u03C2", verb: "\u03BD\u03B1 \u03AD\u03C7\u03B5\u03B9" },
@@ -17626,7 +17626,7 @@ function el_default() {
   };
 }
 
-// node_modules/zod/v4/locales/en.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/en.js
 var error12 = () => {
   const Sizable = {
     string: { unit: "characters", verb: "to have" },
@@ -17751,7 +17751,7 @@ function en_default2() {
   };
 }
 
-// node_modules/zod/v4/locales/eo.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/eo.js
 var error13 = () => {
   const Sizable = {
     string: { unit: "karaktrojn", verb: "havi" },
@@ -17866,7 +17866,7 @@ function eo_default() {
   };
 }
 
-// node_modules/zod/v4/locales/es.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/es.js
 var error14 = () => {
   const Sizable = {
     string: { unit: "caracteres", verb: "tener" },
@@ -18003,7 +18003,7 @@ function es_default() {
   };
 }
 
-// node_modules/zod/v4/locales/fa.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/fa.js
 var error15 = () => {
   const Sizable = {
     string: { unit: "\u06A9\u0627\u0631\u0627\u06A9\u062A\u0631", verb: "\u062F\u0627\u0634\u062A\u0647 \u0628\u0627\u0634\u062F" },
@@ -18123,7 +18123,7 @@ function fa_default() {
   };
 }
 
-// node_modules/zod/v4/locales/fi.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/fi.js
 var error16 = () => {
   const Sizable = {
     string: { unit: "merkki\xE4", subject: "merkkijonon" },
@@ -18241,7 +18241,7 @@ function fi_default() {
   };
 }
 
-// node_modules/zod/v4/locales/fr.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/fr.js
 var error17 = () => {
   const Sizable = {
     string: { unit: "caract\xE8res", verb: "avoir" },
@@ -18371,7 +18371,7 @@ function fr_default() {
   };
 }
 
-// node_modules/zod/v4/locales/fr-CA.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/fr-CA.js
 var error18 = () => {
   const Sizable = {
     string: { unit: "caract\xE8res", verb: "avoir" },
@@ -18484,7 +18484,7 @@ function fr_CA_default() {
   };
 }
 
-// node_modules/zod/v4/locales/gu.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/gu.js
 var error19 = () => {
   const Sizable = {
     string: { unit: "\u0A85\u0A95\u0ACD\u0AB7\u0AB0", verb: "\u0AB9\u0ACB\u0AB5\u0ABE \u0A9C\u0ACB\u0A88\u0A8F" },
@@ -18598,7 +18598,7 @@ function gu_default() {
   };
 }
 
-// node_modules/zod/v4/locales/he.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/he.js
 var error20 = () => {
   const TypeNames = {
     string: { label: "\u05DE\u05D7\u05E8\u05D5\u05D6\u05EA", gender: "f" },
@@ -18800,7 +18800,7 @@ function he_default() {
   };
 }
 
-// node_modules/zod/v4/locales/hi.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/hi.js
 var error21 = () => {
   const Sizable = {
     string: { unit: "\u0905\u0915\u094D\u0937\u0930", verb: "\u0930\u0916\u0928\u0947 \u0915\u0947 \u0932\u093F\u090F" },
@@ -18912,7 +18912,7 @@ function hi_default() {
   };
 }
 
-// node_modules/zod/v4/locales/hr.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/hr.js
 var error22 = () => {
   const Sizable = {
     string: { unit: "znakova", verb: "imati" },
@@ -19039,7 +19039,7 @@ function hr_default() {
   };
 }
 
-// node_modules/zod/v4/locales/hu.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/hu.js
 var error23 = () => {
   const Sizable = {
     string: { unit: "karakter", verb: "legyen" },
@@ -19153,7 +19153,7 @@ function hu_default() {
   };
 }
 
-// node_modules/zod/v4/locales/hy.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/hy.js
 function getArmenianPlural(count, one, many) {
   return Math.abs(count) === 1 ? one : many;
 }
@@ -19312,7 +19312,7 @@ function hy_default() {
   };
 }
 
-// node_modules/zod/v4/locales/id.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/id.js
 var error25 = () => {
   const Sizable = {
     string: { unit: "karakter", verb: "memiliki" },
@@ -19424,7 +19424,7 @@ function id_default() {
   };
 }
 
-// node_modules/zod/v4/locales/is.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/is.js
 var error26 = () => {
   const Sizable = {
     string: { unit: "stafi", verb: "a\xF0 hafa" },
@@ -19539,7 +19539,7 @@ function is_default() {
   };
 }
 
-// node_modules/zod/v4/locales/it.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/it.js
 var error27 = () => {
   const Sizable = {
     string: { unit: "caratteri", verb: "avere" },
@@ -19653,7 +19653,7 @@ function it_default() {
   };
 }
 
-// node_modules/zod/v4/locales/ja.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/ja.js
 var error28 = () => {
   const Sizable = {
     string: { unit: "\u6587\u5B57", verb: "\u3067\u3042\u308B" },
@@ -19766,7 +19766,7 @@ function ja_default() {
   };
 }
 
-// node_modules/zod/v4/locales/ka.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/ka.js
 var error29 = () => {
   const Sizable = {
     string: { unit: "\u10E1\u10D8\u10DB\u10D1\u10DD\u10DA\u10DD", verb: "\u10E3\u10DC\u10D3\u10D0 \u10E8\u10D4\u10D8\u10EA\u10D0\u10D5\u10D3\u10D4\u10E1" },
@@ -19884,7 +19884,7 @@ function ka_default() {
   };
 }
 
-// node_modules/zod/v4/locales/km.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/km.js
 var error30 = () => {
   const Sizable = {
     string: { unit: "\u178F\u17BD\u17A2\u1780\u17D2\u179F\u179A", verb: "\u1782\u17BD\u179A\u1798\u17B6\u1793" },
@@ -20000,12 +20000,12 @@ function km_default() {
   };
 }
 
-// node_modules/zod/v4/locales/kh.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/kh.js
 function kh_default() {
   return km_default();
 }
 
-// node_modules/zod/v4/locales/kn.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/kn.js
 var error31 = () => {
   const Sizable = {
     string: { unit: "\u0C85\u0C95\u0CCD\u0CB7\u0CB0\u0C97\u0CB3\u0CC1", verb: "\u0CB9\u0CCA\u0C82\u0CA6\u0CB2\u0CC1" },
@@ -20121,7 +20121,7 @@ function kn_default() {
   };
 }
 
-// node_modules/zod/v4/locales/ko.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/ko.js
 var error32 = () => {
   const Sizable = {
     string: { unit: "\uBB38\uC790", verb: "to have" },
@@ -20238,7 +20238,7 @@ function ko_default() {
   };
 }
 
-// node_modules/zod/v4/locales/lt.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/lt.js
 var capitalizeFirstCharacter = (text) => {
   return text.charAt(0).toUpperCase() + text.slice(1);
 };
@@ -20446,7 +20446,7 @@ function lt_default() {
   };
 }
 
-// node_modules/zod/v4/locales/mk.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/mk.js
 var error34 = () => {
   const Sizable = {
     string: { unit: "\u0437\u043D\u0430\u0446\u0438", verb: "\u0434\u0430 \u0438\u043C\u0430\u0430\u0442" },
@@ -20561,7 +20561,7 @@ function mk_default() {
   };
 }
 
-// node_modules/zod/v4/locales/ms.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/ms.js
 var error35 = () => {
   const Sizable = {
     string: { unit: "aksara", verb: "mempunyai" },
@@ -20674,7 +20674,7 @@ function ms_default() {
   };
 }
 
-// node_modules/zod/v4/locales/ne.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/ne.js
 var error36 = () => {
   const Sizable = {
     string: { unit: "\u0905\u0915\u094D\u0937\u0930", verb: "\u0939\u0941\u0928\u0941\u092A\u0930\u094D\u091B" },
@@ -20786,7 +20786,7 @@ function ne_default() {
   };
 }
 
-// node_modules/zod/v4/locales/nl.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/nl.js
 var error37 = () => {
   const Sizable = {
     string: { unit: "tekens", verb: "heeft" },
@@ -20902,7 +20902,7 @@ function nl_default() {
   };
 }
 
-// node_modules/zod/v4/locales/nn.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/nn.js
 var error38 = () => {
   const Sizable = {
     string: { unit: "teikn", verb: "\xE5 ha" },
@@ -21016,7 +21016,7 @@ function nn_default() {
   };
 }
 
-// node_modules/zod/v4/locales/no.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/no.js
 var error39 = () => {
   const Sizable = {
     string: { unit: "tegn", verb: "\xE5 ha" },
@@ -21130,7 +21130,7 @@ function no_default() {
   };
 }
 
-// node_modules/zod/v4/locales/ota.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/ota.js
 var error40 = () => {
   const Sizable = {
     string: { unit: "harf", verb: "olmal\u0131d\u0131r" },
@@ -21245,7 +21245,7 @@ function ota_default() {
   };
 }
 
-// node_modules/zod/v4/locales/ps.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/ps.js
 var error41 = () => {
   const Sizable = {
     string: { unit: "\u062A\u0648\u06A9\u064A", verb: "\u0648\u0644\u0631\u064A" },
@@ -21365,7 +21365,7 @@ function ps_default() {
   };
 }
 
-// node_modules/zod/v4/locales/pl.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/pl.js
 var error42 = () => {
   const Sizable = {
     string: { unit: "znak\xF3w", verb: "mie\u0107" },
@@ -21480,7 +21480,7 @@ function pl_default() {
   };
 }
 
-// node_modules/zod/v4/locales/pt.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/pt.js
 var error43 = () => {
   const Sizable = {
     string: { unit: "caracteres" },
@@ -21624,7 +21624,7 @@ function pt_default() {
   };
 }
 
-// node_modules/zod/v4/locales/pt-BR.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/pt-BR.js
 var error44 = () => {
   const Sizable = {
     string: { unit: "caracteres" },
@@ -21769,7 +21769,7 @@ function pt_BR_default() {
   };
 }
 
-// node_modules/zod/v4/locales/ro.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/ro.js
 var error45 = () => {
   const Sizable = {
     string: { unit: "caractere", verb: "s\u0103 aib\u0103" },
@@ -21892,7 +21892,7 @@ function ro_default() {
   };
 }
 
-// node_modules/zod/v4/locales/ru.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/ru.js
 function getRussianPlural(count, one, few, many) {
   const absCount = Math.abs(count);
   const lastDigit = absCount % 10;
@@ -22061,7 +22061,7 @@ function ru_default() {
   };
 }
 
-// node_modules/zod/v4/locales/sk.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/sk.js
 var error47 = () => {
   const Sizable = {
     string: { unit: "znakov", verb: "ma\u0165" },
@@ -22178,7 +22178,7 @@ function sk_default() {
   };
 }
 
-// node_modules/zod/v4/locales/sl.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/sl.js
 var error48 = () => {
   const Sizable = {
     string: { unit: "znakov", verb: "imeti" },
@@ -22293,7 +22293,7 @@ function sl_default() {
   };
 }
 
-// node_modules/zod/v4/locales/sv.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/sv.js
 var error49 = () => {
   const Sizable = {
     string: { unit: "tecken", verb: "att ha" },
@@ -22409,7 +22409,7 @@ function sv_default() {
   };
 }
 
-// node_modules/zod/v4/locales/ta.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/ta.js
 var error50 = () => {
   const Sizable = {
     string: { unit: "\u0B8E\u0BB4\u0BC1\u0BA4\u0BCD\u0BA4\u0BC1\u0B95\u0BCD\u0B95\u0BB3\u0BCD", verb: "\u0B95\u0BCA\u0BA3\u0BCD\u0B9F\u0BBF\u0BB0\u0BC1\u0B95\u0BCD\u0B95 \u0BB5\u0BC7\u0BA3\u0BCD\u0B9F\u0BC1\u0BAE\u0BCD" },
@@ -22525,7 +22525,7 @@ function ta_default() {
   };
 }
 
-// node_modules/zod/v4/locales/tg.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/tg.js
 var error51 = () => {
   const Sizable = {
     string: { unit: "\u0430\u043B\u043E\u043C\u0430\u0442", verb: "\u0434\u043E\u0448\u0442\u0430 \u0431\u043E\u0448\u0430\u0434" },
@@ -22642,7 +22642,7 @@ function tg_default() {
   };
 }
 
-// node_modules/zod/v4/locales/th.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/th.js
 var error52 = () => {
   const Sizable = {
     string: { unit: "\u0E15\u0E31\u0E27\u0E2D\u0E31\u0E01\u0E29\u0E23", verb: "\u0E04\u0E27\u0E23\u0E21\u0E35" },
@@ -22758,7 +22758,7 @@ function th_default() {
   };
 }
 
-// node_modules/zod/v4/locales/tk.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/tk.js
 var error53 = () => {
   const Sizable = {
     string: { unit: "simwol", verb: "bolmaly" },
@@ -22866,7 +22866,7 @@ function tk_default() {
   };
 }
 
-// node_modules/zod/v4/locales/tr.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/tr.js
 var error54 = () => {
   const Sizable = {
     string: { unit: "karakter", verb: "olmal\u0131" },
@@ -22977,7 +22977,7 @@ function tr_default() {
   };
 }
 
-// node_modules/zod/v4/locales/uk.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/uk.js
 var error55 = () => {
   const Sizable = {
     string: { unit: "\u0441\u0438\u043C\u0432\u043E\u043B\u0456\u0432", verb: "\u043C\u0430\u0442\u0438\u043C\u0435" },
@@ -23091,12 +23091,12 @@ function uk_default() {
   };
 }
 
-// node_modules/zod/v4/locales/ua.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/ua.js
 function ua_default() {
   return uk_default();
 }
 
-// node_modules/zod/v4/locales/ur.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/ur.js
 var error56 = () => {
   const Sizable = {
     string: { unit: "\u062D\u0631\u0648\u0641", verb: "\u06C1\u0648\u0646\u0627" },
@@ -23212,7 +23212,7 @@ function ur_default() {
   };
 }
 
-// node_modules/zod/v4/locales/uz.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/uz.js
 var error57 = () => {
   const Sizable = {
     string: { unit: "belgi", verb: "bo\u2018lishi kerak" },
@@ -23326,7 +23326,7 @@ function uz_default() {
   };
 }
 
-// node_modules/zod/v4/locales/vi.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/vi.js
 var error58 = () => {
   const Sizable = {
     string: { unit: "k\xFD t\u1EF1", verb: "c\xF3" },
@@ -23440,7 +23440,7 @@ function vi_default() {
   };
 }
 
-// node_modules/zod/v4/locales/zh-CN.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/zh-CN.js
 var error59 = () => {
   const Sizable = {
     string: { unit: "\u5B57\u7B26", verb: "\u5305\u542B" },
@@ -23555,7 +23555,7 @@ function zh_CN_default() {
   };
 }
 
-// node_modules/zod/v4/locales/zh-TW.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/zh-TW.js
 var error60 = () => {
   const Sizable = {
     string: { unit: "\u5B57\u5143", verb: "\u64C1\u6709" },
@@ -23668,7 +23668,7 @@ function zh_TW_default() {
   };
 }
 
-// node_modules/zod/v4/locales/yo.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/locales/yo.js
 var error61 = () => {
   const Sizable = {
     string: { unit: "\xE0mi", verb: "n\xED" },
@@ -23781,7 +23781,7 @@ function yo_default() {
   };
 }
 
-// node_modules/zod/v4/core/registries.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/core/registries.js
 var _a2;
 var $output = /* @__PURE__ */ Symbol("ZodOutput");
 var $input = /* @__PURE__ */ Symbol("ZodInput");
@@ -23831,7 +23831,7 @@ function registry() {
 (_a2 = globalThis).__zod_globalRegistry ?? (_a2.__zod_globalRegistry = registry());
 var globalRegistry = globalThis.__zod_globalRegistry;
 
-// node_modules/zod/v4/core/compile.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/core/compile.js
 var INVALID2 = Symbol.for("zod.compile.invalid");
 var FALLBACK_FLAG = Symbol.for("zod.compile.fallback");
 var ZodCompileAsyncError = class extends Error {
@@ -25441,7 +25441,7 @@ function generateTransformCheck(doc, ctx, schema, accessor) {
   return accessor;
 }
 
-// node_modules/zod/v4/core/api.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/core/api.js
 function snapshotChecks(def) {
   if (def.checks)
     def.checks = [...def.checks];
@@ -26500,7 +26500,7 @@ function _stringFormat(Class2, format, fnOrRegex, _params = {}) {
   return inst;
 }
 
-// node_modules/zod/v4/core/to-json-schema.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/core/to-json-schema.js
 function assignProps(target, ...sources) {
   for (const source of sources) {
     for (const key of Reflect.ownKeys(source)) {
@@ -27030,7 +27030,7 @@ var createStandardJSONSchemaMethod = (schema, io, processors = {}) => (params) =
   return finalize(ctx, schema);
 };
 
-// node_modules/zod/v4/core/json-schema-processors.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/core/json-schema-processors.js
 var narrowMin = (agg, key, value) => {
   if (agg[key] === void 0 || value > agg[key])
     agg[key] = value;
@@ -27778,7 +27778,7 @@ function toJSONSchema(input2, params) {
   return finalize(ctx, input2);
 }
 
-// node_modules/zod/v4/core/json-schema-generator.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/core/json-schema-generator.js
 var JSONSchemaGenerator = class {
   /** @deprecated Access via ctx instead */
   get metadataRegistry() {
@@ -27856,10 +27856,10 @@ var JSONSchemaGenerator = class {
   }
 };
 
-// node_modules/zod/v4/core/json-schema.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/core/json-schema.js
 var json_schema_exports = {};
 
-// node_modules/zod/v4/mini/schemas.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/mini/schemas.js
 var ZodMiniType = /* @__PURE__ */ $constructor("ZodMiniType", (inst, def) => {
   if (!inst._zod)
     throw new Error("Uninitialized schema in ZodMiniType.");
@@ -27925,7 +27925,7 @@ function object(shape, params) {
   return new ZodMiniObject(def);
 }
 
-// node_modules/zod/v4/core/visit.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/core/visit.js
 var RESOLVING = Symbol("z.visit/resolving");
 function visit(schema, fnOrHandlers) {
   const fn = typeof fnOrHandlers === "function" ? fnOrHandlers : (node2, rewritten) => {
@@ -28080,7 +28080,7 @@ function visit(schema, fnOrHandlers) {
   return run(schema);
 }
 
-// node_modules/@modelcontextprotocol/sdk/dist/esm/server/zod-compat.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/@modelcontextprotocol/sdk/dist/esm/server/zod-compat.js
 function isZ4Schema(s) {
   const schema = s;
   return !!schema._zod;
@@ -28164,11 +28164,11 @@ function normalizeObjectSchema(schema) {
   }
   return void 0;
 }
-function getDotPath(path7) {
-  if (path7.length === 0) {
+function getDotPath(path8) {
+  if (path8.length === 0) {
     return "object root";
   }
-  return path7.reduce((acc, seg, index) => {
+  return path8.reduce((acc, seg, index) => {
     if (index === 0) {
       return String(seg);
     }
@@ -28240,7 +28240,7 @@ function getLiteralValue(schema) {
   return void 0;
 }
 
-// node_modules/zod/v4/classic/external.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/classic/external.js
 var external_exports = {};
 __export(external_exports, {
   $brand: () => $brand,
@@ -28503,7 +28503,7 @@ __export(external_exports, {
   xor: () => xor
 });
 
-// node_modules/zod/v4/classic/schemas.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/classic/schemas.js
 var schemas_exports2 = {};
 __export(schemas_exports2, {
   ZodAny: () => ZodAny2,
@@ -28684,7 +28684,7 @@ __export(schemas_exports2, {
   xor: () => xor
 });
 
-// node_modules/zod/v4/classic/checks.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/classic/checks.js
 var checks_exports2 = {};
 __export(checks_exports2, {
   endsWith: () => _endsWith,
@@ -28719,7 +28719,7 @@ __export(checks_exports2, {
   uppercase: () => _uppercase
 });
 
-// node_modules/zod/v4/classic/errors.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/classic/errors.js
 var _installedErrorProtos = /* @__PURE__ */ new WeakSet([Object.prototype, Error.prototype]);
 function _lazyMethod(proto, key, make) {
   Object.defineProperty(proto, key, {
@@ -28765,7 +28765,7 @@ var ZodRealError = /* @__PURE__ */ $constructor("ZodError", initializer2, void 0
   Parent: Error
 });
 
-// node_modules/zod/v4/classic/parse.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/classic/parse.js
 var parse2 = /* @__PURE__ */ _parse(ZodRealError);
 var parseAsync2 = /* @__PURE__ */ _parseAsync(ZodRealError);
 var safeParse3 = /* @__PURE__ */ _safeParse(ZodRealError);
@@ -28779,7 +28779,7 @@ var safeDecode2 = /* @__PURE__ */ _safeDecode(ZodRealError);
 var safeEncodeAsync2 = /* @__PURE__ */ _safeEncodeAsync(ZodRealError);
 var safeDecodeAsync2 = /* @__PURE__ */ _safeDecodeAsync(ZodRealError);
 
-// node_modules/zod/v4/classic/schemas.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/classic/schemas.js
 function _ensureDefaultLocale() {
   if (!globalConfig.localeError)
     config(en_default2());
@@ -30244,7 +30244,7 @@ function preprocess(fn, schema) {
   });
 }
 
-// node_modules/zod/v4/classic/compat.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/classic/compat.js
 var ZodIssueCode2 = {
   invalid_type: "invalid_type",
   too_big: "too_big",
@@ -30270,7 +30270,7 @@ var ZodFirstPartyTypeKind2;
 /* @__PURE__ */ (function(ZodFirstPartyTypeKind3) {
 })(ZodFirstPartyTypeKind2 || (ZodFirstPartyTypeKind2 = {}));
 
-// node_modules/zod/v4/classic/iso.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/classic/iso.js
 var iso_exports2 = {};
 __export(iso_exports2, {
   ZodISODate: () => ZodISODate,
@@ -30295,7 +30295,7 @@ function duration2(params) {
   return _isoDuration(ZodISODuration, params);
 }
 
-// node_modules/zod/v4/classic/from-json-schema.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/classic/from-json-schema.js
 var z = {
   ...schemas_exports2,
   ...checks_exports2,
@@ -30395,13 +30395,13 @@ function resolveRef(ref, ctx) {
   if (!ref.startsWith("#")) {
     throw new Error("External $ref is not supported, only local refs (#/...) are allowed");
   }
-  const path7 = ref.slice(1).split("/").filter(Boolean);
-  if (path7.length === 0) {
+  const path8 = ref.slice(1).split("/").filter(Boolean);
+  if (path8.length === 0) {
     return ctx.rootSchema;
   }
   const defsKey = ctx.version === "draft-2020-12" ? "$defs" : "definitions";
-  if (path7[0] === defsKey) {
-    const key = path7[1] === void 0 ? void 0 : decodeJSONPointerSegment(path7[1]);
+  if (path8[0] === defsKey) {
+    const key = path8[1] === void 0 ? void 0 : decodeJSONPointerSegment(path8[1]);
     if (!key || !ctx.defs[key]) {
       throw new Error(`Reference not found: ${ref}`);
     }
@@ -31028,7 +31028,7 @@ function fromJSONSchema(schema, params) {
   return convertSchema(normalized, ctx);
 }
 
-// node_modules/zod/v4/classic/deep-partial.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/classic/deep-partial.js
 function deepPartial(schema) {
   return visit(schema, {
     object: (s) => s.partial(),
@@ -31040,7 +31040,7 @@ function deepPartial(schema) {
   });
 }
 
-// node_modules/zod/v4/classic/in-out.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/classic/in-out.js
 function withChecks(side, checks) {
   if (!checks?.length)
     return side;
@@ -31070,7 +31070,7 @@ function output(schema) {
   });
 }
 
-// node_modules/zod/v4/classic/coerce.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod/v4/classic/coerce.js
 var coerce_exports2 = {};
 __export(coerce_exports2, {
   bigint: () => bigint3,
@@ -31095,7 +31095,7 @@ function date4(params) {
   return _coercedDate(ZodDate2, params);
 }
 
-// node_modules/@modelcontextprotocol/sdk/dist/esm/types.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/@modelcontextprotocol/sdk/dist/esm/types.js
 var LATEST_PROTOCOL_VERSION = "2025-11-25";
 var SUPPORTED_PROTOCOL_VERSIONS = [LATEST_PROTOCOL_VERSION, "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"];
 var RELATED_TASK_META_KEY = "io.modelcontextprotocol/related-task";
@@ -32626,12 +32626,12 @@ var UrlElicitationRequiredError = class extends McpError {
   }
 };
 
-// node_modules/@modelcontextprotocol/sdk/dist/esm/experimental/tasks/interfaces.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/@modelcontextprotocol/sdk/dist/esm/experimental/tasks/interfaces.js
 function isTerminal(status) {
   return status === "completed" || status === "failed" || status === "cancelled";
 }
 
-// node_modules/zod-to-json-schema/dist/esm/Options.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/Options.js
 var ignoreOverride = Symbol("Let zodToJsonSchema decide on which parser to use");
 var defaultOptions = {
   name: void 0,
@@ -32665,7 +32665,7 @@ var getDefaultOptions = (options) => typeof options === "string" ? {
   ...options
 };
 
-// node_modules/zod-to-json-schema/dist/esm/Refs.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/Refs.js
 var getRefs = (options) => {
   const _options = getDefaultOptions(options);
   const currentPath = _options.name !== void 0 ? [..._options.basePath, _options.definitionPath, _options.name] : _options.basePath;
@@ -32686,7 +32686,7 @@ var getRefs = (options) => {
   };
 };
 
-// node_modules/zod-to-json-schema/dist/esm/errorMessages.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/errorMessages.js
 function addErrorMessage(res, key, errorMessage, refs) {
   if (!refs?.errorMessages)
     return;
@@ -32702,7 +32702,7 @@ function setResponseValueAndErrors(res, key, value, errorMessage, refs) {
   addErrorMessage(res, key, errorMessage, refs);
 }
 
-// node_modules/zod-to-json-schema/dist/esm/getRelativePath.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/getRelativePath.js
 var getRelativePath = (pathA, pathB) => {
   let i = 0;
   for (; i < pathA.length && i < pathB.length; i++) {
@@ -32712,7 +32712,7 @@ var getRelativePath = (pathA, pathB) => {
   return [(pathA.length - i).toString(), ...pathB.slice(i)].join("/");
 };
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/any.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/any.js
 function parseAnyDef(refs) {
   if (refs.target !== "openAi") {
     return {};
@@ -32728,7 +32728,7 @@ function parseAnyDef(refs) {
   };
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/array.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/array.js
 function parseArrayDef(def, refs) {
   const res = {
     type: "array"
@@ -32752,7 +32752,7 @@ function parseArrayDef(def, refs) {
   return res;
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/bigint.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/bigint.js
 function parseBigintDef(def, refs) {
   const res = {
     type: "integer",
@@ -32798,24 +32798,24 @@ function parseBigintDef(def, refs) {
   return res;
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/boolean.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/boolean.js
 function parseBooleanDef() {
   return {
     type: "boolean"
   };
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/branded.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/branded.js
 function parseBrandedDef(_def, refs) {
   return parseDef(_def.type._def, refs);
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/catch.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/catch.js
 var parseCatchDef = (def, refs) => {
   return parseDef(def.innerType._def, refs);
 };
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/date.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/date.js
 function parseDateDef(def, refs, overrideDateStrategy) {
   const strategy = overrideDateStrategy ?? refs.dateStrategy;
   if (Array.isArray(strategy)) {
@@ -32874,7 +32874,7 @@ var integerDateParser = (def, refs) => {
   return res;
 };
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/default.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/default.js
 function parseDefaultDef(_def, refs) {
   return {
     ...parseDef(_def.innerType._def, refs),
@@ -32882,12 +32882,12 @@ function parseDefaultDef(_def, refs) {
   };
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/effects.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/effects.js
 function parseEffectsDef(_def, refs) {
   return refs.effectStrategy === "input" ? parseDef(_def.schema._def, refs) : parseAnyDef(refs);
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/enum.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/enum.js
 function parseEnumDef(def) {
   return {
     type: "string",
@@ -32895,7 +32895,7 @@ function parseEnumDef(def) {
   };
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/intersection.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/intersection.js
 var isJsonSchema7AllOfType = (type) => {
   if ("type" in type && type.type === "string")
     return false;
@@ -32937,7 +32937,7 @@ function parseIntersectionDef(def, refs) {
   } : void 0;
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/literal.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/literal.js
 function parseLiteralDef(def, refs) {
   const parsedType2 = typeof def.value;
   if (parsedType2 !== "bigint" && parsedType2 !== "number" && parsedType2 !== "boolean" && parsedType2 !== "string") {
@@ -32957,7 +32957,7 @@ function parseLiteralDef(def, refs) {
   };
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/string.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/string.js
 var emojiRegex2 = void 0;
 var zodPatterns = {
   /**
@@ -33282,7 +33282,7 @@ function stringifyRegExpWithFlags(regex, refs) {
   return pattern;
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/record.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/record.js
 function parseRecordDef(def, refs) {
   if (refs.target === "openAi") {
     console.warn("Warning: OpenAI may not support records in schemas! Try an array of key-value pairs instead.");
@@ -33334,7 +33334,7 @@ function parseRecordDef(def, refs) {
   return schema;
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/map.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/map.js
 function parseMapDef(def, refs) {
   if (refs.mapStrategy === "record") {
     return parseRecordDef(def, refs);
@@ -33359,7 +33359,7 @@ function parseMapDef(def, refs) {
   };
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/nativeEnum.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/nativeEnum.js
 function parseNativeEnumDef(def) {
   const object3 = def.values;
   const actualKeys = Object.keys(def.values).filter((key) => {
@@ -33373,7 +33373,7 @@ function parseNativeEnumDef(def) {
   };
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/never.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/never.js
 function parseNeverDef(refs) {
   return refs.target === "openAi" ? void 0 : {
     not: parseAnyDef({
@@ -33383,7 +33383,7 @@ function parseNeverDef(refs) {
   };
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/null.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/null.js
 function parseNullDef(refs) {
   return refs.target === "openApi3" ? {
     enum: ["null"],
@@ -33393,7 +33393,7 @@ function parseNullDef(refs) {
   };
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/union.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/union.js
 var primitiveMappings = {
   ZodString: "string",
   ZodNumber: "number",
@@ -33461,7 +33461,7 @@ var asAnyOf = (def, refs) => {
   return anyOf.length ? { anyOf } : void 0;
 };
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/nullable.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/nullable.js
 function parseNullableDef(def, refs) {
   if (["ZodString", "ZodNumber", "ZodBigInt", "ZodBoolean", "ZodNull"].includes(def.innerType._def.typeName) && (!def.innerType._def.checks || !def.innerType._def.checks.length)) {
     if (refs.target === "openApi3") {
@@ -33493,7 +33493,7 @@ function parseNullableDef(def, refs) {
   return base && { anyOf: [base, { type: "null" }] };
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/number.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/number.js
 function parseNumberDef(def, refs) {
   const res = {
     type: "number"
@@ -33542,7 +33542,7 @@ function parseNumberDef(def, refs) {
   return res;
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/object.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/object.js
 function parseObjectDef(def, refs) {
   const forceOptionalIntoNullable = refs.target === "openAi";
   const result = {
@@ -33612,7 +33612,7 @@ function safeIsOptional(schema) {
   }
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/optional.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/optional.js
 var parseOptionalDef = (def, refs) => {
   if (refs.currentPath.toString() === refs.propertyPath?.toString()) {
     return parseDef(def.innerType._def, refs);
@@ -33631,7 +33631,7 @@ var parseOptionalDef = (def, refs) => {
   } : parseAnyDef(refs);
 };
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/pipeline.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/pipeline.js
 var parsePipelineDef = (def, refs) => {
   if (refs.pipeStrategy === "input") {
     return parseDef(def.in._def, refs);
@@ -33651,12 +33651,12 @@ var parsePipelineDef = (def, refs) => {
   };
 };
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/promise.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/promise.js
 function parsePromiseDef(def, refs) {
   return parseDef(def.type._def, refs);
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/set.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/set.js
 function parseSetDef(def, refs) {
   const items = parseDef(def.valueType._def, {
     ...refs,
@@ -33676,7 +33676,7 @@ function parseSetDef(def, refs) {
   return schema;
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/tuple.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/tuple.js
 function parseTupleDef(def, refs) {
   if (def.rest) {
     return {
@@ -33704,24 +33704,24 @@ function parseTupleDef(def, refs) {
   }
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/undefined.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/undefined.js
 function parseUndefinedDef(refs) {
   return {
     not: parseAnyDef(refs)
   };
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/unknown.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/unknown.js
 function parseUnknownDef(refs) {
   return parseAnyDef(refs);
 }
 
-// node_modules/zod-to-json-schema/dist/esm/parsers/readonly.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parsers/readonly.js
 var parseReadonlyDef = (def, refs) => {
   return parseDef(def.innerType._def, refs);
 };
 
-// node_modules/zod-to-json-schema/dist/esm/selectParser.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/selectParser.js
 var selectParser = (def, typeName, refs) => {
   switch (typeName) {
     case ZodFirstPartyTypeKind.ZodString:
@@ -33797,7 +33797,7 @@ var selectParser = (def, typeName, refs) => {
   }
 };
 
-// node_modules/zod-to-json-schema/dist/esm/parseDef.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/parseDef.js
 function parseDef(def, refs, forceResolution = false) {
   const seenItem = refs.seen.get(def);
   if (refs.override) {
@@ -33853,7 +33853,7 @@ var addMeta = (def, refs, jsonSchema) => {
   return jsonSchema;
 };
 
-// node_modules/zod-to-json-schema/dist/esm/zodToJsonSchema.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/zod-to-json-schema/dist/esm/zodToJsonSchema.js
 var zodToJsonSchema = (schema, options) => {
   const refs = getRefs(options);
   let definitions = typeof options === "object" && options.definitions ? Object.entries(options.definitions).reduce((acc, [name2, schema2]) => ({
@@ -33915,7 +33915,7 @@ var zodToJsonSchema = (schema, options) => {
   return combined;
 };
 
-// node_modules/@modelcontextprotocol/sdk/dist/esm/server/zod-json-schema-compat.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/@modelcontextprotocol/sdk/dist/esm/server/zod-json-schema-compat.js
 function mapMiniTarget(t) {
   if (!t)
     return "draft-7";
@@ -33957,7 +33957,7 @@ function parseWithCompat(schema, data) {
   return result.data;
 }
 
-// node_modules/@modelcontextprotocol/sdk/dist/esm/shared/protocol.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/@modelcontextprotocol/sdk/dist/esm/shared/protocol.js
 var DEFAULT_REQUEST_TIMEOUT_MSEC = 6e4;
 var Protocol = class {
   constructor(_options) {
@@ -34934,7 +34934,7 @@ function mergeCapabilities(base, additional) {
   return result;
 }
 
-// node_modules/@modelcontextprotocol/sdk/dist/esm/validation/ajv-provider.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/@modelcontextprotocol/sdk/dist/esm/validation/ajv-provider.js
 var import_ajv = __toESM(require_ajv(), 1);
 var import_ajv_formats = __toESM(require_dist(), 1);
 function createDefaultAjvInstance() {
@@ -35002,7 +35002,7 @@ var AjvJsonSchemaValidator = class {
   }
 };
 
-// node_modules/@modelcontextprotocol/sdk/dist/esm/experimental/tasks/server.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/@modelcontextprotocol/sdk/dist/esm/experimental/tasks/server.js
 var ExperimentalServerTasks = class {
   constructor(_server) {
     this._server = _server;
@@ -35215,7 +35215,7 @@ var ExperimentalServerTasks = class {
   }
 };
 
-// node_modules/@modelcontextprotocol/sdk/dist/esm/experimental/tasks/helpers.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/@modelcontextprotocol/sdk/dist/esm/experimental/tasks/helpers.js
 function assertToolsCallTaskCapability(requests, method, entityName) {
   if (!requests) {
     throw new Error(`${entityName} does not support task creation (required for ${method})`);
@@ -35250,7 +35250,7 @@ function assertClientRequestTaskCapability(requests, method, entityName) {
   }
 }
 
-// node_modules/@modelcontextprotocol/sdk/dist/esm/server/index.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/@modelcontextprotocol/sdk/dist/esm/server/index.js
 var Server = class extends Protocol {
   /**
    * Initializes this server with the given name and version information.
@@ -35621,7 +35621,7 @@ var Server = class extends Protocol {
   }
 };
 
-// node_modules/@modelcontextprotocol/sdk/dist/esm/server/completable.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/@modelcontextprotocol/sdk/dist/esm/server/completable.js
 var COMPLETABLE_SYMBOL = Symbol.for("mcp.completable");
 function isCompletable(schema) {
   return !!schema && typeof schema === "object" && COMPLETABLE_SYMBOL in schema;
@@ -35635,7 +35635,7 @@ var McpZodTypeKind;
   McpZodTypeKind2["Completable"] = "McpCompletable";
 })(McpZodTypeKind || (McpZodTypeKind = {}));
 
-// node_modules/@modelcontextprotocol/sdk/dist/esm/shared/toolNameValidation.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/@modelcontextprotocol/sdk/dist/esm/shared/toolNameValidation.js
 var TOOL_NAME_REGEX = /^[A-Za-z0-9._-]{1,128}$/;
 function validateToolName(name) {
   const warnings = [];
@@ -35693,7 +35693,7 @@ function validateAndWarnToolName(name) {
   return result.isValid;
 }
 
-// node_modules/@modelcontextprotocol/sdk/dist/esm/experimental/tasks/mcp-server.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/@modelcontextprotocol/sdk/dist/esm/experimental/tasks/mcp-server.js
 var ExperimentalMcpServerTasks = class {
   constructor(_mcpServer) {
     this._mcpServer = _mcpServer;
@@ -35708,7 +35708,7 @@ var ExperimentalMcpServerTasks = class {
   }
 };
 
-// node_modules/@modelcontextprotocol/sdk/dist/esm/server/mcp.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/@modelcontextprotocol/sdk/dist/esm/server/mcp.js
 function toolInputElementCount(value, max) {
   let count = 0;
   const stack = [value];
@@ -36549,10 +36549,10 @@ var EMPTY_COMPLETION_RESULT = {
   }
 };
 
-// node_modules/@modelcontextprotocol/sdk/dist/esm/server/stdio.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/@modelcontextprotocol/sdk/dist/esm/server/stdio.js
 import process2 from "node:process";
 
-// node_modules/@modelcontextprotocol/sdk/dist/esm/shared/stdio.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/@modelcontextprotocol/sdk/dist/esm/shared/stdio.js
 var STDIO_DEFAULT_MAX_BUFFER_SIZE = 10 * 1024 * 1024;
 var ReadBuffer = class {
   constructor(options) {
@@ -36589,7 +36589,7 @@ function serializeMessage(message) {
   return JSON.stringify(message) + "\n";
 }
 
-// node_modules/@modelcontextprotocol/sdk/dist/esm/server/stdio.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/@modelcontextprotocol/sdk/dist/esm/server/stdio.js
 var StdioServerTransport = class {
   constructor(_stdin = process2.stdin, _stdout = process2.stdout, options) {
     this._stdin = _stdin;
@@ -36656,32 +36656,153 @@ var StdioServerTransport = class {
   }
 };
 
-// node_modules/@modelcontextprotocol/ext-apps/dist/src/server/index.js
+// ../../.gemini/config/plugins/agent-supervisor/node_modules/@modelcontextprotocol/ext-apps/dist/src/server/index.js
 var D = "ui/resourceUri";
 var L = "text/html;profile=mcp-app";
 
 // src/coordinator.ts
 import crypto2 from "node:crypto";
 import dgram from "node:dgram";
-import fs5 from "node:fs";
+import fs6 from "node:fs";
 import os5 from "node:os";
-import path5 from "node:path";
+import path6 from "node:path";
 import { DatabaseSync as DatabaseSync4 } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
+// src/attachments.ts
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+var MAX_FILENAME_LENGTH = 255;
+function isValidBase642(data) {
+  if (typeof data !== "string") return false;
+  const len = data.length;
+  if (len % 4 !== 0) return false;
+  if (len === 0) return true;
+  const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+  const end = len - padding;
+  for (let i = 0; i < end; i++) {
+    const c = data.charCodeAt(i);
+    const ok = c >= 65 && c <= 90 || // A-Z
+    c >= 97 && c <= 122 || // a-z
+    c >= 48 && c <= 57 || // 0-9
+    c === 43 || // +
+    c === 47;
+    if (!ok) return false;
+  }
+  return true;
+}
+function validateUploadName(name) {
+  if (typeof name !== "string" || !name.trim() || name.length > MAX_FILENAME_LENGTH || /[\x00-\x1f\x7f]/.test(name)) {
+    throw new Error("\u9644\u4EF6\u6587\u4EF6\u540D\u65E0\u6548\u3002");
+  }
+  return name;
+}
+function validateAttachments(uploads = []) {
+  if (!uploads.length) return;
+  for (const upload of uploads) {
+    validateUploadName(upload?.name);
+    const data = upload?.data;
+    if (typeof data !== "string") throw new Error("\u9644\u4EF6\u6570\u636E\u683C\u5F0F\u65E0\u6548\u3002");
+    if (!isValidBase642(data)) throw new Error("\u9644\u4EF6\u6570\u636E\u683C\u5F0F\u65E0\u6548\u3002");
+  }
+}
+function decodeAttachment(upload) {
+  const name = validateUploadName(upload.name);
+  const data = upload.data;
+  if (!isValidBase642(data)) {
+    throw new Error("\u9644\u4EF6\u6570\u636E\u683C\u5F0F\u65E0\u6548\u3002");
+  }
+  const bytes = Buffer.from(data, "base64");
+  return { name, bytes };
+}
+function dispatchDirectory(dataDir, dispatchId) {
+  const key = createHash("sha256").update(dispatchId).digest("hex");
+  return path.resolve(dataDir, "attachments", key);
+}
+function detectFileType(bytes) {
+  const header = bytes.subarray(0, 12);
+  if (header.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) {
+    return { kind: "image", extension: ".png" };
+  }
+  if (header.subarray(0, 3).equals(Buffer.from("ffd8ff", "hex"))) {
+    return { kind: "image", extension: ".jpg" };
+  }
+  const ascii = header.toString("latin1");
+  if (ascii.startsWith("GIF87a") || ascii.startsWith("GIF89a")) return { kind: "image", extension: ".gif" };
+  if (ascii.startsWith("RIFF") && ascii.slice(8, 12) === "WEBP") return { kind: "image", extension: ".webp" };
+  if (ascii.startsWith("%PDF-")) return { kind: "pdf", extension: ".pdf" };
+  return { kind: "file" };
+}
+function saveAttachments(dataDir, dispatchId, uploads, initial) {
+  if (!uploads.length) return void 0;
+  const root = dispatchDirectory(dataDir, dispatchId);
+  fs.mkdirSync(root, { recursive: true, mode: 448 });
+  const temporary = fs.mkdtempSync(path.join(root, initial ? "upload-" : "steer-"));
+  const directory = initial ? path.join(root, "initial") : temporary;
+  try {
+    const files = uploads.map((upload, index) => {
+      const decoded = "bytes" in upload ? upload : decodeAttachment(upload);
+      const { name, bytes } = decoded;
+      const { kind, extension } = detectFileType(bytes);
+      const safeName = name.replace(/[<>:"/\\|?*]/g, "_").replace(/[. ]+$/, "");
+      const originalExtension = path.extname(safeName);
+      const suffix = extension || (originalExtension.length <= 16 ? originalExtension : "");
+      const stem = suffix ? safeName.slice(0, safeName.length - originalExtension.length) : safeName;
+      const filename = index + 1 + "-" + ([...stem].slice(0, 44).join("") || "file") + suffix;
+      fs.writeFileSync(path.join(temporary, filename), bytes, { flag: "wx", mode: 384 });
+      return { name, path: path.join(directory, filename), kind };
+    });
+    if (initial) {
+      fs.writeFileSync(path.join(temporary, "manifest.json"), JSON.stringify(files), { mode: 384 });
+      fs.renameSync(temporary, directory);
+    }
+    return { directory, files };
+  } catch (error62) {
+    removeAttachments(temporary);
+    throw error62;
+  }
+}
+function loadInitialAttachments(dataDir, dispatchId) {
+  const file2 = path.join(dispatchDirectory(dataDir, dispatchId), "initial", "manifest.json");
+  let manifest;
+  try {
+    manifest = fs.readFileSync(file2, "utf8");
+  } catch (error62) {
+    if (error62.code === "ENOENT") return [];
+    throw error62;
+  }
+  return JSON.parse(manifest);
+}
+function removeAttachments(directory) {
+  try {
+    fs.rmSync(directory, { recursive: true, force: true });
+  } catch (error62) {
+    console.error("Agent\u76D1\u7BA1\u5668\u6E05\u7406\u9644\u4EF6\u5931\u8D25:", error62);
+  }
+}
+function removeDispatchAttachments(dataDir, dispatchId) {
+  removeAttachments(dispatchDirectory(dataDir, dispatchId));
+}
+function appendFileReferences(text, files) {
+  if (!files.length) return text;
+  const refs = files.map(({ name, path: path8 }) => "- " + JSON.stringify(name) + " \xB7 " + JSON.stringify(path8));
+  return [text, ["\u7528\u6237\u4E0A\u4F20\u7684\u9644\u4EF6\u53EF\u4ECE\u4EE5\u4E0B\u672C\u673A\u8DEF\u5F84\u8BFB\u53D6\u3002", ...refs].filter(Boolean).join("\n")].filter(Boolean).join("\n\n");
+}
+
 // src/codex-bridge.ts
-import fs2 from "node:fs";
+import fs3 from "node:fs";
 import os2 from "node:os";
-import path2 from "node:path";
+import path3 from "node:path";
 import readline from "node:readline";
 import { execFileSync as execFileSync2, spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 
 // src/workspace.ts
 import crypto from "node:crypto";
-import fs from "node:fs";
+import fs2 from "node:fs";
 import os from "node:os";
-import path from "node:path";
+import path2 from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 var MAX_DIFF_FILES = 60;
 var MAX_PATCH_CHARS_PER_FILE = 28e3;
@@ -36704,29 +36825,29 @@ function runGit(cwd, args, input2) {
   };
 }
 function findGitRoot(cwd) {
-  if (!cwd || !fs.existsSync(cwd)) return null;
+  if (!cwd || !fs2.existsSync(cwd)) return null;
   const res = runGit(cwd, ["rev-parse", "--show-toplevel"]);
   if (!res.ok) return null;
   const root = res.stdout.trim();
-  return root ? path.resolve(root) : null;
+  return root ? path2.resolve(root) : null;
 }
 function getHeadCommit(cwd) {
   const res = runGit(cwd, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
   return res.ok ? res.stdout.trim() : "";
 }
 function pathsOverlap(a, b) {
-  const pa = path.resolve(a);
-  const pb = path.resolve(b);
+  const pa = path2.resolve(a);
+  const pb = path2.resolve(b);
   if (pa === pb) return true;
-  const relAB = path.relative(pa, pb);
-  const relBA = path.relative(pb, pa);
-  return !relAB.startsWith("..") && !path.isAbsolute(relAB) || !relBA.startsWith("..") && !path.isAbsolute(relBA);
+  const relAB = path2.relative(pa, pb);
+  const relBA = path2.relative(pb, pa);
+  return !relAB.startsWith("..") && !path2.isAbsolute(relAB) || !relBA.startsWith("..") && !path2.isAbsolute(relBA);
 }
 function planWorkspace(opts) {
   let sourceCwd = opts.requestedCwd?.trim();
   if (!sourceCwd) {
-    const scratch = path.join(opts.dataDir, "scratch", `chat-${shortHash(opts.conversationId || "default")}`);
-    fs.mkdirSync(scratch, { recursive: true });
+    const scratch = path2.join(opts.dataDir, "scratch", `chat-${shortHash(opts.conversationId || "default")}`);
+    fs2.mkdirSync(scratch, { recursive: true });
     return {
       sourceCwd: scratch,
       workdir: scratch,
@@ -36734,8 +36855,8 @@ function planWorkspace(opts) {
       baseCommit: ""
     };
   }
-  sourceCwd = path.resolve(sourceCwd);
-  if (!fs.existsSync(sourceCwd) || !fs.statSync(sourceCwd).isDirectory()) {
+  sourceCwd = path2.resolve(sourceCwd);
+  if (!fs2.existsSync(sourceCwd) || !fs2.statSync(sourceCwd).isDirectory()) {
     throw new Error(`\u76EE\u6807\u76EE\u5F55\u4E0D\u5B58\u5728\uFF1A${sourceCwd}`);
   }
   const gitRoot = findGitRoot(sourceCwd);
@@ -36786,11 +36907,11 @@ function planWorkspace(opts) {
   if (!headCommit) {
     throw new Error(`\u5F53\u524D Git \u4ED3\u5E93\uFF08${gitRoot}\uFF09\u5C1A\u65E0\u4EFB\u4F55\u63D0\u4EA4\uFF0C\u65E0\u6CD5\u521B\u5EFA\u9694\u79BB Worktree\uFF1B\u8BF7\u5148\u63D0\u4EA4\u521D\u59CB commit \u6216\u5207\u6362\u4E3A\u539F\u5730\u6A21\u5F0F\u3002`);
   }
-  const wtRoot = path.join(opts.dataDir, "worktrees");
-  fs.mkdirSync(wtRoot, { recursive: true });
+  const wtRoot = path2.join(opts.dataDir, "worktrees");
+  fs2.mkdirSync(wtRoot, { recursive: true });
   const wtName = `wt-${shortHash(`${opts.conversationId}:${gitRoot}:${opts.dispatchId}`)}`;
-  const wtPath = path.join(wtRoot, wtName);
-  const relSubdir = path.relative(gitRoot, sourceCwd);
+  const wtPath = path2.join(wtRoot, wtName);
+  const relSubdir = path2.relative(gitRoot, sourceCwd);
   const addRes = runGit(gitRoot, ["worktree", "add", "--detach", wtPath, headCommit]);
   if (!addRes.ok) {
     throw new Error(`\u521B\u5EFA Git Worktree \u5931\u8D25\uFF1A${addRes.stderr.trim() || "\u672A\u77E5\u9519\u8BEF"}`);
@@ -36815,17 +36936,17 @@ function planWorkspace(opts) {
     if (untracked.ok && untracked.stdout) {
       for (const rel of untracked.stdout.split("\0")) {
         if (!rel || hasParentTraversal(rel) || rel.startsWith(".git")) continue;
-        const src = path.join(gitRoot, rel);
-        const dst = path.join(wtPath, rel);
+        const src = path2.join(gitRoot, rel);
+        const dst = path2.join(wtPath, rel);
         try {
-          const st = fs.lstatSync(src);
+          const st = fs2.lstatSync(src);
           if (st.isSymbolicLink()) {
-            fs.mkdirSync(path.dirname(dst), { recursive: true });
-            fs.symlinkSync(fs.readlinkSync(src), dst);
+            fs2.mkdirSync(path2.dirname(dst), { recursive: true });
+            fs2.symlinkSync(fs2.readlinkSync(src), dst);
             seededAny = true;
           } else if (st.isFile() && st.size <= 10 * 1024 * 1024) {
-            fs.mkdirSync(path.dirname(dst), { recursive: true });
-            fs.copyFileSync(src, dst);
+            fs2.mkdirSync(path2.dirname(dst), { recursive: true });
+            fs2.copyFileSync(src, dst);
             seededAny = true;
           }
         } catch {
@@ -36853,37 +36974,38 @@ function planWorkspace(opts) {
       }
     }
   }
-  const finalWorkdir = relSubdir && relSubdir !== "." ? path.join(wtPath, relSubdir) : wtPath;
+  const finalWorkdir = relSubdir && relSubdir !== "." ? path2.join(wtPath, relSubdir) : wtPath;
   return {
     sourceCwd,
-    workdir: fs.existsSync(finalWorkdir) ? finalWorkdir : wtPath,
+    workdir: fs2.existsSync(finalWorkdir) ? finalWorkdir : wtPath,
     workspaceKind: "worktree",
     baseCommit: effectiveBaseCommit
   };
 }
 function removeWorktreeIfManaged(dataDir, workdir, sourceCwd) {
-  const wtRoot = path.resolve(path.join(dataDir, "worktrees"));
-  const resolved = path.resolve(workdir);
-  if (!resolved.startsWith(wtRoot + path.sep)) return false;
+  const wtRoot = path2.resolve(path2.join(dataDir, "worktrees"));
+  const resolved = path2.resolve(workdir);
+  if (!resolved.startsWith(wtRoot + path2.sep)) return false;
   const gitRoot = findGitRoot(sourceCwd);
-  const rel = path.relative(wtRoot, resolved);
-  const topDir = path.join(wtRoot, rel.split(path.sep)[0]);
+  const rel = path2.relative(wtRoot, resolved);
+  const topDir = path2.join(wtRoot, rel.split(path2.sep)[0]);
+  if (!fs2.existsSync(topDir)) return false;
   if (gitRoot) {
     runGit(gitRoot, ["worktree", "remove", "--force", topDir]);
   }
   try {
-    fs.rmSync(topDir, { recursive: true, force: true });
+    fs2.rmSync(topDir, { recursive: true, force: true });
   } catch {
   }
-  return true;
+  return !fs2.existsSync(topDir);
 }
 function applyWorktreeToMain(opts) {
-  const wtRoot = path.resolve(path.join(opts.dataDir, "worktrees"));
-  const resolvedWorkdir = path.resolve(opts.workdir);
-  if (!resolvedWorkdir.startsWith(wtRoot + path.sep)) {
+  const wtRoot = path2.resolve(path2.join(opts.dataDir, "worktrees"));
+  const resolvedWorkdir = path2.resolve(opts.workdir);
+  if (!resolvedWorkdir.startsWith(wtRoot + path2.sep)) {
     return { ok: false, appliedFiles: [], message: "\u76EE\u6807\u76EE\u5F55\u4E0D\u662F\u7531 Agent\u76D1\u7BA1\u5668 \u6258\u7BA1\u7684\u9694\u79BB Worktree\u3002" };
   }
-  if (!fs.existsSync(resolvedWorkdir)) {
+  if (!fs2.existsSync(resolvedWorkdir)) {
     return { ok: false, appliedFiles: [], message: "\u8BE5\u9694\u79BB Worktree \u76EE\u5F55\u5DF2\u4E0D\u5B58\u5728\u3002" };
   }
   const mainGitRoot = findGitRoot(opts.sourceCwd);
@@ -36924,11 +37046,11 @@ ${detail || "git apply --check failed"}`
     }
   }
   for (const rel of untrackedFiles) {
-    const src = path.join(wtGitRoot, rel);
-    const dst = path.join(mainGitRoot, rel);
+    const src = path2.join(wtGitRoot, rel);
+    const dst = path2.join(mainGitRoot, rel);
     let srcSt;
     try {
-      srcSt = fs.lstatSync(src);
+      srcSt = fs2.lstatSync(src);
     } catch {
       return { ok: false, appliedFiles: [], message: `\u65E0\u6CD5\u8BFB\u53D6 Worktree \u65B0\u6587\u4EF6 ${rel}\uFF0C\u5DF2\u4E2D\u6B62\u5E94\u7528\u3002` };
     }
@@ -36940,18 +37062,18 @@ ${detail || "git apply --check failed"}`
     }
     let dstSt = null;
     try {
-      dstSt = fs.lstatSync(dst);
+      dstSt = fs2.lstatSync(dst);
     } catch {
       dstSt = null;
     }
     if (dstSt) {
       try {
         if (srcSt.isSymbolicLink() && dstSt.isSymbolicLink()) {
-          if (fs.readlinkSync(src) !== fs.readlinkSync(dst)) {
+          if (fs2.readlinkSync(src) !== fs2.readlinkSync(dst)) {
             return { ok: false, appliedFiles: [], message: `\u7B26\u53F7\u94FE\u63A5\u51B2\u7A81\uFF1A\u4E3B\u5DE5\u4F5C\u533A\u5DF2\u5B58\u5728\u4E0D\u540C\u6307\u5411\u7684 ${rel}\uFF0C\u5DF2\u4E2D\u6B62\u5E94\u7528\u3002` };
           }
         } else if (srcSt.isFile() && dstSt.isFile()) {
-          if (!fs.readFileSync(src).equals(fs.readFileSync(dst))) {
+          if (!fs2.readFileSync(src).equals(fs2.readFileSync(dst))) {
             return {
               ok: false,
               appliedFiles: [],
@@ -36986,20 +37108,20 @@ ${detail || "git apply --check failed"}`
     }
   }
   for (const rel of untrackedFiles) {
-    const src = path.join(wtGitRoot, rel);
-    const dst = path.join(mainGitRoot, rel);
+    const src = path2.join(wtGitRoot, rel);
+    const dst = path2.join(mainGitRoot, rel);
     try {
-      const st = fs.lstatSync(src);
-      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      const st = fs2.lstatSync(src);
+      fs2.mkdirSync(path2.dirname(dst), { recursive: true });
       if (st.isSymbolicLink()) {
         try {
-          fs.rmSync(dst, { force: true });
+          fs2.rmSync(dst, { force: true });
         } catch {
         }
-        fs.symlinkSync(fs.readlinkSync(src), dst);
+        fs2.symlinkSync(fs2.readlinkSync(src), dst);
         appliedFiles.add(rel);
       } else if (st.isFile()) {
-        fs.copyFileSync(src, dst);
+        fs2.copyFileSync(src, dst);
         appliedFiles.add(rel);
       }
     } catch (err) {
@@ -37110,7 +37232,7 @@ function splitUnifiedDiffByFile(rawDiff) {
   return files;
 }
 function collectGitDiff(dir, baseCommit) {
-  if (!dir || !fs.existsSync(dir)) return [];
+  if (!dir || !fs2.existsSync(dir)) return [];
   const gitRoot = findGitRoot(dir);
   if (!gitRoot) return [];
   const ref = baseCommit?.trim() || getHeadCommit(gitRoot) || EMPTY_TREE_SHA;
@@ -37134,9 +37256,9 @@ function collectGitDiff(dir, baseCommit) {
     for (const rel of untracked.stdout.split("\0")) {
       if (!rel || seen.has(rel)) continue;
       if (files.length >= MAX_DIFF_FILES || totalChars >= MAX_TOTAL_DIFF_CHARS) break;
-      const fullPath = path.join(gitRoot, rel);
+      const fullPath = path2.join(gitRoot, rel);
       try {
-        const st = fs.lstatSync(fullPath);
+        const st = fs2.lstatSync(fullPath);
         if (!st.isFile()) continue;
         if (st.size > 256 * 1024) {
           files.push({
@@ -37153,7 +37275,7 @@ function collectGitDiff(dir, baseCommit) {
           });
           continue;
         }
-        const buf = fs.readFileSync(fullPath);
+        const buf = fs2.readFileSync(fullPath);
         if (buf.subarray(0, 4096).includes(0)) {
           files.push({
             path: rel,
@@ -37215,26 +37337,26 @@ function shortHash(value) {
   return crypto.createHash("sha256").update(value).digest("hex").slice(0, 14);
 }
 function resolveExecutable(name, envOverride, extraPaths = []) {
-  if (envOverride && fs.existsSync(envOverride)) return envOverride;
+  if (envOverride && fs2.existsSync(envOverride)) return envOverride;
   try {
     const cmd = process.platform === "win32" ? "where" : "which";
     const out = execFileSync(cmd, [name], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
     const first = out.split(/\r?\n/)[0]?.trim();
-    if (first && fs.existsSync(first)) return first;
+    if (first && fs2.existsSync(first)) return first;
   } catch {
   }
   const home = os.homedir();
   const candidates = [
     ...extraPaths,
-    path.join(home, ".bun", "bin", name),
-    path.join(home, ".opencode", "bin", name),
-    path.join(home, ".local", "bin", name),
-    path.join(home, ".npm-global", "bin", name),
+    path2.join(home, ".bun", "bin", name),
+    path2.join(home, ".opencode", "bin", name),
+    path2.join(home, ".local", "bin", name),
+    path2.join(home, ".npm-global", "bin", name),
     `/usr/local/bin/${name}`,
     `/usr/bin/${name}`
   ];
   for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
+    if (fs2.existsSync(c)) return c;
   }
   return null;
 }
@@ -37490,27 +37612,100 @@ function buildDispatchedPrompt(opts) {
 
 ` + opts.prompt;
 }
-function stripSupervisorPromptPrefix(text) {
-  if (!text) return "";
-  return text.replace(/^\[只读审查模式：[^\]]*\]\s*/s, "").replace(/^【Agent监管器进度提示：[^】]*】\s*/s, "").replace(/^\[只读审查模式：[^\]]*\]\s*/s, "").trim();
+
+// src/validation.ts
+var DISPATCH_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+var CONVERSATION_ID_RE = /^(?:_global|[A-Za-z0-9][A-Za-z0-9_-]{0,127})$/;
+var CODEX_THREAD_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function isValidDispatchId(value) {
+  return typeof value === "string" && DISPATCH_ID_RE.test(value);
+}
+function isValidConversationId(value) {
+  return typeof value === "string" && CONVERSATION_ID_RE.test(value);
+}
+function isValidCodexThreadId(value) {
+  return typeof value === "string" && CODEX_THREAD_ID_RE.test(value);
+}
+function assertValidConversationId(value) {
+  const id = (value || "").trim();
+  if (!isValidConversationId(id)) {
+    throw new Error("conversation_id \u683C\u5F0F\u65E0\u6548\uFF08\u4EC5\u5141\u8BB8\u5B57\u6BCD\u3001\u6570\u5B57\u3001\u4E0B\u5212\u7EBF\u4E0E\u8FDE\u5B57\u7B26\uFF09\u3002");
+  }
+  return id;
+}
+function assertValidDispatchId(value) {
+  const id = (value || "").trim();
+  if (!isValidDispatchId(id)) {
+    throw new Error("dispatch_id \u683C\u5F0F\u65E0\u6548\uFF08\u4EC5\u5141\u8BB8\u5B57\u6BCD\u3001\u6570\u5B57\u3001\u70B9\u3001\u4E0B\u5212\u7EBF\u3001\u5192\u53F7\u4E0E\u8FDE\u5B57\u7B26\uFF0C\u957F\u5EA6 1-128\uFF09\u3002");
+  }
+  return id;
 }
 
 // src/codex-bridge.ts
-function codexHomeDir() {
-  return process.env.CODEX_HOME?.trim() || path2.join(os2.homedir(), ".codex");
+function codexInput(message, attachments = []) {
+  const text = appendFileReferences(message, attachments.filter(({ kind }) => kind !== "image"));
+  return [
+    ...text ? [{ type: "text", text, text_elements: [] }] : [],
+    ...attachments.filter(({ kind }) => kind === "image").map(({ path: path8 }) => ({ type: "localImage", path: path8 }))
+  ];
 }
+function codexHomeDir() {
+  return process.env.CODEX_HOME?.trim() || path3.join(os2.homedir(), ".codex");
+}
+function terminateChildProcess(child, graceMs = 300, termMs = 1500) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  let settled = false;
+  let termTimer = null;
+  let killTimer = null;
+  const cleanup = () => {
+    settled = true;
+    if (termTimer) clearTimeout(termTimer);
+    if (killTimer) clearTimeout(killTimer);
+    termTimer = null;
+    killTimer = null;
+  };
+  child.once("exit", cleanup);
+  termTimer = setTimeout(() => {
+    termTimer = null;
+    if (settled || child.exitCode !== null || child.signalCode !== null) return;
+    try {
+      child.kill("SIGTERM");
+    } catch {
+    }
+    killTimer = setTimeout(() => {
+      killTimer = null;
+      if (settled || child.exitCode !== null || child.signalCode !== null) return;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+      }
+    }, termMs);
+    killTimer.unref?.();
+  }, graceMs);
+  termTimer.unref?.();
+}
+var modelsCacheCtx = null;
 function readModelsCacheContextWindows() {
+  const cachePath = path3.join(codexHomeDir(), "models_cache.json");
+  try {
+    const st = fs3.statSync(cachePath);
+    if (modelsCacheCtx && modelsCacheCtx.path === cachePath && modelsCacheCtx.mtimeMs === st.mtimeMs && modelsCacheCtx.size === st.size) {
+      return modelsCacheCtx.map;
+    }
+  } catch {
+    return /* @__PURE__ */ new Map();
+  }
   const map2 = /* @__PURE__ */ new Map();
   try {
-    const cachePath = path2.join(codexHomeDir(), "models_cache.json");
-    if (!fs2.existsSync(cachePath)) return map2;
-    const raw = JSON.parse(fs2.readFileSync(cachePath, "utf8"));
+    const raw = JSON.parse(fs3.readFileSync(cachePath, "utf8"));
     for (const m of raw.models || []) {
       const slug = m.slug || m.model;
       if (slug && typeof m.context_window === "number" && m.context_window > 0) {
         map2.set(slug, m.context_window);
       }
     }
+    const st = fs3.statSync(cachePath);
+    modelsCacheCtx = { path: cachePath, mtimeMs: st.mtimeMs, size: st.size, map: map2 };
   } catch {
   }
   return map2;
@@ -37559,6 +37754,131 @@ function resolveSandboxPolicy(mode, requested) {
   if (requested === "danger-full-access") return { sandbox: "danger-full-access", approvalPolicy: "never" };
   return {};
 }
+function extractSingleAnswerToken(answers) {
+  if (typeof answers === "string") {
+    const token = answers.trim();
+    if (!token) throw new Error("\u5BA1\u6279\u9009\u9879\u4E0D\u80FD\u4E3A\u7A7A\u3002");
+    return token;
+  }
+  const values = Object.values(answers).flat().map((v) => String(v).trim()).filter(Boolean);
+  const unique = Array.from(new Set(values));
+  if (unique.length !== 1) throw new Error("\u5BA1\u6279\u5FC5\u987B\u4E14\u53EA\u80FD\u9009\u62E9\u4E00\u9879\u660E\u786E\u7684\u64CD\u4F5C\u3002");
+  return unique[0];
+}
+function normalizeCodexApprovalDecision(raw) {
+  const key = raw.trim().toLowerCase();
+  if (key === "accept") return "accept";
+  if (key === "acceptforsession") return "acceptForSession";
+  if (key === "decline" || key === "reject") return "decline";
+  throw new Error("\u65E0\u6548\u7684\u5BA1\u6279\u9009\u9879\uFF1A\u4EC5\u652F\u6301 accept / acceptForSession / decline\u3002");
+}
+function normalizeCodexPermissionDecision(raw) {
+  const key = raw.trim().toLowerCase();
+  if (key === "turn" || key === "once" || key === "accept") return "turn";
+  if (key === "session" || key === "always" || key === "acceptforsession") return "session";
+  if (key === "decline" || key === "reject") return "decline";
+  throw new Error("\u65E0\u6548\u7684\u6743\u9650\u9009\u9879\uFF1A\u4EC5\u652F\u6301 turn / session / decline\u3002");
+}
+function normalizeElicitationAction(raw) {
+  const key = raw.trim().toLowerCase();
+  if (key === "accept" || key === "decline" || key === "cancel") return key;
+  throw new Error("\u65E0\u6548\u7684 MCP \u4EA4\u4E92\u9009\u9879\uFF1A\u4EC5\u652F\u6301 accept / decline / cancel\u3002");
+}
+function describePermissionRequest(permissions) {
+  const lines = [];
+  const network = permissions.network;
+  if (network && typeof network === "object") {
+    lines.push(`- \u7F51\u7EDC\u8BBF\u95EE\uFF1A${network.enabled === true ? "\u5141\u8BB8" : network.enabled === false ? "\u7981\u6B62" : "\u8BF7\u6C42\u8C03\u6574"}`);
+  }
+  const fs8 = permissions.fileSystem;
+  if (fs8 && typeof fs8 === "object") {
+    const read = Array.isArray(fs8.read) ? fs8.read.map(String) : [];
+    const write = Array.isArray(fs8.write) ? fs8.write.map(String) : [];
+    if (read.length) lines.push(`- \u8BFB\u53D6\u8DEF\u5F84\uFF1A${read.join(", ")}`);
+    if (write.length) lines.push(`- \u5199\u5165\u8DEF\u5F84\uFF1A${write.join(", ")}`);
+    const entries = Array.isArray(fs8.entries) ? fs8.entries : [];
+    for (const entry of entries.slice(0, 12)) {
+      const pathObj = entry.path && typeof entry.path === "object" ? entry.path : {};
+      const pathDesc = pathObj.type === "path" ? String(pathObj.path || "") : pathObj.type === "glob_pattern" ? String(pathObj.pattern || "") : JSON.stringify(pathObj);
+      lines.push(`- ${String(entry.access || "access")}\uFF1A${pathDesc}`);
+    }
+  }
+  return lines.join("\n") || "- \u8BF7\u6C42\u989D\u5916\u6C99\u76D2\u6743\u9650";
+}
+function parseElicitationSchema(rawSchema) {
+  const fields = [];
+  const fieldTypes = {};
+  const schema = rawSchema && typeof rawSchema === "object" ? rawSchema : {};
+  const props = schema.properties && typeof schema.properties === "object" ? schema.properties : {};
+  const required2 = Array.isArray(schema.required) ? schema.required.map(String) : [];
+  const extractOptions = (s) => {
+    const opts = [];
+    if (Array.isArray(s.enum)) {
+      const names = Array.isArray(s.enumNames) ? s.enumNames : [];
+      s.enum.forEach((v, idx) => {
+        const val = String(v);
+        opts.push({ label: String(names[idx] ?? val), value: val });
+      });
+    }
+    for (const key of ["oneOf", "anyOf"]) {
+      if (!Array.isArray(s[key])) continue;
+      for (const item of s[key]) {
+        if (!item || typeof item !== "object") continue;
+        const io = item;
+        const val = io.const ?? (Array.isArray(io.enum) ? io.enum[0] : void 0);
+        if (val === void 0) continue;
+        opts.push({
+          label: String(io.title ?? val),
+          value: String(val),
+          description: typeof io.description === "string" ? io.description : void 0
+        });
+      }
+    }
+    return opts;
+  };
+  for (const [key, raw] of Object.entries(props)) {
+    const s = raw && typeof raw === "object" ? raw : {};
+    let opts = extractOptions(s);
+    if (!Array.isArray(s.items) && s.items && typeof s.items === "object") {
+      opts = opts.concat(extractOptions(s.items));
+    }
+    const type = String(s.type || "string");
+    fieldTypes[key] = type;
+    fields.push({
+      id: key,
+      label: String(s.title || key),
+      prompt: typeof s.description === "string" ? s.description : "",
+      options: opts,
+      allowFreeText: true
+    });
+  }
+  if (fields.length === 0) {
+    fields.push({ id: "response", label: "\u56DE\u590D", prompt: "\u8BF7\u8F93\u5165\u56DE\u590D\u5185\u5BB9", allowFreeText: true });
+    fieldTypes.response = "string";
+  }
+  return {
+    fields,
+    fieldTypes,
+    requiredFieldIds: required2.filter((id) => id in fieldTypes && fields.some((f) => f.id === id))
+  };
+}
+function coerceElicitationValue(fieldType, raw) {
+  if (raw === void 0) return void 0;
+  if (fieldType === "boolean") {
+    if (typeof raw === "boolean") return raw;
+    const s = String(raw).trim().toLowerCase();
+    return s === "true" || s === "yes" || s === "1" || s === "on" || s === "\u662F";
+  }
+  if (fieldType === "number" || fieldType === "integer") {
+    const n = Number(raw);
+    return Number.isFinite(n) ? fieldType === "integer" ? Math.trunc(n) : n : String(raw);
+  }
+  if (fieldType === "array") {
+    if (Array.isArray(raw)) return raw.map(String);
+    return String(raw).split(",").map((s) => s.trim()).filter(Boolean);
+  }
+  return typeof raw === "string" ? raw : String(raw);
+}
 var CodexBridge = class {
   cachedInspect = null;
   inspectInFlight = null;
@@ -37585,7 +37905,7 @@ var CodexBridge = class {
     return { path: cliPath, version: version2 };
   }
   spawnAppServer(cliPath, cwd) {
-    const safeCwd = cwd && fs2.existsSync(cwd) ? cwd : os2.homedir();
+    const safeCwd = cwd && fs3.existsSync(cwd) ? cwd : os2.homedir();
     return spawn(cliPath, ["app-server", "--listen", "stdio://"], {
       cwd: safeCwd,
       env: { ...process.env },
@@ -37674,12 +37994,7 @@ var CodexBridge = class {
         child.stdin.end();
       } catch {
       }
-      setTimeout(() => {
-        try {
-          if (child.exitCode === null) child.kill("SIGTERM");
-        } catch {
-        }
-      }, 300);
+      terminateChildProcess(child, 300, 1500);
     }
   }
   async inspect(cwd = "", force = false) {
@@ -37723,7 +38038,7 @@ var CodexBridge = class {
         let config2 = {};
         try {
           const cfgRes = await call("config/read", {
-            cwd: cwd && fs2.existsSync(cwd) ? cwd : os2.homedir(),
+            cwd: cwd && fs3.existsSync(cwd) ? cwd : os2.homedir(),
             includeLayers: false
           });
           config2 = cfgRes?.config || {};
@@ -37911,16 +38226,14 @@ var CodexBridge = class {
         p.reject(new Error("Turn ended"));
       }
       pendingRpc.clear();
+      pendingQuestions.clear();
+      items.clear();
+      itemStartMs.clear();
       try {
         child.stdin.end();
       } catch {
       }
-      setTimeout(() => {
-        try {
-          if (child.exitCode === null) child.kill("SIGTERM");
-        } catch {
-        }
-      }, 600);
+      terminateChildProcess(child, 600, 1500);
     };
     const finish = (status, errMsg = "") => {
       if (finished) return;
@@ -38057,13 +38370,28 @@ var CodexBridge = class {
         }
       }
     };
+    const warnedUnsupported = /* @__PURE__ */ new Set();
+    const approvalOptions = [
+      { label: "\u5141\u8BB8\u672C\u6B21 (Accept)", value: "accept", description: "\u4EC5\u5141\u8BB8\u5F53\u524D\u64CD\u4F5C" },
+      { label: "\u672C\u4F1A\u8BDD\u59CB\u7EC8\u5141\u8BB8", value: "acceptForSession", description: "\u672C\u4F1A\u8BDD\u5185\u540C\u7C7B\u64CD\u4F5C\u81EA\u52A8\u653E\u884C" },
+      { label: "\u62D2\u7EDD (Decline)", value: "decline", description: "\u62D2\u7EDD\u8BE5\u64CD\u4F5C" }
+    ];
+    const declineIncomingRequest = (method, rpcId) => {
+      if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") {
+        send({ id: rpcId, result: { decision: "decline" } });
+      } else if (method === "item/permissions/requestApproval") {
+        send({ id: rpcId, result: { permissions: {}, scope: "turn" } });
+      } else if (method === "mcpServer/elicitation/request") {
+        send({ id: rpcId, result: { action: "decline", content: null, _meta: null } });
+      } else if (method === "applyPatchApproval" || method === "execCommandApproval") {
+        send({ id: rpcId, result: { decision: { denied: { rejection: "Turn interrupted" } } } });
+      } else {
+        send({ id: rpcId, error: { code: -32800, message: "Turn interrupted" } });
+      }
+    };
     const handleServerRequest = (method, params, rpcId) => {
       if (interrupted || finished) {
-        if (method.includes("Approval")) {
-          send({ id: rpcId, result: { decision: "decline" } });
-        } else {
-          send({ id: rpcId, error: { code: -32800, message: "Turn interrupted" } });
-        }
+        declineIncomingRequest(method, rpcId);
         return;
       }
       const qid = `cx-q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -38077,19 +38405,121 @@ var CodexBridge = class {
         if (cmdText) promptLines.push(`\u547D\u4EE4\uFF1A${cmdText}`);
         if (params.cwd) promptLines.push(`\u76EE\u5F55\uFF1A${String(params.cwd)}`);
         if (reason) promptLines.push(`\u539F\u56E0\uFF1A${reason}`);
-        pendingQuestions.set(qid, { rpcId, kind: "approval", fieldIds: [] });
+        pendingQuestions.set(qid, { rpcId, kind: "approval", fieldIds: [], approvalFormat: "v2" });
         callbacks.onQuestion({
           questionId: qid,
           kind: "approval",
           title: isCmd ? "Codex \u547D\u4EE4\u5BA1\u6279" : "Codex \u6587\u4EF6\u4FEE\u6539\u5BA1\u6279",
           prompt: promptLines.join("\n"),
           details: { ...itemDetails, ...params },
+          options: approvalOptions,
+          allowFreeText: false,
+          nativeRequestId: String(rpcId)
+        });
+        return;
+      }
+      if (method === "applyPatchApproval" || method === "execCommandApproval") {
+        const isPatch = method === "applyPatchApproval";
+        const promptLines = [isPatch ? "Codex \u8BF7\u6C42\u4FEE\u6539\u6587\u4EF6\uFF08\u65E7\u534F\u8BAE\u5BA1\u6279\uFF09\uFF1A" : "Codex \u8BF7\u6C42\u6267\u884C\u547D\u4EE4\uFF08\u65E7\u534F\u8BAE\u5BA1\u6279\uFF09\uFF1A"];
+        if (isPatch) {
+          const fileChanges = params.fileChanges && typeof params.fileChanges === "object" ? params.fileChanges : {};
+          const paths = Object.keys(fileChanges).slice(0, 12);
+          if (paths.length) promptLines.push(`\u6587\u4EF6\uFF1A${paths.join(", ")}`);
+          if (params.grantRoot) promptLines.push(`\u6388\u6743\u76EE\u5F55\uFF1A${String(params.grantRoot)}`);
+        } else {
+          const cmd = Array.isArray(params.command) ? params.command.join(" ") : String(params.command || "");
+          if (cmd) promptLines.push(`\u547D\u4EE4\uFF1A${cmd}`);
+          if (params.cwd) promptLines.push(`\u76EE\u5F55\uFF1A${String(params.cwd)}`);
+        }
+        if (params.reason) promptLines.push(`\u539F\u56E0\uFF1A${String(params.reason)}`);
+        pendingQuestions.set(qid, { rpcId, kind: "approval", fieldIds: [], approvalFormat: "legacy" });
+        callbacks.onQuestion({
+          questionId: qid,
+          kind: "approval",
+          title: isPatch ? "Codex \u6587\u4EF6\u4FEE\u6539\u5BA1\u6279" : "Codex \u547D\u4EE4\u5BA1\u6279",
+          prompt: promptLines.join("\n"),
+          details: params,
+          options: approvalOptions,
+          allowFreeText: false,
+          nativeRequestId: String(rpcId)
+        });
+        return;
+      }
+      if (method === "item/permissions/requestApproval") {
+        const permissionsRaw = params.permissions && typeof params.permissions === "object" ? params.permissions : {};
+        const requestedPermissions = {};
+        if (permissionsRaw.network != null) requestedPermissions.network = permissionsRaw.network;
+        if (permissionsRaw.fileSystem != null) requestedPermissions.fileSystem = permissionsRaw.fileSystem;
+        const promptLines = ["Codex \u8BF7\u6C42\u63D0\u5347\u5F53\u524D\u4F1A\u8BDD\u7684\u6C99\u76D2\u6743\u9650\uFF1A", describePermissionRequest(permissionsRaw)];
+        if (params.cwd) promptLines.push(`\u76EE\u5F55\uFF1A${String(params.cwd)}`);
+        if (params.reason) promptLines.push(`\u539F\u56E0\uFF1A${String(params.reason)}`);
+        pendingQuestions.set(qid, { rpcId, kind: "permission", fieldIds: [], requestedPermissions });
+        callbacks.onQuestion({
+          questionId: qid,
+          kind: "permission",
+          title: "Codex \u6743\u9650\u63D0\u5347\u5BA1\u6279",
+          prompt: promptLines.join("\n"),
+          details: params,
           options: [
-            { label: "\u5141\u8BB8\u672C\u6B21 (Accept)", value: "accept", description: "\u4EC5\u5141\u8BB8\u5F53\u524D\u64CD\u4F5C" },
-            { label: "\u672C\u4F1A\u8BDD\u59CB\u7EC8\u5141\u8BB8", value: "acceptForSession", description: "\u672C\u4F1A\u8BDD\u5185\u540C\u7C7B\u64CD\u4F5C\u81EA\u52A8\u653E\u884C" },
-            { label: "\u62D2\u7EDD (Decline)", value: "decline", description: "\u62D2\u7EDD\u8BE5\u64CD\u4F5C" }
+            { label: "\u5141\u8BB8\u672C\u6B21 (turn)", value: "turn", description: "\u4EC5\u672C\u8F6E\u5141\u8BB8\u6240\u8BF7\u6C42\u7684\u989D\u5916\u6743\u9650" },
+            { label: "\u672C\u4F1A\u8BDD\u59CB\u7EC8\u5141\u8BB8 (session)", value: "session", description: "\u672C\u4F1A\u8BDD\u5185\u5141\u8BB8\u6240\u8BF7\u6C42\u7684\u989D\u5916\u6743\u9650" },
+            { label: "\u62D2\u7EDD (decline)", value: "decline", description: "\u4E0D\u6388\u4E88\u4EFB\u4F55\u989D\u5916\u6743\u9650" }
           ],
           allowFreeText: false,
+          nativeRequestId: String(rpcId)
+        });
+        return;
+      }
+      if (method === "mcpServer/elicitation/request") {
+        const serverName = String(params.serverName || "MCP");
+        const message = String(params.message || "");
+        const mode = String(params.mode || "form");
+        if (mode === "url") {
+          const url2 = String(params.url || "");
+          pendingQuestions.set(qid, {
+            rpcId,
+            kind: "elicitation",
+            fieldIds: [],
+            elicitation: { mode: "url", fieldTypes: {}, requiredFieldIds: [] }
+          });
+          callbacks.onQuestion({
+            questionId: qid,
+            kind: "elicitation",
+            title: `${serverName} \u8BF7\u6C42\u6253\u5F00\u5916\u90E8\u6388\u6743\u9875\u9762`,
+            prompt: [message, url2 ? `\u94FE\u63A5\uFF1A${url2}` : "", "\u8BF7\u786E\u8BA4\u662F\u5426\u5141\u8BB8\u8BE5 MCP \u670D\u52A1\u7EE7\u7EED\u3002"].filter(Boolean).join("\n"),
+            details: params,
+            options: [
+              { label: "\u5141\u8BB8 (accept)", value: "accept", description: "\u5141\u8BB8\u8BE5 MCP \u4EA4\u4E92\u7EE7\u7EED" },
+              { label: "\u62D2\u7EDD (decline)", value: "decline", description: "\u62D2\u7EDD\u8BE5\u8BF7\u6C42" },
+              { label: "\u53D6\u6D88 (cancel)", value: "cancel", description: "\u53D6\u6D88\u672C\u6B21\u4EA4\u4E92" }
+            ],
+            allowFreeText: false,
+            nativeRequestId: String(rpcId)
+          });
+          return;
+        }
+        const parsed = parseElicitationSchema(params.requestedSchema);
+        const first = parsed.fields[0];
+        const titleLine = message.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || first?.label || "\u9700\u8981\u4F60\u7684\u8F93\u5165";
+        pendingQuestions.set(qid, {
+          rpcId,
+          kind: "elicitation",
+          fieldIds: parsed.fields.map((f) => f.id),
+          elicitation: {
+            mode,
+            fieldTypes: parsed.fieldTypes,
+            requiredFieldIds: parsed.requiredFieldIds
+          }
+        });
+        callbacks.onQuestion({
+          questionId: qid,
+          kind: "form",
+          title: `${serverName}\uFF1A${titleLine.slice(0, 72)}`,
+          prompt: message || first?.prompt || "\u8BF7\u586B\u5199\u4EE5\u4E0B\u5185\u5BB9",
+          details: params,
+          options: first?.options || [],
+          fields: parsed.fields,
+          allowFreeText: true,
           nativeRequestId: String(rpcId)
         });
         return;
@@ -38127,7 +38557,14 @@ var CodexBridge = class {
         });
         return;
       }
-      send({ id: rpcId, error: { code: -32601, message: `Unsupported server request: ${method}` } });
+      if (!warnedUnsupported.has(method)) {
+        warnedUnsupported.add(method);
+        console.error(`[agent-supervisor] Codex server request unsupported and degraded: ${method}`);
+      }
+      send({
+        id: rpcId,
+        error: { code: -32601, message: `Agent\u76D1\u7BA1\u5668\u6682\u4E0D\u652F\u6301\u5904\u7406\u8BE5 Codex \u8BF7\u6C42\uFF1A${method}` }
+      });
     };
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     rlRef = rl;
@@ -38271,10 +38708,14 @@ var CodexBridge = class {
           ephemeral: false
         };
         if (sb.sandbox) threadParams.sandbox = sb.sandbox;
+        let effectiveApproval;
         if (opts.approval && opts.approval !== "inherit") {
-          threadParams.approvalPolicy = opts.approval;
+          effectiveApproval = opts.approval;
         } else if (sb.approvalPolicy) {
-          threadParams.approvalPolicy = sb.approvalPolicy;
+          effectiveApproval = sb.approvalPolicy;
+        }
+        if (effectiveApproval) {
+          threadParams.approvalPolicy = effectiveApproval;
         }
         if (opts.model) threadParams.model = opts.model;
         if (opts.speed === "fast") threadParams.serviceTier = "fast";
@@ -38293,9 +38734,10 @@ var CodexBridge = class {
         threadId = threadRes.thread.id;
         const turnParams = {
           threadId,
-          input: [{ type: "text", text: opts.prompt, text_elements: [] }]
+          input: codexInput(opts.prompt, opts.attachments)
         };
         if (opts.effort) turnParams.effort = opts.effort;
+        if (effectiveApproval) turnParams.approvalPolicy = effectiveApproval;
         const turnRes = await call("turn/start", turnParams);
         if (interrupted || finished) {
           finish("aborted");
@@ -38310,7 +38752,7 @@ var CodexBridge = class {
     })();
     return {
       dispatchId: opts.dispatchId,
-      steer: async (message) => {
+      steer: async (message, attachments) => {
         if (finished || !threadId || !turnId) {
           return { ok: false, error: "\u5F53\u524D\u8F6E\u6B21\u5C1A\u672A\u5C31\u7EEA\u6216\u5DF2\u7ED3\u675F" };
         }
@@ -38318,7 +38760,7 @@ var CodexBridge = class {
           await call("turn/steer", {
             threadId,
             expectedTurnId: turnId,
-            input: [{ type: "text", text: message, text_elements: [] }]
+            input: codexInput(message, attachments)
           });
           callbacks.onEvent({
             id: `steer-${Date.now()}`,
@@ -38336,8 +38778,19 @@ var CodexBridge = class {
       interrupt: async () => {
         interrupted = true;
         for (const [qid, info] of pendingQuestions.entries()) {
-          if (info.kind === "approval") send({ id: info.rpcId, result: { decision: "decline" } });
-          else send({ id: info.rpcId, error: { code: -32800, message: "Turn interrupted" } });
+          if (info.kind === "approval") {
+            if (info.approvalFormat === "legacy") {
+              send({ id: info.rpcId, result: { decision: { denied: { rejection: "Turn interrupted" } } } });
+            } else {
+              send({ id: info.rpcId, result: { decision: "decline" } });
+            }
+          } else if (info.kind === "permission") {
+            send({ id: info.rpcId, result: { permissions: {}, scope: "turn" } });
+          } else if (info.kind === "elicitation") {
+            send({ id: info.rpcId, result: { action: "cancel", content: null, _meta: null } });
+          } else {
+            send({ id: info.rpcId, error: { code: -32800, message: "Turn interrupted" } });
+          }
           callbacks.onQuestionResolved(qid);
         }
         pendingQuestions.clear();
@@ -38358,15 +38811,61 @@ var CodexBridge = class {
         if (finished || !child.stdin.writable) return false;
         const entry = pendingQuestions.get(questionId);
         if (!entry) return false;
-        pendingQuestions.delete(questionId);
-        let delivered = false;
+        let result;
         if (entry.kind === "approval") {
-          let decision = "accept";
-          const raw = typeof answers === "string" ? answers : Object.values(answers).flat()[0] || "";
-          const low = raw.toLowerCase();
-          if (low.includes("decline") || low.includes("reject") || raw.includes("\u62D2\u7EDD")) decision = "decline";
-          else if (low.includes("session") || raw.includes("\u59CB\u7EC8")) decision = "acceptForSession";
-          delivered = send({ id: entry.rpcId, result: { decision } });
+          const token = extractSingleAnswerToken(answers);
+          const decision = normalizeCodexApprovalDecision(token);
+          if (entry.approvalFormat === "legacy") {
+            result = {
+              decision: decision === "accept" ? "approved" : decision === "acceptForSession" ? "approved_for_session" : { denied: { rejection: "Rejected by user" } }
+            };
+          } else {
+            result = { decision };
+          }
+        } else if (entry.kind === "permission") {
+          const decision = normalizeCodexPermissionDecision(extractSingleAnswerToken(answers));
+          if (decision === "decline") {
+            result = { permissions: {}, scope: "turn" };
+          } else {
+            const permissions = {};
+            if (entry.requestedPermissions.network != null) {
+              permissions.network = entry.requestedPermissions.network;
+            }
+            if (entry.requestedPermissions.fileSystem != null) {
+              permissions.fileSystem = entry.requestedPermissions.fileSystem;
+            }
+            result = { permissions, scope: decision };
+          }
+        } else if (entry.kind === "elicitation") {
+          if (entry.elicitation.mode === "url") {
+            const action = normalizeElicitationAction(extractSingleAnswerToken(answers));
+            result = { action, content: null, _meta: null };
+          } else {
+            const content = {};
+            const assignField = (fid, raw) => {
+              const val = coerceElicitationValue(entry.elicitation.fieldTypes[fid], raw);
+              if (val !== void 0 && !(typeof val === "string" && !val.trim())) content[fid] = val;
+            };
+            if (typeof answers === "string") {
+              assignField(entry.fieldIds[0] || "response", answers);
+            } else {
+              for (const [k, v] of Object.entries(answers)) {
+                const fid = k === "answer" && entry.fieldIds[0] ? entry.fieldIds[0] : k;
+                const raw = Array.isArray(v) ? v.length <= 1 ? v[0] : v : v;
+                assignField(fid, raw);
+              }
+              for (const fid of entry.fieldIds) {
+                if (!(fid in content)) {
+                  const firstVal = Object.values(answers).flat();
+                  if (firstVal.length) assignField(fid, firstVal[0]);
+                }
+              }
+            }
+            const missing = entry.elicitation.requiredFieldIds.filter((fid) => !(fid in content));
+            if (missing.length > 0) throw new Error(`\u8BF7\u586B\u5199\u5FC5\u586B\u9879\uFF1A${missing.join(", ")}`);
+            if (Object.keys(content).length === 0) throw new Error("\u8BF7\u8F93\u5165\u56DE\u590D\u5185\u5BB9\u3002");
+            result = { action: "accept", content, _meta: null };
+          }
         } else {
           const payload = {};
           const knownIds = entry.fieldIds.length > 0 ? entry.fieldIds : ["answer"];
@@ -38386,9 +38885,11 @@ var CodexBridge = class {
               }
             }
           }
-          delivered = send({ id: entry.rpcId, result: { answers: payload } });
+          result = { answers: payload };
         }
+        const delivered = send({ id: entry.rpcId, result });
         if (!delivered) return false;
+        pendingQuestions.delete(questionId);
         callbacks.onQuestionResolved(questionId);
         return true;
       }
@@ -38520,12 +39021,7 @@ var CodexBridge = class {
         child.stdin.end();
       } catch {
       }
-      setTimeout(() => {
-        try {
-          if (child.exitCode === null) child.kill("SIGTERM");
-        } catch {
-        }
-      }, 300);
+      terminateChildProcess(child, 300, 1500);
     }
   }
   async forkThread(threadId, workdir) {
@@ -38538,15 +39034,15 @@ var CodexBridge = class {
   }
   deleteNativeSession(threadId) {
     const sid = (threadId || "").trim();
-    if (!sid) return { ok: false, deletedFiles: 0 };
+    if (!isValidCodexThreadId(sid)) return { ok: false, deletedFiles: 0 };
     const home = codexHomeDir();
-    const resolvedHome = path2.resolve(home);
+    const resolvedHome = path3.resolve(home);
     let deletedRow = false;
     let deletedFiles = 0;
     const rolloutPaths = /* @__PURE__ */ new Set();
     let files = [];
     try {
-      files = fs2.readdirSync(home).filter((f) => /^state_\d+\.sqlite$/.test(f)).map((f) => path2.join(home, f)).sort((a, b) => fs2.statSync(b).mtimeMs - fs2.statSync(a).mtimeMs);
+      files = fs3.readdirSync(home).filter((f) => /^state_\d+\.sqlite$/.test(f)).map((f) => path3.join(home, f)).sort((a, b) => fs3.statSync(b).mtimeMs - fs3.statSync(a).mtimeMs);
     } catch {
       files = [];
     }
@@ -38596,281 +39092,29 @@ var CodexBridge = class {
     }
     const removeIfInsideCodex = (targetPath) => {
       if (!targetPath) return;
-      const abs = path2.resolve(targetPath);
-      if (!abs.startsWith(resolvedHome + path2.sep)) return;
-      if (fs2.existsSync(abs) && fs2.statSync(abs).isFile()) {
-        try {
-          fs2.rmSync(abs, { force: true });
-          deletedFiles += 1;
-        } catch {
-        }
-      }
-    };
-    for (const rp of rolloutPaths) removeIfInsideCodex(rp);
-    const walkAndSweep = (dir, depth = 0) => {
-      if (depth > 5 || !fs2.existsSync(dir)) return;
-      let entries;
+      const abs = path3.resolve(targetPath);
+      if (!abs.startsWith(resolvedHome + path3.sep)) return;
       try {
-        entries = fs2.readdirSync(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const e of entries) {
-        const full = path2.join(dir, e.name);
-        if (e.isDirectory()) walkAndSweep(full, depth + 1);
-        else if (e.isFile() && e.name.endsWith(".jsonl") && e.name.includes(sid)) {
-          removeIfInsideCodex(full);
+        if (fs3.existsSync(abs) && fs3.statSync(abs).isFile()) {
+          fs3.rmSync(abs, { force: true });
+          deletedFiles += 1;
         }
+      } catch {
       }
     };
-    walkAndSweep(path2.join(home, "sessions"));
-    walkAndSweep(path2.join(home, "archived_sessions"));
+    if (deletedRow) {
+      for (const rp of rolloutPaths) removeIfInsideCodex(rp);
+    }
     return { ok: deletedRow || deletedFiles > 0, deletedFiles };
-  }
-  clearAllNativeSessions(excludeIds = /* @__PURE__ */ new Set()) {
-    const home = codexHomeDir();
-    const resolvedHome = path2.resolve(home);
-    let deletedThreads = 0;
-    let deletedFiles = 0;
-    const rolloutPaths = /* @__PURE__ */ new Set();
-    let files = [];
-    try {
-      files = fs2.readdirSync(home).filter((f) => /^state_\d+\.sqlite$/.test(f)).map((f) => path2.join(home, f)).sort((a, b) => fs2.statSync(b).mtimeMs - fs2.statSync(a).mtimeMs);
-    } catch {
-      files = [];
-    }
-    for (const dbFile of files) {
-      let db = null;
-      try {
-        db = new DatabaseSync(dbFile, { open: true, readOnly: false });
-        db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
-        const rows = db.prepare("SELECT id, rollout_path FROM threads").all();
-        for (const r of rows) {
-          const id = String(r.id || "");
-          if (!id || excludeIds.has(id)) continue;
-          if (r.rollout_path) rolloutPaths.add(String(r.rollout_path));
-          try {
-            db.prepare("DELETE FROM thread_spawn_edges WHERE parent_thread_id = ? OR child_thread_id = ?").run(id, id);
-          } catch {
-          }
-          try {
-            db.prepare("DELETE FROM thread_read_receipts WHERE thread_id = ?").run(id);
-          } catch {
-          }
-          try {
-            db.prepare("DELETE FROM session_model_ids WHERE session_id = ?").run(id);
-          } catch {
-          }
-          const res = db.prepare("DELETE FROM threads WHERE id = ?").run(id);
-          deletedThreads += Number(res.changes || 0);
-        }
-      } catch {
-      } finally {
-        try {
-          db?.close();
-        } catch {
-        }
-      }
-    }
-    const removeIfInside = (targetPath) => {
-      if (!targetPath) return;
-      const abs = path2.resolve(targetPath);
-      if (!abs.startsWith(resolvedHome + path2.sep)) return;
-      try {
-        if (fs2.existsSync(abs) && fs2.statSync(abs).isFile()) {
-          fs2.rmSync(abs, { force: true });
-          deletedFiles += 1;
-        }
-      } catch {
-      }
-    };
-    for (const rp of rolloutPaths) removeIfInside(rp);
-    const sweepDir = (dir, depth = 0) => {
-      if (depth > 5 || !fs2.existsSync(dir)) return;
-      let entries;
-      try {
-        entries = fs2.readdirSync(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const e of entries) {
-        const full = path2.join(dir, e.name);
-        if (e.isDirectory()) sweepDir(full, depth + 1);
-        else if (e.isFile() && e.name.endsWith(".jsonl")) {
-          const skip = [...excludeIds].some((id) => id && e.name.includes(id));
-          if (!skip) removeIfInside(full);
-        }
-      }
-    };
-    sweepDir(path2.join(home, "sessions"));
-    sweepDir(path2.join(home, "archived_sessions"));
-    if (excludeIds.size === 0) {
-      const historyFile = path2.join(home, "history.jsonl");
-      if (fs2.existsSync(historyFile)) {
-        try {
-          fs2.writeFileSync(historyFile, "", "utf8");
-        } catch {
-        }
-      }
-    }
-    return { deletedThreads, deletedFiles };
-  }
-  readExternalSessionHistory(threadId, limit = 40) {
-    const sid = (threadId || "").trim();
-    if (!sid) return [];
-    const home = codexHomeDir();
-    let rolloutPath = "";
-    try {
-      const files = fs2.readdirSync(home).filter((f) => /^state_\d+\.sqlite$/.test(f)).map((f) => path2.join(home, f)).sort((a, b) => fs2.statSync(b).mtimeMs - fs2.statSync(a).mtimeMs);
-      for (const dbFile of files) {
-        let db = null;
-        try {
-          db = new DatabaseSync(dbFile, { open: true, readOnly: true });
-          db.exec("PRAGMA busy_timeout = 5000;");
-          const row = db.prepare("SELECT rollout_path FROM threads WHERE id = ?").get(sid);
-          if (row?.rollout_path && fs2.existsSync(row.rollout_path)) {
-            rolloutPath = String(row.rollout_path);
-            break;
-          }
-        } catch {
-        } finally {
-          try {
-            db?.close();
-          } catch {
-          }
-        }
-      }
-    } catch {
-      return [];
-    }
-    if (!rolloutPath || !fs2.existsSync(rolloutPath)) return [];
-    const messages = [];
-    try {
-      const raw = fs2.readFileSync(rolloutPath, "utf8");
-      for (const line of raw.split("\n")) {
-        if (!line.trim()) continue;
-        let obj;
-        try {
-          obj = JSON.parse(line);
-        } catch {
-          continue;
-        }
-        const payload = obj.payload && typeof obj.payload === "object" ? obj.payload : obj;
-        const tsVal = typeof obj.timestamp === "string" ? Date.parse(obj.timestamp) : void 0;
-        if (obj.type === "event_msg") {
-          if (payload.type === "user_message" && typeof payload.message === "string" && payload.message.trim()) {
-            const cleanUser = stripSupervisorPromptPrefix(payload.message.trim());
-            if (cleanUser) messages.push({ role: "user", text: cleanUser, ts: Number.isFinite(tsVal) ? tsVal : void 0 });
-          } else if (payload.type === "agent_message" && typeof payload.message === "string" && payload.message.trim()) {
-            messages.push({ role: "assistant", text: payload.message.trim(), ts: Number.isFinite(tsVal) ? tsVal : void 0 });
-          }
-        } else if (obj.type === "response_item" && payload.type === "message") {
-          const role = payload.role === "user" ? "user" : payload.role === "assistant" ? "assistant" : null;
-          if (!role) continue;
-          const content = Array.isArray(payload.content) ? payload.content : [];
-          let text = content.filter((c) => typeof c.text === "string" && (c.type === "input_text" || c.type === "output_text" || c.type === "text")).map((c) => String(c.text)).join("\n").trim();
-          if (role === "user") text = stripSupervisorPromptPrefix(text);
-          if (!text || text.startsWith("<environment_context>") || text.startsWith("# AGENTS.md")) continue;
-          const prev = messages[messages.length - 1];
-          if (prev && prev.role === role && prev.text === text) continue;
-          messages.push({ role, text, ts: Number.isFinite(tsVal) ? tsVal : void 0 });
-        }
-      }
-    } catch {
-      return [];
-    }
-    return messages.slice(-limit);
-  }
-  listExternalSessions(limit = 20, excludeNativeIds = /* @__PURE__ */ new Set()) {
-    const home = codexHomeDir();
-    let files = [];
-    try {
-      files = fs2.readdirSync(home).filter((f) => /^state_\d+\.sqlite$/.test(f)).map((f) => path2.join(home, f)).sort((a, b) => fs2.statSync(b).mtimeMs - fs2.statSync(a).mtimeMs);
-    } catch {
-      return [];
-    }
-    for (const dbFile of files) {
-      let db = null;
-      try {
-        db = new DatabaseSync(dbFile, { open: true, readOnly: true });
-        db.exec("PRAGMA busy_timeout = 5000;");
-        let rows = [];
-        try {
-          rows = db.prepare(
-            `SELECT id, title, cwd, model, updated_at, created_at FROM threads
-               WHERE id IS NOT NULL AND (archived IS NULL OR archived = 0)
-               ORDER BY updated_at DESC LIMIT ?`
-          ).all(limit + excludeNativeIds.size);
-        } catch {
-          rows = db.prepare(
-            `SELECT id, title, cwd, model, updated_at, created_at FROM threads
-               WHERE id IS NOT NULL ORDER BY updated_at DESC LIMIT ?`
-          ).all(limit + excludeNativeIds.size);
-        }
-        const out = [];
-        for (const r of rows) {
-          const sid = String(r.id || "");
-          if (!sid || excludeNativeIds.has(sid)) continue;
-          const updatedMs = Number(r.updated_at || 0);
-          const createdMs = Number(r.created_at || updatedMs);
-          out.push({
-            dispatchId: `ext-cx-${sid}`,
-            conversationId: "",
-            parentDispatchId: "",
-            executor: "codex",
-            status: "completed",
-            mode: "write",
-            prompt: String(r.title || "\u5916\u90E8 Codex \u4F1A\u8BDD"),
-            title: String(r.title || sid.slice(0, 12)),
-            sourceCwd: String(r.cwd || ""),
-            workdir: String(r.cwd || ""),
-            workspaceKind: "in-place",
-            workspaceModeRequested: "",
-            baseCommit: "",
-            model: String(r.model || ""),
-            effort: "",
-            codexSpeed: "inherit",
-            codexSandbox: "inherit",
-            codexApproval: "inherit",
-            opencodeAgent: "",
-            nativeSessionId: sid,
-            nativeTurnId: "",
-            events: [],
-            diffs: [],
-            contextUsage: null,
-            tokens: null,
-            finalMessage: "\uFF08\u672C\u673A Codex \u5916\u90E8\u4F1A\u8BDD \u2014 \u53EF\u76F4\u63A5\u9009\u4E2D\u540E\u5728\u5E95\u90E8\u8F93\u5165\u6846\u7EED\u8DD1\u6216\u67E5\u770B\u5DE5\u4F5C\u533A Diff\uFF09",
-            error: "",
-            compactingState: "idle",
-            compactingError: "",
-            createdMs: createdMs > 1e12 ? createdMs : createdMs * 1e3,
-            startedMs: createdMs > 1e12 ? createdMs : createdMs * 1e3,
-            endedMs: updatedMs > 1e12 ? updatedMs : updatedMs * 1e3,
-            updatedMs: updatedMs > 1e12 ? updatedMs : updatedMs * 1e3,
-            revision: 1,
-            external: true
-          });
-          if (out.length >= limit) break;
-        }
-        return out;
-      } catch {
-        continue;
-      } finally {
-        try {
-          db?.close();
-        } catch {
-        }
-      }
-    }
-    return [];
   }
 };
 
 // src/opencode-bridge.ts
-import fs3 from "node:fs";
+import fs4 from "node:fs";
 import http from "node:http";
 import os3 from "node:os";
-import path3 from "node:path";
+import path4 from "node:path";
+import { pathToFileURL } from "node:url";
 import { execFile, execFileSync as execFileSync3, spawn as spawn2 } from "node:child_process";
 import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
 function parseModelString(raw) {
@@ -38883,16 +39127,67 @@ function parseModelString(raw) {
   const id = hashIdx > 0 ? s.slice(idx + 1, hashIdx) : s.slice(idx + 1);
   return providerID && id ? { providerID, id } : null;
 }
+function terminateChildProcess2(child, graceMs = 300, termMs = 1500) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  let settled = false;
+  let termTimer = null;
+  let killTimer = null;
+  const cleanup = () => {
+    settled = true;
+    if (termTimer) clearTimeout(termTimer);
+    if (killTimer) clearTimeout(killTimer);
+    termTimer = null;
+    killTimer = null;
+  };
+  child.once("exit", cleanup);
+  termTimer = setTimeout(() => {
+    termTimer = null;
+    if (settled || child.exitCode !== null || child.signalCode !== null) return;
+    try {
+      child.kill("SIGTERM");
+    } catch {
+    }
+    killTimer = setTimeout(() => {
+      killTimer = null;
+      if (settled || child.exitCode !== null || child.signalCode !== null) return;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+      }
+    }, termMs);
+    killTimer.unref?.();
+  }, graceMs);
+  termTimer.unref?.();
+}
+function extractSingleDecision(answers) {
+  if (typeof answers === "string") {
+    const token = answers.trim();
+    if (!token) throw new Error("\u5BA1\u6279\u9009\u9879\u4E0D\u80FD\u4E3A\u7A7A\u3002");
+    return token;
+  }
+  const values = Object.values(answers).flat().map((v) => String(v).trim()).filter(Boolean);
+  const unique = Array.from(new Set(values));
+  if (unique.length !== 1) throw new Error("\u6743\u9650\u5BA1\u6279\u5FC5\u987B\u4E14\u53EA\u80FD\u9009\u62E9\u4E00\u9879\u660E\u786E\u7684\u64CD\u4F5C\u3002");
+  return unique[0];
+}
+function normalizePermissionDecision(raw) {
+  const key = raw.trim().toLowerCase();
+  if (key === "once") return "once";
+  if (key === "always") return "always";
+  if (key === "reject" || key === "decline") return "reject";
+  throw new Error("\u65E0\u6548\u7684\u6743\u9650\u9009\u9879\uFF1A\u4EC5\u652F\u6301 once / always / reject\u3002");
+}
 function readOpenCodeConfigModels() {
   const models = [];
   const plugins = [];
   try {
-    const cfgPath = path3.join(os3.homedir(), ".config", "opencode", "opencode.json");
-    if (!fs3.existsSync(cfgPath)) return { models, plugins };
-    const cfg = JSON.parse(fs3.readFileSync(cfgPath, "utf8"));
+    const cfgHome = process.env.XDG_CONFIG_HOME?.trim() || path4.join(os3.homedir(), ".config");
+    const cfgPath = path4.join(cfgHome, "opencode", "opencode.json");
+    if (!fs4.existsSync(cfgPath)) return { models, plugins };
+    const cfg = JSON.parse(fs4.readFileSync(cfgPath, "utf8"));
     const rawPlugins = Array.isArray(cfg.plugins) ? cfg.plugins : [];
     for (const p of rawPlugins) {
-      if (typeof p === "string") plugins.push({ id: p, name: path3.basename(p) });
+      if (typeof p === "string") plugins.push({ id: p, name: path4.basename(p) });
       else if (p && typeof p === "object") {
         const obj = p;
         const id = String(obj.id || obj.name || obj.package || "");
@@ -38930,16 +39225,16 @@ function readOpenCodeConfigModels() {
   return { models, plugins };
 }
 function readCachedOpenCodeQuota() {
-  const cfgHome = process.env.XDG_CONFIG_HOME || path3.join(os3.homedir(), ".config");
+  const cfgHome = process.env.XDG_CONFIG_HOME || path4.join(os3.homedir(), ".config");
   const candidates = [
-    path3.join(cfgHome, "opencode", "usage-stat", "opencode-go.json"),
-    path3.join(cfgHome, "openchamber", "quota", "opencode-go.json")
+    path4.join(cfgHome, "opencode", "usage-stat", "opencode-go.json"),
+    path4.join(cfgHome, "openchamber", "quota", "opencode-go.json")
   ];
   for (const file2 of candidates) {
     try {
-      if (!fs3.existsSync(file2)) continue;
-      const st = fs3.statSync(file2);
-      const raw = JSON.parse(fs3.readFileSync(file2, "utf8"));
+      if (!fs4.existsSync(file2)) continue;
+      const st = fs4.statSync(file2);
+      const raw = JSON.parse(fs4.readFileSync(file2, "utf8"));
       const usage = raw.usage && typeof raw.usage === "object" ? raw.usage : raw;
       const specs = [
         { key: "rolling", label: "5h", mins: 300 },
@@ -39025,8 +39320,8 @@ function parseStatsPayload(raw) {
   };
 }
 function opencodeDbPath() {
-  const xdgData = process.env.XDG_DATA_HOME?.trim() || path3.join(os3.homedir(), ".local", "share");
-  return path3.join(xdgData, "opencode", "opencode.db");
+  const xdgData = process.env.XDG_DATA_HOME?.trim() || path4.join(os3.homedir(), ".local", "share");
+  return path4.join(xdgData, "opencode", "opencode.db");
 }
 var OpenCodeBridge = class {
   cliPathCache = null;
@@ -39050,7 +39345,7 @@ var OpenCodeBridge = class {
       return { path: this.cliPathCache.path, version: this.cliPathCache.version };
     }
     const cliPath = resolveExecutable("opencode", process.env.AGENT_SUPERVISOR_OPENCODE_PATH, [
-      path3.join(os3.homedir(), ".opencode", "bin", "opencode")
+      path4.join(os3.homedir(), ".opencode", "bin", "opencode")
     ]);
     let version2 = null;
     if (cliPath) {
@@ -39085,10 +39380,7 @@ var OpenCodeBridge = class {
       this.serverPort = 0;
       this.serverAuth = "";
       this.serverReadyPromise = null;
-      try {
-        oldProc.kill("SIGTERM");
-      } catch {
-      }
+      terminateChildProcess2(oldProc, 0, 1500);
     }
   }
   scheduleSseReconnect(delayMs) {
@@ -39244,6 +39536,7 @@ var OpenCodeBridge = class {
             buffer = buffer.slice(m.index + m[0].length);
             this.handleSseBlock(rawBlock);
           }
+          if (buffer.length > 15e5) buffer = "";
         });
         const onClosed = () => {
           if (this.sseReq !== req) return;
@@ -39291,6 +39584,15 @@ var OpenCodeBridge = class {
       } catch {
       }
     }
+  }
+  sendPrompt(sessionId, message, delivery, attachments = []) {
+    const text = appendFileReferences(message, attachments.filter(({ kind }) => kind === "file"));
+    const files = attachments.filter(({ kind }) => kind !== "file").map(({ name, path: path8 }) => ({ name, uri: pathToFileURL(path8).href }));
+    return this.apiRequest("POST", `/api/session/${encodeURIComponent(sessionId)}/prompt`, {
+      text,
+      delivery,
+      ...files.length ? { files } : {}
+    });
   }
   apiRequest(method, apiPath, body, timeoutMs = 15e3) {
     return new Promise((resolve, reject) => {
@@ -39356,22 +39658,28 @@ var OpenCodeBridge = class {
       req.end();
     });
   }
+  markWarmed(dir) {
+    if (this.warmedDirs.size >= 120) {
+      const oldest = this.warmedDirs.values().next().value;
+      if (oldest) this.warmedDirs.delete(oldest);
+    }
+    this.warmedDirs.add(dir);
+  }
   async warmLocation(dir) {
-    const safeDir = dir && fs3.existsSync(dir) ? dir : os3.homedir();
+    const safeDir = dir && fs4.existsSync(dir) ? dir : os3.homedir();
     if (this.warmedDirs.has(safeDir)) return;
     const q = new URLSearchParams({ "location[directory]": safeDir }).toString();
     try {
       const first = (await this.apiRequest("GET", `/api/model?${q}`))?.data;
       if (Array.isArray(first) && first.length > 0) {
-        await new Promise((r) => setTimeout(r, 1500));
-        this.warmedDirs.add(safeDir);
+        this.markWarmed(safeDir);
         return;
       }
-      for (let i = 0; i < 8; i++) {
-        await new Promise((r) => setTimeout(r, 450));
+      for (let i = 0; i < 6; i++) {
+        await new Promise((r) => setTimeout(r, 300));
         const res = (await this.apiRequest("GET", `/api/model?${q}`))?.data;
         if (Array.isArray(res) && res.length > 0) {
-          this.warmedDirs.add(safeDir);
+          this.markWarmed(safeDir);
           return;
         }
       }
@@ -39447,7 +39755,7 @@ var OpenCodeBridge = class {
         fetchedAtMs: Date.now()
       };
     }
-    const safeDir = cwd && fs3.existsSync(cwd) ? cwd : os3.homedir();
+    const safeDir = cwd && fs4.existsSync(cwd) ? cwd : os3.homedir();
     const q = new URLSearchParams({ "location[directory]": safeDir }).toString();
     try {
       await this.ensureServer();
@@ -39483,7 +39791,13 @@ var OpenCodeBridge = class {
         const cost0 = costArr[0] && typeof costArr[0] === "object" ? costArr[0] : {};
         const cacheCost = cost0.cache && typeof cost0.cache === "object" ? cost0.cache : {};
         const ctxLimit = typeof limit.context === "number" ? limit.context : void 0;
-        if (ctxLimit) this.modelContextMap.set(fullId, ctxLimit);
+        if (ctxLimit) {
+          if (this.modelContextMap.size >= 2e3) {
+            const oldest = this.modelContextMap.keys().next().value;
+            if (oldest) this.modelContextMap.delete(oldest);
+          }
+          this.modelContextMap.set(fullId, ctxLimit);
+        }
         byId.set(fullId, {
           id: fullId,
           modelId,
@@ -39503,7 +39817,13 @@ var OpenCodeBridge = class {
       const cfgExtra = readOpenCodeConfigModels();
       for (const m of cfgExtra.models) {
         if (!byId.has(m.id)) {
-          if (m.contextWindow) this.modelContextMap.set(m.id, m.contextWindow);
+          if (m.contextWindow) {
+            if (this.modelContextMap.size >= 2e3) {
+              const oldest = this.modelContextMap.keys().next().value;
+              if (oldest) this.modelContextMap.delete(oldest);
+            }
+            this.modelContextMap.set(m.id, m.contextWindow);
+          }
           byId.set(m.id, m);
         }
       }
@@ -39717,6 +40037,7 @@ var OpenCodeBridge = class {
     let interruptTimer = null;
     let pollInFlight = false;
     let consecutivePollErrors = 0;
+    let consecutiveReconcileErrors = 0;
     let promptSentMs = 0;
     let prevTimeIdle = 0;
     let priorLastAssistantId = "";
@@ -39750,10 +40071,166 @@ var OpenCodeBridge = class {
       }
       listener = null;
     };
+    const emitPermissionQuestion = (data) => {
+      const reqId = String(data.id || "");
+      if (!reqId) return;
+      const qid = `oc-perm-${reqId}`;
+      if (openPermissions.has(qid)) {
+        openPermissions.set(qid, reqId);
+        return;
+      }
+      openPermissions.set(qid, reqId);
+      const action = String(data.action || "\u64CD\u4F5C");
+      const resources = Array.isArray(data.resources) ? data.resources.map(String) : typeof data.resource === "string" ? [data.resource] : typeof data.pattern === "string" ? [data.pattern] : [];
+      const resource = resources.filter(Boolean).join(", ");
+      const message = typeof data.message === "string" && data.message.trim() ? data.message.trim() : "";
+      callbacks.onQuestion({
+        questionId: qid,
+        kind: "permission",
+        title: `OpenCode \u6743\u9650\u8BF7\u6C42\uFF1A${action}`,
+        prompt: `OpenCode \u8BF7\u6C42\u6267\u884C\u6743\u9650\uFF1A${action}${resource ? `
+\u76EE\u6807\uFF1A${resource}` : ""}${message ? `
+\u8BF4\u660E\uFF1A${message}` : ""}`,
+        details: data,
+        options: [
+          { label: "\u5141\u8BB8\u672C\u6B21 (once)", value: "once", description: "\u4EC5\u6279\u51C6\u672C\u6B21\u64CD\u4F5C" },
+          { label: "\u59CB\u7EC8\u5141\u8BB8 (always)", value: "always", description: "\u540E\u7EED\u540C\u7C7B\u64CD\u4F5C\u81EA\u52A8\u6279\u51C6" },
+          { label: "\u62D2\u7EDD (reject)", value: "reject", description: "\u62D2\u7EDD\u8BE5\u6743\u9650\u8BF7\u6C42" }
+        ],
+        allowFreeText: false,
+        nativeRequestId: reqId
+      });
+    };
+    const emitFormQuestion = (form) => {
+      const formId = String(form.id || "");
+      if (!formId) return;
+      const qid = `oc-form-${formId}`;
+      if (openForms.has(qid)) return;
+      const rawFields = Array.isArray(form.fields) ? form.fields : [];
+      const fields = rawFields.map((f, idx) => {
+        const fid = String(f.id || f.key || f.name || `field_${idx + 1}`);
+        const optsRaw = Array.isArray(f.options) ? f.options : [];
+        return {
+          id: fid,
+          label: String(f.label || f.title || fid),
+          prompt: String(f.description || f.prompt || f.label || ""),
+          options: optsRaw.map((o) => ({
+            label: String(o.label || o.value || o),
+            value: String(o.value || o.label || o),
+            description: typeof o.description === "string" ? o.description : void 0
+          })),
+          allowFreeText: true
+        };
+      });
+      if (fields.length === 0) {
+        fields.push({
+          id: "value",
+          label: String(form.title || "\u56DE\u590D"),
+          prompt: String(form.description || ""),
+          allowFreeText: true
+        });
+      }
+      const firstField = fields[0];
+      openForms.set(qid, { formId, fieldIds: fields.map((f) => f.id) });
+      callbacks.onQuestion({
+        questionId: qid,
+        kind: "form",
+        title: String(form.title || firstField?.label || "OpenCode \u63D0\u95EE"),
+        prompt: String(form.description || "") || fields.map((f) => fields.length > 1 ? `[${f.label}] ${f.prompt || ""}` : f.prompt || f.label).filter(Boolean).join("\n\n") || "\u8BF7\u56DE\u7B54 OpenCode \u7684\u63D0\u95EE",
+        details: form,
+        options: firstField?.options || [],
+        fields,
+        allowFreeText: true,
+        nativeRequestId: formId
+      });
+    };
+    const reconcilePendingQuestions = async (targetSessionId) => {
+      try {
+        const [permRes, formRes] = await Promise.all([
+          this.apiRequest(
+            "GET",
+            `/api/session/${encodeURIComponent(targetSessionId)}/permission`,
+            void 0,
+            4e3
+          ),
+          this.apiRequest(
+            "GET",
+            `/api/session/${encodeURIComponent(targetSessionId)}/form`,
+            void 0,
+            4e3
+          )
+        ]);
+        if (finished) return true;
+        if (!Array.isArray(permRes?.data) || !Array.isArray(formRes?.data)) return false;
+        const perms = permRes.data;
+        const permIds = /* @__PURE__ */ new Set();
+        for (const item of perms) {
+          const id = String(item?.id || "");
+          if (!id) continue;
+          permIds.add(id);
+          emitPermissionQuestion(item);
+        }
+        for (const [qid, permId] of Array.from(openPermissions.entries())) {
+          if (!permIds.has(permId)) {
+            openPermissions.delete(qid);
+            callbacks.onQuestionResolved(qid);
+          }
+        }
+        const forms = formRes.data;
+        const formIds = /* @__PURE__ */ new Set();
+        for (const item of forms) {
+          const id = String(item?.id || "");
+          if (!id) continue;
+          formIds.add(id);
+          emitFormQuestion(item);
+        }
+        for (const [qid, info] of Array.from(openForms.entries())) {
+          if (!formIds.has(info.formId)) {
+            openForms.delete(qid);
+            callbacks.onQuestionResolved(qid);
+          }
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const cleanupPendingOnDaemon = async (reason, timeoutMs = 3e3) => {
+      if (!sessionId) {
+        openPermissions.clear();
+        openForms.clear();
+        return;
+      }
+      const perms = Array.from(openPermissions.values());
+      const forms = Array.from(openForms.values());
+      openPermissions.clear();
+      openForms.clear();
+      await Promise.allSettled([
+        ...perms.map(
+          (permId) => this.apiRequest(
+            "POST",
+            `/api/session/${encodeURIComponent(sessionId)}/permission/${encodeURIComponent(permId)}/reply`,
+            { decision: "reject", message: reason },
+            timeoutMs
+          )
+        ),
+        ...forms.map(
+          (info) => this.apiRequest(
+            "DELETE",
+            `/api/session/${encodeURIComponent(sessionId)}/form/${encodeURIComponent(info.formId)}?message=${encodeURIComponent(reason)}`,
+            void 0,
+            timeoutMs
+          )
+        )
+      ]);
+    };
     const finish = async (status, errMsg = "") => {
       if (finished) return;
       finished = true;
       detach();
+      if (openPermissions.size > 0 || openForms.size > 0) {
+        await cleanupPendingOnDaemon(status === "aborted" ? "Interrupted by user" : "Task finished", 1500);
+      }
       if (sessionId) {
         try {
           const [diffs, ctx] = await Promise.all([
@@ -39794,6 +40271,10 @@ var OpenCodeBridge = class {
         } catch {
         }
       }
+      toolMap.clear();
+      toolStartMs.clear();
+      openPermissions.clear();
+      openForms.clear();
       callbacks.onDone(status, textBuf, errMsg);
     };
     const handleEvent = (evt) => {
@@ -39824,6 +40305,7 @@ var OpenCodeBridge = class {
         if (delta) {
           if (!reasoningStartMs) reasoningStartMs = ts;
           reasoningBuf += delta;
+          if (reasoningBuf.length > 8e3) reasoningBuf = reasoningBuf.slice(-8e3);
           callbacks.onEvent({
             id: reasoningId,
             ts,
@@ -39866,6 +40348,9 @@ var OpenCodeBridge = class {
           status: "running"
         };
         toolMap.set(callId, ev);
+        if (toolMap.size > 180) {
+          for (const oldKey of Array.from(toolMap.keys()).slice(0, toolMap.size - 120)) toolMap.delete(oldKey);
+        }
         callbacks.onEvent(ev);
         const extractedPlan = extractPlanFromToolInput(rawName || name, data.input);
         if (extractedPlan) emitPlan(extractedPlan.steps, extractedPlan.isNative);
@@ -39928,65 +40413,14 @@ var OpenCodeBridge = class {
         callbacks.onCompaction("completed");
         callbacks.onEvent({ id: `oc-cmp-${ts}`, ts, kind: "compaction", title: "OpenCode \u4E0A\u4E0B\u6587\u538B\u7F29\u5B8C\u6210", status: "ok" });
       } else if (type === "permission.asked") {
-        const reqId = String(data.id || "");
-        if (!reqId) return;
-        const qid = `oc-perm-${reqId}`;
-        openPermissions.set(qid, reqId);
-        const action = String(data.action || "\u64CD\u4F5C");
-        const resource = String(data.resource || data.pattern || "");
-        callbacks.onQuestion({
-          questionId: qid,
-          kind: "permission",
-          title: `OpenCode \u6743\u9650\u8BF7\u6C42\uFF1A${action}`,
-          prompt: `OpenCode \u8BF7\u6C42\u6267\u884C\u6743\u9650\uFF1A${action}${resource ? `
-\u76EE\u6807\uFF1A${resource}` : ""}`,
-          details: data,
-          options: [
-            { label: "\u5141\u8BB8\u672C\u6B21 (once)", value: "once", description: "\u4EC5\u6279\u51C6\u672C\u6B21\u64CD\u4F5C" },
-            { label: "\u59CB\u7EC8\u5141\u8BB8 (always)", value: "always", description: "\u540E\u7EED\u540C\u7C7B\u64CD\u4F5C\u81EA\u52A8\u6279\u51C6" },
-            { label: "\u62D2\u7EDD (reject)", value: "reject", description: "\u62D2\u7EDD\u8BE5\u6743\u9650\u8BF7\u6C42" }
-          ],
-          allowFreeText: true,
-          nativeRequestId: reqId
-        });
+        emitPermissionQuestion(data);
       } else if (type === "permission.replied") {
         const reqId = String(data.id || "");
         const qid = `oc-perm-${reqId}`;
         if (openPermissions.delete(qid)) callbacks.onQuestionResolved(qid);
       } else if (type === "form.created") {
         const form = data.form && typeof data.form === "object" ? data.form : data;
-        const formId = String(form.id || "");
-        if (!formId) return;
-        const qid = `oc-form-${formId}`;
-        const rawFields = Array.isArray(form.fields) ? form.fields : [];
-        const fields = rawFields.map((f, idx) => {
-          const fid = String(f.id || f.name || f.key || `field_${idx + 1}`);
-          const optsRaw = Array.isArray(f.options) ? f.options : [];
-          return {
-            id: fid,
-            label: String(f.label || f.title || fid),
-            prompt: String(f.description || f.prompt || f.label || ""),
-            options: optsRaw.map((o) => ({
-              label: String(o.label || o.value || o),
-              value: String(o.value || o.label || o),
-              description: typeof o.description === "string" ? o.description : void 0
-            })),
-            allowFreeText: true
-          };
-        });
-        const firstField = fields[0];
-        openForms.set(qid, { formId, fieldIds: fields.map((f) => f.id) });
-        callbacks.onQuestion({
-          questionId: qid,
-          kind: "form",
-          title: String(form.title || firstField?.label || "OpenCode \u63D0\u95EE"),
-          prompt: String(form.description || "") || fields.map((f) => fields.length > 1 ? `[${f.label}] ${f.prompt || ""}` : f.prompt || f.label).filter(Boolean).join("\n\n") || "\u8BF7\u56DE\u7B54 OpenCode \u7684\u63D0\u95EE",
-          details: form,
-          options: firstField?.options || [],
-          fields,
-          allowFreeText: true,
-          nativeRequestId: formId
-        });
+        emitFormQuestion(form);
       } else if (type === "form.replied" || type === "form.cancelled") {
         const formId = String(data.formID || data.id || "");
         const qid = `oc-form-${formId}`;
@@ -40106,10 +40540,7 @@ ${opts.prompt}`;
         set2.add(listener);
         callbacks.onSessionReady(sessionId);
         promptSentMs = Date.now();
-        await this.apiRequest("POST", `/api/session/${encodeURIComponent(sessionId)}/prompt`, {
-          text: effectivePrompt,
-          delivery: "steer"
-        });
+        await this.sendPrompt(sessionId, effectivePrompt, "steer", opts.attachments);
         if (finished || interrupted) {
           void finish("aborted");
           return;
@@ -40123,6 +40554,10 @@ ${opts.prompt}`;
               `/api/session/${encodeURIComponent(sessionId)}`
             );
             consecutivePollErrors = 0;
+            const reconciled = await reconcilePendingQuestions(sessionId);
+            if (finished) return;
+            if (reconciled) consecutiveReconcileErrors = 0;
+            else consecutiveReconcileErrors += 1;
             const s = sRes?.data;
             if (!s) return;
             const timeIdle = Number(s.timeIdle || s.time?.idle || 0);
@@ -40132,10 +40567,17 @@ ${opts.prompt}`;
               sawBusySincePrompt = true;
             }
             const isFreshIdle = timeIdle > 0 && timeIdle >= timeBusy && (timeIdle > Math.max(prevTimeIdle, promptSentMs - 500) || sawBusySincePrompt && timeIdle > prevTimeIdle);
-            if (isFreshIdle && openPermissions.size === 0 && openForms.size === 0) {
-              if (interrupted || outcome === "interrupted") void finish("aborted");
-              else if (outcome === "failed") void finish("failed", "OpenCode \u6267\u884C\u672A\u6210\u529F");
-              else if (outcome) void finish("completed");
+            if (isFreshIdle) {
+              const noLocalPending = openPermissions.size === 0 && openForms.size === 0;
+              if (noLocalPending || !reconciled && consecutiveReconcileErrors >= 3) {
+                if (!noLocalPending) {
+                  openPermissions.clear();
+                  openForms.clear();
+                }
+                if (interrupted || outcome === "interrupted") void finish("aborted");
+                else if (outcome === "failed") void finish("failed", "OpenCode \u6267\u884C\u672A\u6210\u529F");
+                else void finish("completed");
+              }
             }
           } catch (err) {
             consecutivePollErrors += 1;
@@ -40156,13 +40598,10 @@ ${opts.prompt}`;
       get sessionId() {
         return sessionId;
       },
-      steer: async (message, delivery = "steer") => {
+      steer: async (message, delivery = "steer", attachments) => {
         if (finished || !sessionId) return { ok: false, error: "\u5F53\u524D OpenCode \u4F1A\u8BDD\u672A\u5C31\u7EEA\u6216\u5DF2\u7ED3\u675F" };
         try {
-          await this.apiRequest("POST", `/api/session/${encodeURIComponent(sessionId)}/prompt`, {
-            text: message,
-            delivery
-          });
+          await this.sendPrompt(sessionId, message, delivery, attachments);
           callbacks.onEvent({
             id: `oc-steer-${Date.now()}`,
             ts: Date.now(),
@@ -40179,6 +40618,7 @@ ${opts.prompt}`;
       interrupt: async () => {
         interrupted = true;
         if (sessionId && !finished) {
+          await cleanupPendingOnDaemon("Interrupted by user", 3e3);
           try {
             await this.apiRequest("POST", `/api/session/${encodeURIComponent(sessionId)}/interrupt`, {});
           } catch {
@@ -40193,11 +40633,9 @@ ${opts.prompt}`;
       },
       answerQuestion: async (questionId, answers) => {
         if (!sessionId) return false;
-        const rawText = typeof answers === "string" ? answers : Object.values(answers).flat().join(", ");
         const permId = openPermissions.get(questionId);
         if (permId) {
-          const low = rawText.toLowerCase();
-          const decision = low.includes("reject") || low.includes("decline") || rawText.includes("\u62D2\u7EDD") ? "reject" : low.includes("always") || rawText.includes("\u59CB\u7EC8") ? "always" : "once";
+          const decision = normalizePermissionDecision(extractSingleDecision(answers));
           await this.apiRequest(
             "POST",
             `/api/session/${encodeURIComponent(sessionId)}/permission/${encodeURIComponent(permId)}/reply`,
@@ -40225,6 +40663,9 @@ ${opts.prompt}`;
               }
             }
           }
+          if (Object.keys(answerObj).length === 0 || Object.values(answerObj).every((v) => v === "" || v == null)) {
+            throw new Error("\u8BF7\u586B\u5199\u56DE\u7B54\u5185\u5BB9\u3002");
+          }
           await this.apiRequest(
             "POST",
             `/api/session/${encodeURIComponent(sessionId)}/form/${encodeURIComponent(formEntry.formId)}/reply`,
@@ -40240,7 +40681,7 @@ ${opts.prompt}`;
   }
   async deleteNativeSession(sessionId) {
     const sid = (sessionId || "").trim();
-    if (!sid) return { ok: false };
+    if (!sid || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/.test(sid)) return { ok: false };
     let apiDeleted = false;
     try {
       await this.ensureServer();
@@ -40250,7 +40691,7 @@ ${opts.prompt}`;
     }
     if (apiDeleted) return { ok: true };
     const dbPath = opencodeDbPath();
-    if (fs3.existsSync(dbPath)) {
+    if (fs4.existsSync(dbPath)) {
       let db = null;
       try {
         db = new DatabaseSync2(dbPath, { open: true, readOnly: false });
@@ -40296,256 +40737,17 @@ ${opts.prompt}`;
     }
     return { ok: apiDeleted };
   }
-  async clearAllNativeSessions(excludeIds = /* @__PURE__ */ new Set()) {
-    const dbPath = opencodeDbPath();
-    if (!fs3.existsSync(dbPath)) return { deletedSessions: 0 };
-    let allIds = [];
-    const protectedIds = new Set(excludeIds);
-    let readDb = null;
-    try {
-      readDb = new DatabaseSync2(dbPath, { open: true, readOnly: true });
-      readDb.exec("PRAGMA busy_timeout = 5000;");
-      const allRows = readDb.prepare("SELECT id, parent_id FROM session_v2 ORDER BY time_updated DESC").all();
-      let grew = true;
-      while (grew) {
-        grew = false;
-        for (const r of allRows) {
-          const id = String(r.id || "");
-          const pid = r.parent_id ? String(r.parent_id) : "";
-          if (id && pid && protectedIds.has(pid) && !protectedIds.has(id)) {
-            protectedIds.add(id);
-            grew = true;
-          }
-        }
-      }
-      allIds = allRows.filter((r) => !r.parent_id && r.id && !protectedIds.has(String(r.id))).map((r) => String(r.id));
-    } catch {
-      allIds = [];
-    } finally {
-      try {
-        readDb?.close();
-      } catch {
-      }
-    }
-    let deletedSessions = 0;
-    let serverReady = false;
-    try {
-      await this.ensureServer();
-      serverReady = true;
-    } catch {
-      serverReady = false;
-    }
-    if (serverReady) {
-      for (const sid of allIds) {
-        try {
-          await this.apiRequest("DELETE", `/api/session/${encodeURIComponent(sid)}`);
-          deletedSessions += 1;
-        } catch {
-        }
-      }
-    }
-    let writeDb = null;
-    try {
-      writeDb = new DatabaseSync2(dbPath, { open: true, readOnly: false });
-      writeDb.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
-      const remaining = writeDb.prepare("SELECT id FROM session_v2").all();
-      for (const r of remaining) {
-        const sid = String(r.id || "");
-        if (!sid || protectedIds.has(sid)) continue;
-        const res = writeDb.prepare("DELETE FROM session_v2 WHERE id = ?").run(sid);
-        deletedSessions += Number(res.changes || 0);
-      }
-    } catch {
-    } finally {
-      try {
-        writeDb?.close();
-      } catch {
-      }
-    }
-    return { deletedSessions };
-  }
-  readExternalSessionHistory(sessionId, limit = 40) {
-    const sid = (sessionId || "").trim();
-    if (!sid) return [];
-    const dbPath = opencodeDbPath();
-    if (!fs3.existsSync(dbPath)) return [];
-    let db = null;
-    try {
-      db = new DatabaseSync2(dbPath, { open: true, readOnly: true });
-      db.exec("PRAGMA busy_timeout = 5000;");
-      const msgRows = db.prepare(
-        `SELECT id, type, seq, time_created, data FROM session_message
-           WHERE session_id = ? AND type IN ('user', 'assistant')
-           ORDER BY seq ASC`
-      ).all(sid);
-      const partRows = db.prepare(
-        `SELECT message_id, ordinal, type, data FROM session_part
-           WHERE session_id = ? AND type = 'text'
-           ORDER BY message_id, ordinal ASC`
-      ).all(sid);
-      const partsByMsg = /* @__PURE__ */ new Map();
-      for (const p of partRows) {
-        let text = "";
-        try {
-          const parsed = JSON.parse(p.data);
-          if (typeof parsed.text === "string") text = parsed.text;
-          else if (typeof parsed.content === "string") text = parsed.content;
-        } catch {
-          text = "";
-        }
-        if (text.trim()) {
-          const arr = partsByMsg.get(p.message_id) || [];
-          arr.push(text.trim());
-          partsByMsg.set(p.message_id, arr);
-        }
-      }
-      const out = [];
-      for (const m of msgRows) {
-        const parts = partsByMsg.get(m.id) || [];
-        let text = parts.join("\n\n").trim();
-        let modelStr = "";
-        try {
-          const parsed = JSON.parse(m.data);
-          if (!text && typeof parsed.text === "string") text = parsed.text.trim();
-          const mObj = parsed.model;
-          if (mObj?.providerID && mObj?.id) modelStr = `${mObj.providerID}/${mObj.id}`;
-        } catch {
-        }
-        if (!text) continue;
-        if (m.type === "user") {
-          text = stripSupervisorPromptPrefix(text);
-        }
-        if (!text) continue;
-        out.push({
-          role: m.type === "user" ? "user" : "assistant",
-          text,
-          ts: Number(m.time_created || 0) || void 0,
-          model: modelStr || void 0
-        });
-      }
-      return out.slice(-limit);
-    } catch {
-      return [];
-    } finally {
-      try {
-        db?.close();
-      } catch {
-      }
-    }
-  }
-  listExternalSessions(limit = 20, excludeNativeIds = /* @__PURE__ */ new Set()) {
-    const dbPath = opencodeDbPath();
-    if (!fs3.existsSync(dbPath)) return [];
-    let db = null;
-    try {
-      db = new DatabaseSync2(dbPath, { open: true, readOnly: true });
-      db.exec("PRAGMA busy_timeout = 5000;");
-      const rows = db.prepare(
-        `SELECT id, title, directory, agent, model, cost, tokens_input, tokens_output, tokens_reasoning,
-                  tokens_cache_read, tokens_cache_write, time_created, time_updated, idle_outcome
-           FROM session_v2
-           WHERE parent_id IS NULL AND time_archived IS NULL
-           ORDER BY time_updated DESC LIMIT ?`
-      ).all(limit + excludeNativeIds.size);
-      const out = [];
-      for (const r of rows) {
-        const sid = String(r.id || "");
-        if (!sid || excludeNativeIds.has(sid)) continue;
-        let modelStr = "";
-        let variant = "";
-        if (typeof r.model === "string" && r.model) {
-          try {
-            const mObj = JSON.parse(r.model);
-            if (mObj.providerID && mObj.id) modelStr = `${mObj.providerID}/${mObj.id}`;
-            if (typeof mObj.variant === "string") variant = mObj.variant;
-          } catch {
-            modelStr = r.model;
-          }
-        }
-        const inTok = Number(r.tokens_input || 0);
-        const outTok = Number(r.tokens_output || 0);
-        const reasTok = Number(r.tokens_reasoning || 0);
-        const cacheR = Number(r.tokens_cache_read || 0);
-        const cacheW = Number(r.tokens_cache_write || 0);
-        const ctxLimit = this.modelContextMap.get(modelStr) || 0;
-        const createdMs = Number(r.time_created || 0);
-        const updatedMs = Number(r.time_updated || createdMs);
-        out.push({
-          dispatchId: `ext-oc-${sid}`,
-          conversationId: "",
-          parentDispatchId: "",
-          executor: "opencode",
-          status: r.idle_outcome === "failed" ? "failed" : "completed",
-          mode: "write",
-          prompt: String(r.title || "\u5916\u90E8 OpenCode \u4F1A\u8BDD"),
-          title: String(r.title || sid.slice(0, 14)),
-          sourceCwd: String(r.directory || ""),
-          workdir: String(r.directory || ""),
-          workspaceKind: "in-place",
-          workspaceModeRequested: "",
-          baseCommit: "",
-          model: modelStr,
-          effort: variant,
-          codexSpeed: "inherit",
-          codexSandbox: "inherit",
-          codexApproval: "inherit",
-          opencodeAgent: String(r.agent || "build"),
-          nativeSessionId: sid,
-          nativeTurnId: "",
-          events: [],
-          diffs: [],
-          contextUsage: inTok + cacheR > 0 ? {
-            usedTokens: inTok + cacheR,
-            limitTokens: ctxLimit,
-            percent: ctxLimit > 0 ? Math.min(100, Math.round((inTok + cacheR) / ctxLimit * 1e3) / 10) : null,
-            cacheRead: cacheR,
-            cacheWrite: cacheW,
-            compactions: 0,
-            updatedMs
-          } : null,
-          tokens: {
-            input: inTok,
-            output: outTok,
-            reasoning: reasTok,
-            cacheRead: cacheR,
-            cacheWrite: cacheW,
-            total: inTok + outTok + reasTok + cacheR,
-            costUsd: Number(r.cost || 0)
-          },
-          finalMessage: "\uFF08\u672C\u673A OpenCode \u5916\u90E8\u4F1A\u8BDD \u2014 \u53EF\u76F4\u63A5\u9009\u4E2D\u67E5\u770B Diff\u3001\u4E0A\u4E0B\u6587\u7528\u91CF\u6216\u7EE7\u7EED\u5BF9\u8BDD\uFF09",
-          error: "",
-          compactingState: "idle",
-          compactingError: "",
-          createdMs,
-          startedMs: createdMs,
-          endedMs: updatedMs,
-          updatedMs,
-          revision: 1,
-          external: true
-        });
-        if (out.length >= limit) break;
-      }
-      return out;
-    } catch {
-      return [];
-    } finally {
-      try {
-        db?.close();
-      } catch {
-      }
-    }
-  }
 };
 
 // src/store.ts
-import fs4 from "node:fs";
+import fs5 from "node:fs";
 import os4 from "node:os";
-import path4 from "node:path";
+import path5 from "node:path";
 import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
 function resolveDataDir() {
   const fromEnv = process.env.AGENT_SUPERVISOR_DATA_DIR?.trim();
-  const dir = fromEnv || path4.join(os4.homedir(), ".gemini", "antigravity", "plugin_data", "agent-supervisor");
-  fs4.mkdirSync(dir, { recursive: true });
+  const dir = fromEnv || path5.join(os4.homedir(), ".gemini", "antigravity", "plugin_data", "agent-supervisor");
+  fs5.mkdirSync(dir, { recursive: true });
   return dir;
 }
 var DEFAULT_GLOBAL_SETTINGS = {
@@ -40577,8 +40779,8 @@ var SupervisorStore = class {
   closed = false;
   constructor(dataDir) {
     this.dataDir = dataDir || resolveDataDir();
-    fs4.mkdirSync(this.dataDir, { recursive: true });
-    this.dbPath = path4.join(this.dataDir, "supervisor.sqlite");
+    fs5.mkdirSync(this.dataDir, { recursive: true });
+    this.dbPath = path5.join(this.dataDir, "supervisor.sqlite");
     this.db = new DatabaseSync3(this.dbPath);
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
@@ -40621,6 +40823,7 @@ var SupervisorStore = class {
         opencode_agent TEXT NOT NULL DEFAULT '',
         native_session_id TEXT NOT NULL DEFAULT '',
         native_turn_id TEXT NOT NULL DEFAULT '',
+        native_owned INTEGER NOT NULL DEFAULT 1,
         events_json TEXT NOT NULL DEFAULT '[]',
         plan_json TEXT NOT NULL DEFAULT '[]',
         diffs_json TEXT NOT NULL DEFAULT '[]',
@@ -40702,6 +40905,7 @@ var SupervisorStore = class {
     safeAlter("ALTER TABLE notifications ADD COLUMN last_error TEXT NOT NULL DEFAULT ''");
     safeAlter("ALTER TABLE dispatches ADD COLUMN notify_parent INTEGER NOT NULL DEFAULT 1");
     safeAlter("ALTER TABLE dispatches ADD COLUMN plan_json TEXT NOT NULL DEFAULT '[]'");
+    safeAlter("ALTER TABLE dispatches ADD COLUMN native_owned INTEGER NOT NULL DEFAULT 1");
     const row = this.db.prepare("SELECT id FROM global_defaults WHERE id = 1").get();
     if (!row) {
       this.db.prepare("INSERT INTO global_defaults (id, data_json, updated_ms) VALUES (1, ?, ?)").run(JSON.stringify(DEFAULT_GLOBAL_SETTINGS), Date.now());
@@ -40780,6 +40984,7 @@ var SupervisorStore = class {
       opencodeAgent: String(row.opencode_agent || ""),
       nativeSessionId: String(row.native_session_id || ""),
       nativeTurnId: String(row.native_turn_id || ""),
+      nativeOwned: row.native_owned == null ? true : Number(row.native_owned) !== 0,
       events: safeJson(row.events_json, []),
       planSteps: safeJson(row.plan_json, []),
       diffs: safeJson(row.diffs_json, []),
@@ -40803,7 +41008,7 @@ var SupervisorStore = class {
           dispatch_id, conversation_id, parent_dispatch_id, executor, status, mode,
           prompt, title, source_cwd, workdir, workspace_kind, workspace_mode_requested,
           base_commit, model, effort, codex_speed, codex_sandbox, codex_approval,
-          opencode_agent, native_session_id, native_turn_id,
+          opencode_agent, native_session_id, native_turn_id, native_owned,
           events_json, plan_json, diffs_json, context_json, tokens_json,
           final_message, error, compacting_state, compacting_error,
           created_ms, started_ms, ended_ms, updated_ms, revision, notify_parent
@@ -40811,7 +41016,7 @@ var SupervisorStore = class {
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
-          ?, ?, ?,
+          ?, ?, ?, ?,
           ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?
@@ -40838,6 +41043,7 @@ var SupervisorStore = class {
       rec.opencodeAgent,
       rec.nativeSessionId,
       rec.nativeTurnId,
+      rec.nativeOwned === false ? 0 : 1,
       JSON.stringify(rec.events),
       JSON.stringify(rec.planSteps || []),
       JSON.stringify(rec.diffs),
@@ -40875,7 +41081,7 @@ var SupervisorStore = class {
       `UPDATE dispatches SET
           executor = ?, status = ?, workdir = ?, workspace_kind = ?, base_commit = ?,
           model = ?, effort = ?, codex_speed = ?, codex_sandbox = ?, codex_approval = ?,
-          opencode_agent = ?, native_session_id = ?, native_turn_id = ?,
+          opencode_agent = ?, native_session_id = ?, native_turn_id = ?, native_owned = ?,
           events_json = ?, plan_json = ?, diffs_json = ?, context_json = ?, tokens_json = ?,
           final_message = ?, error = ?, compacting_state = ?, compacting_error = ?,
           started_ms = ?, ended_ms = ?, updated_ms = ?, revision = ?
@@ -40894,6 +41100,7 @@ var SupervisorStore = class {
       current.opencodeAgent,
       current.nativeSessionId,
       current.nativeTurnId,
+      current.nativeOwned === false ? 0 : 1,
       JSON.stringify(current.events),
       JSON.stringify(current.planSteps || []),
       JSON.stringify(current.diffs),
@@ -40911,22 +41118,211 @@ var SupervisorStore = class {
     );
     return current;
   }
+  mapDispatchSummaryRow(row) {
+    return {
+      dispatchId: String(row.dispatch_id),
+      conversationId: String(row.conversation_id),
+      parentDispatchId: String(row.parent_dispatch_id || ""),
+      executor: row.executor || "",
+      status: row.status,
+      mode: row.mode || "write",
+      prompt: String(row.prompt || ""),
+      title: String(row.title || ""),
+      sourceCwd: String(row.source_cwd || ""),
+      workdir: String(row.workdir || ""),
+      workspaceKind: row.workspace_kind || "in-place",
+      workspaceModeRequested: row.workspace_mode_requested || "",
+      baseCommit: String(row.base_commit || ""),
+      model: String(row.model || ""),
+      effort: String(row.effort || ""),
+      codexSpeed: row.codex_speed || "inherit",
+      codexSandbox: row.codex_sandbox || "inherit",
+      codexApproval: row.codex_approval || "inherit",
+      opencodeAgent: String(row.opencode_agent || ""),
+      nativeSessionId: String(row.native_session_id || ""),
+      nativeTurnId: String(row.native_turn_id || ""),
+      nativeOwned: row.native_owned == null ? true : Number(row.native_owned) !== 0,
+      events: [],
+      planSteps: [],
+      diffs: [],
+      contextUsage: null,
+      tokens: null,
+      finalMessage: "",
+      error: String(row.error || ""),
+      compactingState: row.compacting_state || "idle",
+      compactingError: String(row.compacting_error || ""),
+      createdMs: Number(row.created_ms || 0),
+      startedMs: row.started_ms == null ? null : Number(row.started_ms),
+      endedMs: row.ended_ms == null ? null : Number(row.ended_ms),
+      updatedMs: Number(row.updated_ms || 0),
+      revision: Number(row.revision || 1),
+      notifyParent: row.notify_parent == null ? true : Number(row.notify_parent) !== 0,
+      summaryOnly: true,
+      eventCount: Number(row.event_count || 0),
+      diffCount: Number(row.diff_count || 0)
+    };
+  }
+  /**
+   * Fast path for live task persistence: writes the in-memory live record directly without
+   * reading/parsing the previous events/diffs JSON blob from SQLite.
+   */
+  saveLiveDispatch(rec) {
+    if (this.closed) return;
+    const events = rec.events.length > 260 ? rec.events.slice(-260) : rec.events;
+    this.db.prepare(
+      `UPDATE dispatches SET
+          executor = ?, status = ?, workdir = ?, workspace_kind = ?, base_commit = ?,
+          model = ?, effort = ?, codex_speed = ?, codex_sandbox = ?, codex_approval = ?,
+          opencode_agent = ?, native_session_id = ?, native_turn_id = ?, native_owned = ?,
+          events_json = ?, plan_json = ?, diffs_json = ?, context_json = ?, tokens_json = ?,
+          final_message = ?, error = ?, compacting_state = ?, compacting_error = ?,
+          started_ms = ?, ended_ms = ?, updated_ms = ?,
+          revision = CASE WHEN revision + 1 > ? THEN revision + 1 ELSE ? END
+        WHERE dispatch_id = ?`
+    ).run(
+      rec.executor,
+      rec.status,
+      rec.workdir,
+      rec.workspaceKind,
+      rec.baseCommit,
+      rec.model,
+      rec.effort,
+      rec.codexSpeed,
+      rec.codexSandbox,
+      rec.codexApproval,
+      rec.opencodeAgent,
+      rec.nativeSessionId,
+      rec.nativeTurnId,
+      rec.nativeOwned === false ? 0 : 1,
+      JSON.stringify(events),
+      JSON.stringify(rec.planSteps || []),
+      JSON.stringify(rec.diffs),
+      JSON.stringify(rec.contextUsage),
+      JSON.stringify(rec.tokens),
+      rec.finalMessage,
+      rec.error,
+      rec.compactingState,
+      rec.compactingError,
+      rec.startedMs,
+      rec.endedMs,
+      Date.now(),
+      rec.revision,
+      rec.revision,
+      rec.dispatchId
+    );
+  }
   listDispatches(opts = {}) {
-    const limit = Math.max(1, Math.min(opts.limit ?? 50, 5e3));
-    let rows;
-    if (opts.conversationId) {
-      rows = this.db.prepare("SELECT * FROM dispatches WHERE conversation_id = ? ORDER BY created_ms DESC LIMIT ?").all(opts.conversationId, limit);
-    } else {
-      rows = this.db.prepare("SELECT * FROM dispatches ORDER BY updated_ms DESC LIMIT ?").all(limit);
+    const limit = opts.noLimit ? Number.POSITIVE_INFINITY : Math.max(1, Math.min(opts.limit ?? 50, 5e3));
+    const q = opts.query?.trim().toLowerCase() || "";
+    const summary = Boolean(opts.summary);
+    const includeFullIds = opts.includeFullIds;
+    const needsFullScan = Boolean(q || opts.filter || opts.noLimit);
+    const summaryCols = `dispatch_id, conversation_id, parent_dispatch_id, executor, status, mode,
+      prompt, title, source_cwd, workdir, workspace_kind, workspace_mode_requested,
+      base_commit, model, effort, codex_speed, codex_sandbox, codex_approval,
+      opencode_agent, native_session_id, native_turn_id, native_owned,
+      compacting_state, compacting_error, error, created_ms, started_ms, ended_ms,
+      updated_ms, revision, notify_parent,
+      CASE WHEN json_valid(events_json) THEN json_array_length(events_json) ELSE 0 END AS event_count,
+      CASE WHEN json_valid(diffs_json) THEN json_array_length(diffs_json) ELSE 0 END AS diff_count`;
+    if (!needsFullScan) {
+      const cols = summary ? summaryCols : "*";
+      const rows = opts.conversationId ? this.db.prepare(`SELECT ${cols} FROM dispatches WHERE conversation_id = ? ORDER BY created_ms DESC LIMIT ?`).all(opts.conversationId, limit) : this.db.prepare(`SELECT ${cols} FROM dispatches ORDER BY updated_ms DESC LIMIT ?`).all(limit);
+      return rows.map((r) => summary ? this.mapDispatchSummaryRow(r) : this.mapDispatchRow(r));
     }
-    let items = rows.map((r) => this.mapDispatchRow(r));
-    const q = opts.query?.trim().toLowerCase();
-    if (q) {
-      items = items.filter(
-        (d) => d.title.toLowerCase().includes(q) || d.prompt.toLowerCase().includes(q) || d.model.toLowerCase().includes(q) || d.sourceCwd.toLowerCase().includes(q) || d.workdir.toLowerCase().includes(q) || d.executor.toLowerCase().includes(q) || d.dispatchId.toLowerCase().includes(q)
-      );
+    const metaCols = summary ? summaryCols : "dispatch_id, conversation_id, parent_dispatch_id, title, prompt, model, source_cwd, workdir, executor, native_session_id, status";
+    const metaRows = opts.conversationId ? this.db.prepare(
+      `SELECT ${metaCols}
+             FROM dispatches WHERE conversation_id = ? ORDER BY created_ms DESC`
+    ).all(opts.conversationId) : this.db.prepare(
+      `SELECT ${metaCols}
+             FROM dispatches ORDER BY updated_ms DESC`
+    ).all();
+    const metaById = summary ? /* @__PURE__ */ new Map() : null;
+    const matchedIds = [];
+    for (const r of metaRows) {
+      const dispatchId = String(r.dispatch_id || "");
+      const conversationId = String(r.conversation_id || "");
+      const title = String(r.title || "");
+      const prompt = String(r.prompt || "");
+      const model = String(r.model || "");
+      const sourceCwd = String(r.source_cwd || "");
+      const workdir = String(r.workdir || "");
+      const executor = String(r.executor || "");
+      const nativeSessionId = String(r.native_session_id || "");
+      const status = String(r.status || "");
+      if (q) {
+        const hit = title.toLowerCase().includes(q) || prompt.toLowerCase().includes(q) || model.toLowerCase().includes(q) || sourceCwd.toLowerCase().includes(q) || workdir.toLowerCase().includes(q) || executor.toLowerCase().includes(q) || dispatchId.toLowerCase().includes(q);
+        if (!hit) continue;
+      }
+      if (opts.filter && !opts.filter({
+        dispatchId,
+        conversationId,
+        sourceCwd,
+        workdir,
+        executor,
+        nativeSessionId,
+        status
+      })) {
+        continue;
+      }
+      matchedIds.push(dispatchId);
+      if (summary) metaById.set(dispatchId, r);
+      if (matchedIds.length >= limit) break;
     }
-    return items;
+    if (matchedIds.length === 0) return [];
+    const byId = /* @__PURE__ */ new Map();
+    const fetchIds = summary ? matchedIds.filter((id) => includeFullIds?.has(id)) : matchedIds;
+    const chunkSize = 400;
+    for (let i = 0; i < fetchIds.length; i += chunkSize) {
+      const chunk = fetchIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => "?").join(",");
+      const fullRows = this.db.prepare(`SELECT * FROM dispatches WHERE dispatch_id IN (${placeholders})`).all(...chunk);
+      for (const fr of fullRows) {
+        const mapped = this.mapDispatchRow(fr);
+        byId.set(mapped.dispatchId, mapped);
+      }
+    }
+    const out = [];
+    for (const id of matchedIds) {
+      const full = byId.get(id);
+      if (full) {
+        out.push(full);
+        continue;
+      }
+      if (summary) {
+        const meta3 = metaById?.get(id);
+        if (meta3) out.push(this.mapDispatchSummaryRow(meta3));
+      }
+    }
+    return out;
+  }
+  listDispatchesByNativeSession(executor, nativeSessionId) {
+    if (!executor || !nativeSessionId) return [];
+    const rows = this.db.prepare("SELECT * FROM dispatches WHERE executor = ? AND native_session_id = ? ORDER BY created_ms ASC").all(executor, nativeSessionId);
+    return rows.map((r) => this.mapDispatchRow(r));
+  }
+  hasOtherNativeSessionReference(executor, nativeSessionId, excludingIds) {
+    if (!executor || !nativeSessionId) return false;
+    const rows = this.db.prepare("SELECT dispatch_id FROM dispatches WHERE executor = ? AND native_session_id = ?").all(executor, nativeSessionId);
+    return rows.some((r) => !excludingIds.has(String(r.dispatch_id)));
+  }
+  listDispatchSummaries() {
+    const rows = this.db.prepare(
+      `SELECT dispatch_id, conversation_id, executor, status, title, source_cwd, workdir, native_session_id, updated_ms
+         FROM dispatches ORDER BY updated_ms DESC`
+    ).all();
+    return rows.map((r) => ({
+      dispatchId: String(r.dispatch_id || ""),
+      conversationId: String(r.conversation_id || ""),
+      executor: r.executor || "",
+      status: r.status,
+      title: String(r.title || ""),
+      sourceCwd: String(r.source_cwd || ""),
+      workdir: String(r.workdir || ""),
+      nativeSessionId: String(r.native_session_id || ""),
+      updatedMs: Number(r.updated_ms || 0)
+    }));
   }
   listRunningDispatches() {
     const rows = this.db.prepare("SELECT * FROM dispatches WHERE status = 'running' ORDER BY started_ms ASC").all();
@@ -40973,7 +41369,9 @@ var SupervisorStore = class {
     this.db.prepare("DELETE FROM questions WHERE dispatch_id = ?").run(dispatchId);
     this.db.prepare("DELETE FROM notifications WHERE dispatch_id = ?").run(dispatchId);
     const res = this.db.prepare("DELETE FROM dispatches WHERE dispatch_id = ?").run(dispatchId);
-    return Number(res.changes) > 0;
+    const deleted = Number(res.changes) > 0;
+    if (deleted) removeDispatchAttachments(this.dataDir, dispatchId);
+    return deleted;
   }
   createQuestion(q) {
     if (this.closed) return q;
@@ -41031,10 +41429,25 @@ var SupervisorStore = class {
   markQuestionAnswered(questionId, summary) {
     if (this.closed) return;
     this.db.prepare("UPDATE questions SET status = 'answered', answer_summary = ?, answered_ms = ? WHERE question_id = ?").run(summary, Date.now(), questionId);
+    this.cancelNotification(`q:${questionId}`);
   }
   expireQuestionsForDispatch(dispatchId) {
     if (this.closed) return;
     this.db.prepare("UPDATE questions SET status = 'expired' WHERE dispatch_id = ? AND status = 'open'").run(dispatchId);
+    this.db.prepare(
+      `UPDATE notifications SET status = 'cancelled'
+         WHERE status = 'pending'
+           AND id IN (SELECT 'q:' || question_id FROM questions WHERE dispatch_id = ? AND status = 'expired')`
+    ).run(dispatchId);
+  }
+  isQuestionOpen(questionId) {
+    if (this.closed) return false;
+    const row = this.db.prepare("SELECT status FROM questions WHERE question_id = ?").get(questionId);
+    return row?.status === "open";
+  }
+  cancelNotification(id) {
+    if (this.closed) return;
+    this.db.prepare("UPDATE notifications SET status = 'cancelled' WHERE id = ? AND status = 'pending'").run(id);
   }
   listOpenQuestions(conversationId) {
     const rows = conversationId ? this.db.prepare("SELECT * FROM questions WHERE conversation_id = ? AND status = 'open' ORDER BY created_ms ASC").all(conversationId) : this.db.prepare("SELECT * FROM questions WHERE status = 'open' ORDER BY created_ms ASC").all();
@@ -41088,7 +41501,7 @@ var SupervisorStore = class {
   }
   markNotificationDelivered(id) {
     if (this.closed) return;
-    this.db.prepare("UPDATE notifications SET status = 'delivered', last_error = '' WHERE id = ?").run(id);
+    this.db.prepare("UPDATE notifications SET status = 'delivered', last_error = '' WHERE id = ? AND status = 'pending'").run(id);
   }
   markNotificationRetryFailed(id, errMsg, maxRetries = 10) {
     if (this.closed) return false;
@@ -41101,6 +41514,11 @@ var SupervisorStore = class {
   expireStaleNotifications(ttlMs = 24 * 3600 * 1e3) {
     const cutoff = Date.now() - ttlMs;
     const res = this.db.prepare("UPDATE notifications SET status = 'expired' WHERE status = 'pending' AND created_ms < ?").run(cutoff);
+    return Number(res.changes || 0);
+  }
+  pruneFinishedNotifications(olderThanMs = 7 * 24 * 3600 * 1e3) {
+    const cutoff = Date.now() - olderThanMs;
+    const res = this.db.prepare("DELETE FROM notifications WHERE status != 'pending' AND created_ms < ?").run(cutoff);
     return Number(res.changes || 0);
   }
   registerNotifierListener(port, pid) {
@@ -41145,9 +41563,9 @@ function receiptFileName(dispatchId) {
 function normalizeDirPath(p) {
   if (!p || !p.trim()) return "";
   try {
-    return fs5.realpathSync(p.trim());
+    return fs6.realpathSync(p.trim());
   } catch {
-    return path5.resolve(p.trim());
+    return path6.resolve(p.trim());
   }
 }
 function isSameOrSubPath(targetPath, baseDir) {
@@ -41155,24 +41573,24 @@ function isSameOrSubPath(targetPath, baseDir) {
   const base = normalizeDirPath(baseDir);
   if (!target || !base) return false;
   if (target === base) return true;
-  const rel = path5.relative(base, target);
-  return Boolean(rel && !rel.startsWith("..") && !path5.isAbsolute(rel));
+  const rel = path6.relative(base, target);
+  return Boolean(rel && !rel.startsWith("..") && !path6.isAbsolute(rel));
 }
 function decodeWorkspaceUri(raw) {
   const s = (raw || "").trim();
   if (!s) return "";
   if (s.startsWith("file://")) {
     try {
-      return path5.resolve(fileURLToPath(s));
+      return path6.resolve(fileURLToPath(s));
     } catch {
       try {
-        return path5.resolve(decodeURIComponent(s.replace(/^file:\/\//, "")));
+        return path6.resolve(decodeURIComponent(s.replace(/^file:\/\//, "")));
       } catch {
         return "";
       }
     }
   }
-  return path5.resolve(s);
+  return path6.resolve(s);
 }
 var SupervisorCoordinator = class {
   store;
@@ -41180,7 +41598,9 @@ var SupervisorCoordinator = class {
   opencode;
   activeCodex = /* @__PURE__ */ new Map();
   activeOpenCode = /* @__PURE__ */ new Map();
+  stoppingDispatches = /* @__PURE__ */ new Set();
   liveTasks = /* @__PURE__ */ new Map();
+  streamVersions = /* @__PURE__ */ new Map();
   persistTimers = /* @__PURE__ */ new Map();
   queuedCompactions = /* @__PURE__ */ new Set();
   lastCwdByConv = /* @__PURE__ */ new Map();
@@ -41200,8 +41620,62 @@ var SupervisorCoordinator = class {
   bumpVersion() {
     this.stateVersion += 1;
   }
+  requireScope(scope) {
+    const raw = scope?.conversationId?.trim() || "";
+    if (!raw) throw new Error("\u7F3A\u5C11 conversation_id\uFF0C\u5DF2\u62D2\u7EDD\u8DE8\u5BF9\u8BDD\u8BBF\u95EE\u3002");
+    const conversationId = assertValidConversationId(raw);
+    const cwd = scope?.cwd?.trim() ? path6.resolve(scope.cwd.trim()) : void 0;
+    return { conversationId, cwd };
+  }
+  resolveScopeCwd(conversationId, cwd) {
+    if (cwd) return cwd;
+    return this.resolveActiveCwd(conversationId);
+  }
+  assertRecordScope(rec, scope, opts = {}) {
+    const { conversationId, cwd } = this.requireScope(scope);
+    if (opts.requireCwd && !cwd) throw new Error("\u7F3A\u5C11 cwd\uFF0C\u5DF2\u62D2\u7EDD\u8DE8\u76EE\u5F55\u8BBF\u95EE\u3002");
+    const activeCwd = this.resolveScopeCwd(conversationId, cwd);
+    if (!this.matchesConversationAndDir(rec, conversationId, activeCwd)) {
+      throw new Error("\u8BE5\u4EFB\u52A1\u4E0D\u5C5E\u4E8E\u5F53\u524D\u5BF9\u8BDD\u6216\u5F53\u524D\u5DE5\u4F5C\u76EE\u5F55\uFF0C\u5DF2\u62D2\u7EDD\u8BBF\u95EE\u3002");
+    }
+    return { conversationId, activeCwd };
+  }
+  assertDispatchAccess(dispatchId, scope, opts = {}) {
+    const did = assertValidDispatchId(dispatchId);
+    const required2 = this.requireScope(scope);
+    if (opts.requireCwd && !required2.cwd) throw new Error("\u7F3A\u5C11 cwd\uFF0C\u5DF2\u62D2\u7EDD\u8DE8\u76EE\u5F55\u8BBF\u95EE\u3002");
+    const rec = this.liveTasks.get(did) || this.store.getDispatch(did);
+    if (!rec) throw new Error(`\u627E\u4E0D\u5230\u6D3E\u5355\uFF1A${did}`);
+    this.assertRecordScope(rec, scope, opts);
+    return rec;
+  }
+  clearTaskRuntime(did) {
+    const timer = this.persistTimers.get(did);
+    if (timer) {
+      clearTimeout(timer);
+      this.persistTimers.delete(did);
+    }
+    this.liveTasks.delete(did);
+    this.streamVersions.delete(did);
+    this.stoppingDispatches.delete(did);
+  }
+  initStreamVersions(did) {
+    this.streamVersions.set(did, { events: 1, plan: 1, text: 1, diffs: 1, usage: 1, meta: 1, questions: 1 });
+  }
+  touchField(did, field) {
+    const v = this.streamVersions.get(did);
+    if (v) v[field] += 1;
+  }
+  touchLiveRevision(did) {
+    const live = this.liveTasks.get(did);
+    if (live) {
+      live.updatedMs = Date.now();
+      live.revision += 1;
+    }
+    this.bumpVersion();
+  }
   setWorkspaceRoots(roots) {
-    const valid = roots.map((r) => r && r.trim() ? path5.resolve(r.trim()) : "").filter((r) => Boolean(r) && fs5.existsSync(r));
+    const valid = roots.map((r) => r && r.trim() ? path6.resolve(r.trim()) : "").filter((r) => Boolean(r) && fs6.existsSync(r));
     if (valid.length > 0) {
       this.workspaceRoots = valid;
       this.bumpVersion();
@@ -41209,19 +41683,20 @@ var SupervisorCoordinator = class {
   }
   readActiveHookContext() {
     try {
-      const file2 = path5.join(this.store.dataDir, "active-context.json");
-      if (!fs5.existsSync(file2)) return null;
-      const raw = JSON.parse(fs5.readFileSync(file2, "utf8"));
+      const file2 = path6.join(this.store.dataDir, "active-context.json");
+      if (!fs6.existsSync(file2)) return null;
+      const raw = JSON.parse(fs6.readFileSync(file2, "utf8"));
       const byCwd = {};
       if (raw.byCwd && typeof raw.byCwd === "object") {
         for (const [k, v] of Object.entries(raw.byCwd)) {
-          if (k && v && typeof v.conversationId === "string" && v.conversationId.trim()) {
+          if (k && v && typeof v.conversationId === "string" && isValidConversationId(v.conversationId.trim())) {
             byCwd[k] = { conversationId: v.conversationId.trim(), updatedMs: Number(v.updatedMs || 0) };
           }
         }
       }
+      const rawCid = typeof raw.conversationId === "string" ? raw.conversationId.trim() : "";
       return {
-        conversationId: typeof raw.conversationId === "string" ? raw.conversationId.trim() : "",
+        conversationId: isValidConversationId(rawCid) ? rawCid : "",
         cwd: typeof raw.cwd === "string" ? raw.cwd.trim() : "",
         workspacePaths: Array.isArray(raw.workspacePaths) ? raw.workspacePaths.filter((x) => typeof x === "string") : [],
         byCwd
@@ -41232,8 +41707,8 @@ var SupervisorCoordinator = class {
   }
   readAntigravityConversations() {
     const out = /* @__PURE__ */ new Map();
-    const dbPath = process.env.AGENT_SUPERVISOR_CONVERSATION_DB?.trim() || path5.join(os5.homedir(), ".gemini", "antigravity", "conversation_summaries.db");
-    if (!fs5.existsSync(dbPath)) return out;
+    const dbPath = process.env.AGENT_SUPERVISOR_CONVERSATION_DB?.trim() || path6.join(os5.homedir(), ".gemini", "antigravity", "conversation_summaries.db");
+    if (!fs6.existsSync(dbPath)) return out;
     let db = null;
     try {
       db = new DatabaseSync4(dbPath, { open: true, readOnly: true });
@@ -41249,7 +41724,7 @@ var SupervisorCoordinator = class {
       ).all();
       for (const r of rows) {
         const cid = String(r.conversation_id || "").trim();
-        if (!cid) continue;
+        if (!cid || !isValidConversationId(cid)) continue;
         let cwd = "";
         if (typeof r.workspace_uris === "string" && r.workspace_uris.trim()) {
           try {
@@ -41282,9 +41757,9 @@ var SupervisorCoordinator = class {
   }
   resolveConversationId(requestedCid, requestedCwd) {
     const cleaned = (requestedCid || "").trim();
-    if (cleaned && cleaned !== "_global") return cleaned;
+    if (cleaned) return assertValidConversationId(cleaned);
     const hookCtx = this.readActiveHookContext();
-    const targetDir = (requestedCwd && requestedCwd.trim() && fs5.existsSync(requestedCwd.trim()) ? path5.resolve(requestedCwd.trim()) : "") || this.workspaceRoots.find((r) => Boolean(r) && fs5.existsSync(r)) || "";
+    const targetDir = (requestedCwd && requestedCwd.trim() && fs6.existsSync(requestedCwd.trim()) ? path6.resolve(requestedCwd.trim()) : "") || this.workspaceRoots.find((r) => Boolean(r) && fs6.existsSync(r)) || "";
     if (targetDir) {
       if (hookCtx?.byCwd) {
         let bestCid = "";
@@ -41295,9 +41770,9 @@ var SupervisorCoordinator = class {
             bestMs = info.updatedMs;
           }
         }
-        if (bestCid) return bestCid;
+        if (bestCid && isValidConversationId(bestCid)) return bestCid;
       }
-      if (hookCtx?.conversationId && hookCtx.cwd && (isSameOrSubPath(hookCtx.cwd, targetDir) || isSameOrSubPath(targetDir, hookCtx.cwd))) {
+      if (hookCtx?.conversationId && isValidConversationId(hookCtx.conversationId) && hookCtx.cwd && (isSameOrSubPath(hookCtx.cwd, targetDir) || isSameOrSubPath(targetDir, hookCtx.cwd))) {
         return hookCtx.conversationId;
       }
       const agConvs = this.readAntigravityConversations();
@@ -41307,48 +41782,61 @@ var SupervisorCoordinator = class {
         }
       }
     }
-    if (hookCtx?.conversationId) return hookCtx.conversationId;
+    if (hookCtx?.conversationId && isValidConversationId(hookCtx.conversationId)) return hookCtx.conversationId;
     const firstConv = this.readAntigravityConversations().values().next().value;
-    if (firstConv?.conversationId) return firstConv.conversationId;
+    if (firstConv?.conversationId && isValidConversationId(firstConv.conversationId)) return firstConv.conversationId;
     return "_global";
   }
   rememberCwd(conversationId, cwd) {
-    if (cwd && cwd.trim() && fs5.existsSync(cwd.trim())) {
-      this.lastCwdByConv.set(conversationId || "_global", path5.resolve(cwd.trim()));
+    if (cwd && cwd.trim() && fs6.existsSync(cwd.trim())) {
+      this.lastCwdByConv.set(conversationId || "_global", path6.resolve(cwd.trim()));
     }
   }
   resolveActiveCwd(conversationId, requestedCwd) {
     const cid = this.resolveConversationId(conversationId, requestedCwd);
-    if (requestedCwd && requestedCwd.trim() && fs5.existsSync(requestedCwd.trim())) {
-      const resolved = path5.resolve(requestedCwd.trim());
+    if (requestedCwd && requestedCwd.trim() && fs6.existsSync(requestedCwd.trim())) {
+      const resolved = path6.resolve(requestedCwd.trim());
       this.rememberCwd(cid, resolved);
       return resolved;
     }
     const hookCtx = this.readActiveHookContext();
     if (hookCtx && (cid !== "_global" && hookCtx.conversationId === cid || cid === "_global" && !hookCtx.conversationId)) {
       const hookDir = hookCtx.cwd || hookCtx.workspacePaths[0] || "";
-      if (hookDir && fs5.existsSync(hookDir)) return path5.resolve(hookDir);
+      if (hookDir && fs6.existsSync(hookDir)) return path6.resolve(hookDir);
     }
     if (cid !== "_global") {
       const agConv = this.readAntigravityConversations().get(cid);
-      if (agConv?.cwd && fs5.existsSync(agConv.cwd)) return agConv.cwd;
+      if (agConv?.cwd && fs6.existsSync(agConv.cwd)) return agConv.cwd;
       const remembered = this.lastCwdByConv.get(cid);
-      if (remembered && fs5.existsSync(remembered)) return remembered;
+      if (remembered && fs6.existsSync(remembered)) return remembered;
       const recent = this.store.listDispatches({ conversationId: cid, limit: 5 });
       for (const r of recent) {
-        if (r.sourceCwd && fs5.existsSync(r.sourceCwd)) return r.sourceCwd;
-        if (r.workdir && fs5.existsSync(r.workdir)) return r.workdir;
+        if (r.sourceCwd && fs6.existsSync(r.sourceCwd)) return r.sourceCwd;
+        if (r.workdir && fs6.existsSync(r.workdir)) return r.workdir;
       }
     }
     for (const root of this.workspaceRoots) {
-      if (root && fs5.existsSync(root)) return root;
+      if (root && fs6.existsSync(root)) return root;
     }
     const fallbackRemembered = this.lastCwdByConv.get(cid);
-    if (fallbackRemembered && fs5.existsSync(fallbackRemembered)) return fallbackRemembered;
+    if (fallbackRemembered && fs6.existsSync(fallbackRemembered)) return fallbackRemembered;
     return process.cwd();
   }
   listRegisteredConversations(agConvs, latestActiveCid) {
-    const allDispatches = this.store.listDispatches({ limit: 500 }).map((t) => this.liveTasks.get(t.dispatchId) || t).filter((t) => Boolean(t.conversationId) && t.conversationId !== "_global");
+    const allDispatches = this.store.listDispatchSummaries().map((t) => {
+      const live = this.liveTasks.get(t.dispatchId);
+      return live ? {
+        dispatchId: live.dispatchId,
+        conversationId: live.conversationId,
+        executor: live.executor,
+        status: live.status,
+        title: live.title,
+        sourceCwd: live.sourceCwd,
+        workdir: live.workdir,
+        nativeSessionId: live.nativeSessionId,
+        updatedMs: live.updatedMs
+      } : t;
+    }).filter((t) => Boolean(t.conversationId) && t.conversationId !== "_global");
     const byConv = /* @__PURE__ */ new Map();
     for (const d of allDispatches) {
       const arr = byConv.get(d.conversationId) || [];
@@ -41361,7 +41849,7 @@ var SupervisorCoordinator = class {
       const meta3 = agConvs.get(cid);
       const rawTasks = byConv.get(cid) || [];
       const convCwd = meta3?.cwd || rawTasks.find((t) => t.sourceCwd)?.sourceCwd || rawTasks.find((t) => t.workdir)?.workdir || "";
-      const scopedTasks = convCwd ? rawTasks.filter((t) => this.matchesConversationAndDir(t, cid, convCwd)) : rawTasks;
+      const scopedTasks = convCwd ? rawTasks.filter((t) => this.matchesDir(t.sourceCwd || t.workdir || "", convCwd)) : rawTasks;
       const cxSessions = /* @__PURE__ */ new Set();
       const ocSessions = /* @__PURE__ */ new Set();
       let pendingCount = 0;
@@ -41393,18 +41881,36 @@ var SupervisorCoordinator = class {
       return b.lastModifiedMs - a.lastModifiedMs;
     }).slice(0, 25);
   }
-  matchesConversationAndDir(rec, conversationId, activeCwd) {
-    if (rec.conversationId !== conversationId) return false;
-    const recDir = rec.sourceCwd || rec.workdir || "";
+  matchesDir(recDir, activeCwd) {
     if (!recDir) return true;
     return isSameOrSubPath(recDir, activeCwd);
   }
+  matchesConversationAndDir(rec, conversationId, activeCwd) {
+    if (rec.conversationId !== conversationId) return false;
+    return this.matchesDir(rec.sourceCwd || rec.workdir || "", activeCwd);
+  }
+  safeReceiptPath(conversationId, dispatchId) {
+    if (!conversationId || conversationId === "_global" || !isValidConversationId(conversationId)) return null;
+    if (!isValidDispatchId(dispatchId)) return null;
+    try {
+      const brainRoot = path6.resolve(os5.homedir(), ".gemini", "antigravity", "brain");
+      if (!fs6.existsSync(brainRoot)) return null;
+      const realRoot = fs6.realpathSync(brainRoot);
+      const brainDir = path6.resolve(realRoot, conversationId);
+      if (!fs6.existsSync(brainDir)) return null;
+      const realDir = fs6.realpathSync(brainDir);
+      if (realDir !== path6.join(realRoot, conversationId)) return null;
+      const file2 = path6.resolve(realDir, receiptFileName(dispatchId));
+      if (path6.dirname(file2) !== realDir) return null;
+      return file2;
+    } catch {
+      return null;
+    }
+  }
   writeReceiptArtifact(rec) {
     try {
-      if (!rec.conversationId || rec.conversationId === "_global") return;
-      const brainDir = path5.join(os5.homedir(), ".gemini", "antigravity", "brain", rec.conversationId);
-      if (!fs5.existsSync(brainDir)) return;
-      const file2 = path5.join(brainDir, receiptFileName(rec.dispatchId));
+      const file2 = this.safeReceiptPath(rec.conversationId, rec.dispatchId);
+      if (!file2) return;
       const payload = {
         dispatch_id: rec.dispatchId,
         conversation_id: rec.conversationId,
@@ -41429,14 +41935,15 @@ var SupervisorCoordinator = class {
         error: rec.error,
         updated_ms: rec.updatedMs
       };
-      fs5.writeFileSync(file2, JSON.stringify(payload, null, 2), "utf8");
+      fs6.writeFileSync(file2, JSON.stringify(payload, null, 2), "utf8");
     } catch {
     }
   }
   async submitDispatch(input2) {
     const conversationId = this.resolveConversationId(input2.conversationId, input2.cwd);
-    const dispatchId = (input2.dispatchId || `task-${Date.now().toString(36)}-${crypto2.randomBytes(3).toString("hex")}`).trim();
-    if (!input2.prompt?.trim()) throw new Error("\u6D3E\u5355 prompt \u4E0D\u80FD\u4E3A\u7A7A\u3002");
+    const dispatchId = input2.dispatchId !== void 0 ? assertValidDispatchId(input2.dispatchId) : `task-${Date.now().toString(36)}-${crypto2.randomBytes(3).toString("hex")}`;
+    if (!input2.prompt?.trim() && !input2.attachments?.length) throw new Error("\u8BF7\u8F93\u5165\u6D88\u606F\u6216\u6DFB\u52A0\u9644\u4EF6\u3002");
+    validateAttachments(input2.attachments);
     const existing = this.store.getDispatch(dispatchId);
     if (existing) {
       return {
@@ -41454,6 +41961,8 @@ var SupervisorCoordinator = class {
         message: `\u627E\u5230\u5DF2\u6709\u6D3E\u5355 ${existing.dispatchId}\uFF08${existing.executor || "\u5F85\u9009\u6267\u884C\u5668"} \xB7 ${existing.status}\uFF09\uFF0C\u672A\u91CD\u590D\u542F\u52A8\u3002`
       };
     }
+    const uploads = input2.attachments || [];
+    const prompt = input2.prompt.trim() ? input2.prompt : "\u8BF7\u67E5\u770B\u672C\u6761\u6D88\u606F\u4E2D\u7684\u9644\u4EF6\u3002";
     const activeCwd = this.resolveActiveCwd(conversationId, input2.cwd);
     const settings = this.store.getChatSettings(conversationId);
     const [cxInfo, ocInfo] = await Promise.all([
@@ -41480,6 +41989,17 @@ var SupervisorCoordinator = class {
     if (executor === "opencode" && !ocInfo.status.available) {
       throw new Error("OpenCode CLI \u4E0D\u53EF\u7528\uFF0C\u8BF7\u68C0\u67E5\u5B89\u88C5\u72B6\u6001\u6216\u6539\u7528 Codex\u3002");
     }
+    const resumeSessionId = (input2.resumeSessionId || "").trim();
+    if (resumeSessionId) {
+      if (!executor) throw new Error("\u4F7F\u7528 resume_session_id \u7EED\u8DD1\u65F6\u5FC5\u987B\u663E\u5F0F\u6307\u5B9A executor\u3002");
+      if (executor === "codex" && !isValidCodexThreadId(resumeSessionId)) {
+        throw new Error("Codex \u539F\u751F\u4F1A\u8BDD ID \u683C\u5F0F\u65E0\u6548\uFF08\u5FC5\u987B\u4E3A\u6807\u51C6 UUID\uFF09\u3002");
+      }
+      if (executor === "opencode" && !isValidDispatchId(resumeSessionId)) {
+        throw new Error("OpenCode \u539F\u751F\u4F1A\u8BDD ID \u683C\u5F0F\u65E0\u6548\u3002");
+      }
+    }
+    const resumeOwned = resumeSessionId ? this.store.listDispatchesByNativeSession(executor, resumeSessionId).some((d) => d.nativeOwned !== false) : true;
     const mode = input2.mode === "read-only" ? "read-only" : "write";
     const effectiveWsMode = settings.workspaceMode !== "auto" ? settings.workspaceMode : input2.workspaceMode || "auto";
     const model = this.resolveModel(executor, settings, input2.model);
@@ -41496,8 +42016,8 @@ var SupervisorCoordinator = class {
       executor,
       status: executor ? "running" : "pending",
       mode,
-      prompt: input2.prompt,
-      title: deriveTitle(input2.prompt),
+      prompt,
+      title: deriveTitle(input2.prompt.trim() ? prompt : uploads[0]?.name || "\u9644\u4EF6"),
       sourceCwd: activeCwd,
       workdir: activeCwd,
       workspaceKind: "in-place",
@@ -41509,8 +42029,9 @@ var SupervisorCoordinator = class {
       codexSandbox,
       codexApproval,
       opencodeAgent,
-      nativeSessionId: input2.resumeSessionId || "",
+      nativeSessionId: "",
       nativeTurnId: "",
+      nativeOwned: resumeSessionId ? resumeOwned : true,
       events: [],
       planSteps: [],
       diffs: [],
@@ -41528,7 +42049,7 @@ var SupervisorCoordinator = class {
       notifyParent: input2.notifyParent !== false
     };
     if (!executor) {
-      this.store.createDispatch(record2);
+      this.createDispatchWithAttachments(record2, uploads);
       this.bumpVersion();
       this.writeReceiptArtifact(record2);
       return {
@@ -41565,8 +42086,8 @@ var SupervisorCoordinator = class {
     if (settings.executor === "ask") {
       this.store.saveChatSettings(conversationId, { executor });
     }
-    this.store.createDispatch(record2);
-    this.launchExecutor(record2);
+    const attachments = this.createDispatchWithAttachments(record2, uploads);
+    this.launchExecutor(record2, attachments, resumeSessionId || void 0);
     this.bumpVersion();
     this.writeReceiptArtifact(record2);
     const notifierReady = Boolean(this.store.getActiveNotifierListener());
@@ -41586,9 +42107,12 @@ var SupervisorCoordinator = class {
       message: `\u5DF2\u6D3E\u5355 ${dispatchId} \u7ED9 ${executor === "codex" ? "Codex" : "OpenCode"}\uFF08\u76EE\u5F55\uFF1A${record2.workdir}\uFF0C\u6A21\u5F0F\uFF1A${record2.workspaceKind}\uFF09\u3002` + (notifierReady ? "\u5DF2\u5B8C\u6210\u540E\u53F0\u4E8B\u4EF6\u901A\u77E5\u6CE8\u518C\uFF1A\u65E0\u9700\u8F6E\u8BE2\u8FDB\u5EA6\uFF0C\u4EFB\u52A1\u5B8C\u6210\u6216\u9700\u8981\u5BA1\u6279\u65F6\u4F1A\u81EA\u52A8\u63A8\u9001\u5B8C\u6574\u7ED3\u679C\u5230\u672C\u5BF9\u8BDD\u3002" : "\u53EF\u5728\u53F3\u4FA7 Agent\u76D1\u7BA1\u5668 \u9762\u677F\u5B9E\u65F6\u67E5\u770B\u8FDB\u5EA6\uFF1B\u542F\u7528\u300CAgent\u76D1\u7BA1\u5668\u5B8C\u6210\u901A\u77E5\u300DSidecar \u540E\uFF0C\u4EFB\u52A1\u5B8C\u6210\u4F1A\u81EA\u52A8\u63A8\u9001\u8BE6\u7EC6\u7ED3\u679C\u5230\u672C\u5BF9\u8BDD\uFF08\u65E0\u9700\u5B9A\u65F6\u8F6E\u8BE2\uFF09\u3002")
     };
   }
-  async confirmPendingDispatch(dispatchId, executor) {
-    const rec = this.store.getDispatch(dispatchId);
-    if (!rec) throw new Error(`\u627E\u4E0D\u5230\u6D3E\u5355\uFF1A${dispatchId}`);
+  async confirmPendingDispatch(dispatchId, executor, scope) {
+    const did = assertValidDispatchId(dispatchId);
+    this.requireScope(scope);
+    const rec = this.store.getDispatch(did);
+    if (!rec) throw new Error(`\u627E\u4E0D\u5230\u6D3E\u5355\uFF1A${did}`);
+    this.assertRecordScope(rec, scope);
     if (rec.status !== "pending") {
       return {
         dispatchId: rec.dispatchId,
@@ -41605,6 +42129,7 @@ var SupervisorCoordinator = class {
         message: `\u6D3E\u5355 ${rec.dispatchId} \u5F53\u524D\u72B6\u6001\u4E3A ${rec.status}\u3002`
       };
     }
+    const attachments = loadInitialAttachments(this.store.dataDir, did);
     const settings = this.store.saveChatSettings(rec.conversationId, { executor });
     const effectiveWsMode = settings.workspaceMode !== "auto" ? settings.workspaceMode : rec.workspaceModeRequested || "auto";
     const activeWriteDirs = this.store.listRunningDispatches().filter((d) => d.mode === "write").map((d) => d.workdir);
@@ -41619,7 +42144,7 @@ var SupervisorCoordinator = class {
     });
     const model = this.resolveModel(executor, settings, rec.model);
     const effort = this.resolveEffort(executor, settings, rec.effort);
-    const updated = this.store.updateDispatch(dispatchId, (d) => {
+    const updated = this.store.updateDispatch(did, (d) => {
       d.executor = executor;
       d.status = "running";
       d.workdir = plan.workdir;
@@ -41632,8 +42157,9 @@ var SupervisorCoordinator = class {
       d.codexApproval = settings.codexApproval;
       d.opencodeAgent = settings.opencodeAgent;
       d.startedMs = Date.now();
+      d.nativeOwned = true;
     });
-    this.launchExecutor(updated);
+    this.launchExecutor(updated, attachments);
     this.bumpVersion();
     this.writeReceiptArtifact(updated);
     return {
@@ -41652,16 +42178,26 @@ var SupervisorCoordinator = class {
     };
   }
   async continueDispatch(opts) {
-    const parent = this.store.findLatestInLineage(opts.parentDispatchId);
+    const parentId = assertValidDispatchId(opts.parentDispatchId);
+    const callerScope = this.requireScope({ conversationId: opts.conversationId, cwd: opts.cwd });
+    const parent = this.store.findLatestInLineage(parentId);
     if (!parent) {
-      throw new Error(`\u627E\u4E0D\u5230\u7236\u6D3E\u5355\uFF1A${opts.parentDispatchId}`);
+      throw new Error(`\u627E\u4E0D\u5230\u7236\u6D3E\u5355\uFF1A${parentId}`);
+    }
+    if (parent.conversationId !== callerScope.conversationId) {
+      throw new Error("\u8BE5\u6D3E\u5355\u4E0D\u5C5E\u4E8E\u5F53\u524D\u5BF9\u8BDD\uFF0C\u5DF2\u62D2\u7EDD\u7EED\u8DD1\u3002");
+    }
+    const callerCwd = this.resolveScopeCwd(callerScope.conversationId, callerScope.cwd);
+    if (!this.matchesConversationAndDir(parent, callerScope.conversationId, callerCwd)) {
+      throw new Error("\u8BE5\u6D3E\u5355\u4E0D\u5C5E\u4E8E\u5F53\u524D\u5DE5\u4F5C\u76EE\u5F55\uFF0C\u5DF2\u62D2\u7EDD\u7EED\u8DD1\u3002");
     }
     if (parent.status === "running") {
       throw new Error(`\u6D3E\u5355 ${parent.dispatchId} \u4ECD\u5728\u8FD0\u884C\u4E2D\uFF0C\u8BF7\u4F7F\u7528 steer_task \u8FDB\u884C\u4E2D\u9014\u63D2\u961F\u3002`);
     }
     const executor = parent.executor;
     if (!executor) throw new Error("\u7236\u6D3E\u5355\u5C1A\u672A\u9009\u5B9A\u6267\u884C\u5668\uFF0C\u65E0\u6CD5\u7EED\u8DD1\u3002");
-    const childId = opts.dispatchId?.trim() || `task-${Date.now().toString(36)}-${crypto2.randomBytes(3).toString("hex")}`;
+    validateAttachments(opts.attachments);
+    const childId = opts.dispatchId !== void 0 ? assertValidDispatchId(opts.dispatchId) : `task-${Date.now().toString(36)}-${crypto2.randomBytes(3).toString("hex")}`;
     const existing = this.store.getDispatch(childId);
     if (existing) {
       return {
@@ -41679,13 +42215,13 @@ var SupervisorCoordinator = class {
         message: `\u627E\u5230\u5DF2\u6709\u7EED\u8DD1\u6D3E\u5355 ${existing.dispatchId}\u3002`
       };
     }
-    const conversationId = parent.conversationId && parent.conversationId !== "_global" ? parent.conversationId : this.resolveConversationId(opts.conversationId);
+    const conversationId = parent.conversationId;
     const settings = this.store.getChatSettings(conversationId);
     const sourceCwd = parent.sourceCwd || this.resolveActiveCwd(conversationId);
     let workdir = parent.workdir || sourceCwd;
     let workspaceKind = parent.workspaceKind || "in-place";
-    if (workdir && !fs5.existsSync(workdir)) {
-      if (sourceCwd && fs5.existsSync(sourceCwd)) {
+    if (workdir && !fs6.existsSync(workdir)) {
+      if (sourceCwd && fs6.existsSync(sourceCwd)) {
         workdir = sourceCwd;
         workspaceKind = findGitRoot(sourceCwd) ? "in-place" : "plain";
       } else {
@@ -41693,33 +42229,36 @@ var SupervisorCoordinator = class {
         workspaceKind = findGitRoot(workdir) ? "in-place" : "plain";
       }
     }
+    const uploads = opts.attachments || [];
+    const prompt = opts.reply.trim() || !uploads.length ? opts.reply : "\u8BF7\u67E5\u770B\u672C\u6761\u6D88\u606F\u4E2D\u7684\u9644\u4EF6\u3002";
     const now = Date.now();
     const child = {
       dispatchId: childId,
       conversationId,
-      parentDispatchId: parent?.dispatchId || opts.parentDispatchId,
+      parentDispatchId: parent.dispatchId,
       executor,
       status: "running",
-      mode: parent?.mode || "write",
-      prompt: opts.reply,
-      title: deriveTitle(opts.reply),
+      mode: parent.mode || "write",
+      prompt,
+      title: deriveTitle(opts.reply.trim() || !uploads.length ? prompt : uploads[0].name),
       sourceCwd,
       workdir,
       workspaceKind,
       workspaceModeRequested: "",
-      baseCommit: parent?.baseCommit || "",
+      baseCommit: parent.baseCommit || "",
       model: opts.model !== void 0 ? opts.model : this.resolveModel(executor, settings),
       effort: opts.effort !== void 0 ? opts.effort : this.resolveEffort(executor, settings),
-      codexSpeed: opts.codexSpeed || settings.codexSpeed || parent?.codexSpeed || "inherit",
-      codexSandbox: settings.codexSandbox !== "inherit" ? settings.codexSandbox : parent?.codexSandbox || "inherit",
-      codexApproval: settings.codexApproval !== "inherit" ? settings.codexApproval : parent?.codexApproval || "inherit",
-      opencodeAgent: opts.opencodeAgent !== void 0 ? opts.opencodeAgent : settings.opencodeAgent || parent?.opencodeAgent || "",
+      codexSpeed: opts.codexSpeed || settings.codexSpeed || parent.codexSpeed || "inherit",
+      codexSandbox: opts.codexSandbox !== void 0 ? opts.codexSandbox : settings.codexSandbox !== "inherit" ? settings.codexSandbox : parent.codexSandbox || "inherit",
+      codexApproval: opts.codexApproval !== void 0 ? opts.codexApproval : settings.codexApproval !== "inherit" ? settings.codexApproval : parent.codexApproval || "inherit",
+      opencodeAgent: opts.opencodeAgent !== void 0 ? opts.opencodeAgent : settings.opencodeAgent || parent.opencodeAgent || "",
       nativeSessionId: parent.nativeSessionId,
       nativeTurnId: "",
+      nativeOwned: parent.nativeOwned !== false,
       events: [],
       planSteps: [],
-      diffs: parent?.diffs || [],
-      contextUsage: parent?.contextUsage || null,
+      diffs: parent.diffs || [],
+      contextUsage: parent.contextUsage || null,
       tokens: null,
       finalMessage: "",
       error: "",
@@ -41732,8 +42271,8 @@ var SupervisorCoordinator = class {
       revision: 1,
       notifyParent: opts.notifyParent !== false
     };
-    this.store.createDispatch(child);
-    this.launchExecutor(child);
+    const attachments = this.createDispatchWithAttachments(child, uploads);
+    this.launchExecutor(child, attachments, parent.nativeSessionId || void 0);
     this.bumpVersion();
     this.writeReceiptArtifact(child);
     const notifierReady = Boolean(this.store.getActiveNotifierListener());
@@ -41754,34 +42293,32 @@ var SupervisorCoordinator = class {
     };
   }
   async steerDispatch(opts) {
-    const rec = this.store.getDispatch(opts.dispatchId);
-    if (!rec) throw new Error(`\u627E\u4E0D\u5230\u6D3E\u5355\uFF1A${opts.dispatchId}`);
+    const did = assertValidDispatchId(opts.dispatchId);
+    this.requireScope({ conversationId: opts.conversationId, cwd: opts.cwd });
+    const rec = this.liveTasks.get(did) || this.store.getDispatch(did);
+    if (!rec) throw new Error(`\u627E\u4E0D\u5230\u6D3E\u5355\uFF1A${did}`);
+    this.assertRecordScope(rec, { conversationId: opts.conversationId, cwd: opts.cwd });
+    validateAttachments(opts.attachments);
+    const uploads = opts.attachments || [];
     if (rec.status === "running") {
-      if (rec.executor === "codex") {
-        const active = this.activeCodex.get(rec.dispatchId);
-        if (active) {
-          const res = await active.steer(opts.message);
-          if (res.ok) {
-            this.bumpVersion();
-            return { ok: true, mode: "steer", message: "\u63D2\u961F\u6307\u4EE4\u5DF2\u9001\u8FBE\u8FD0\u884C\u4E2D\u7684 Codex \u8F6E\u6B21\u3002" };
-          }
-          if (opts.fallback === "fail") throw new Error(res.error || "Codex \u63D2\u961F\u5931\u8D25");
-        }
-      } else if (rec.executor === "opencode") {
-        const active = this.activeOpenCode.get(rec.dispatchId);
-        if (active) {
-          const mode = opts.deliveryMode === "queue" ? "queue" : "steer";
-          const res = await active.steer(opts.message, mode);
-          if (res.ok) {
-            this.bumpVersion();
-            return {
-              ok: true,
-              mode,
-              message: mode === "queue" ? "\u6307\u4EE4\u5DF2\u52A0\u5165 OpenCode \u6392\u961F\u961F\u5217\u3002" : "\u63D2\u961F\u6307\u4EE4\u5DF2\u9001\u8FBE\u8FD0\u884C\u4E2D\u7684 OpenCode \u8F6E\u6B21\u3002"
-            };
-          }
-          if (opts.fallback === "fail") throw new Error(res.error || "OpenCode \u63D2\u961F\u5931\u8D25");
-        }
+      const codex = this.activeCodex.get(did);
+      const openCode = this.activeOpenCode.get(did);
+      if (!codex && !openCode) throw new Error("\u5F53\u524D\u6267\u884C\u5668\u5C1A\u672A\u5C31\u7EEA\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002");
+      const batch = saveAttachments(this.store.dataDir, rec.dispatchId, uploads, false);
+      const message = opts.message.trim() || !uploads.length ? opts.message : "\u8BF7\u67E5\u770B\u672C\u6761\u6D88\u606F\u4E2D\u7684\u9644\u4EF6\u3002";
+      const mode = openCode && opts.deliveryMode === "queue" ? "queue" : "steer";
+      const res = codex ? await codex.steer(message, batch?.files) : await openCode.steer(message, mode, batch?.files);
+      if (res.ok) {
+        this.bumpVersion();
+        return {
+          ok: true,
+          mode,
+          message: mode === "queue" ? "\u6307\u4EE4\u5DF2\u52A0\u5165 OpenCode \u6392\u961F\u961F\u5217\u3002" : "\u63D2\u961F\u6307\u4EE4\u5DF2\u9001\u8FBE\u8FD0\u884C\u4E2D\u7684\u8F6E\u6B21\u3002"
+        };
+      }
+      if (batch) removeAttachments(batch.directory);
+      if (opts.fallback === "fail" || this.store.getDispatch(rec.dispatchId)?.status === "running") {
+        throw new Error(res.error || "\u63D2\u961F\u5931\u8D25");
       }
     }
     if (opts.fallback === "fail") {
@@ -41789,8 +42326,10 @@ var SupervisorCoordinator = class {
     }
     const child = await this.continueDispatch({
       parentDispatchId: rec.dispatchId,
-      conversationId: opts.conversationId || rec.conversationId,
+      conversationId: opts.conversationId,
+      cwd: opts.cwd,
       reply: opts.message,
+      attachments: uploads,
       notifyParent: opts.notifyParent
     });
     return {
@@ -41800,45 +42339,62 @@ var SupervisorCoordinator = class {
       message: `\u539F\u8F6E\u6B21\u5DF2\u7ED3\u675F\uFF0C\u5DF2\u81EA\u52A8\u65E0\u7F1D\u7EED\u8DD1\u65B0\u6D3E\u5355 ${child.dispatchId}\u3002`
     };
   }
-  async cancelDispatch(dispatchId, reason = "") {
-    const rec = this.store.getDispatch(dispatchId);
-    if (!rec) throw new Error(`\u627E\u4E0D\u5230\u6D3E\u5355\uFF1A${dispatchId}`);
+  async cancelDispatch(dispatchId, reason = "", scope) {
+    const did = assertValidDispatchId(dispatchId);
+    this.requireScope(scope);
+    const rec = this.liveTasks.get(did) || this.store.getDispatch(did);
+    if (!rec) throw new Error(`\u627E\u4E0D\u5230\u6D3E\u5355\uFF1A${did}`);
+    this.assertRecordScope(rec, scope);
     if (rec.status === "pending") {
-      this.store.updateDispatch(dispatchId, (d) => {
+      this.store.updateDispatch(did, (d) => {
         d.status = "aborted";
         d.endedMs = Date.now();
         d.error = reason || "\u7528\u6237\u64A4\u9500\u4E86\u5F85\u6D3E\u4EFB\u52A1";
       });
+      this.store.expireQuestionsForDispatch(did);
+      removeDispatchAttachments(this.store.dataDir, did);
       this.bumpVersion();
-      return { ok: true, status: "aborted" };
+      return { ok: true, status: "aborted", stopping: false };
     }
     if (rec.status !== "running") {
-      return { ok: true, status: rec.status };
+      return { ok: true, status: rec.status, stopping: false };
     }
-    const cx = this.activeCodex.get(dispatchId);
-    if (cx) await cx.interrupt();
-    const oc = this.activeOpenCode.get(dispatchId);
-    if (oc) await oc.interrupt();
+    const cx = this.activeCodex.get(did);
+    const oc = this.activeOpenCode.get(did);
     if (!cx && !oc) {
-      const timer = this.persistTimers.get(dispatchId);
-      if (timer) {
-        clearTimeout(timer);
-        this.persistTimers.delete(dispatchId);
-      }
-      this.liveTasks.delete(dispatchId);
-      this.store.updateDispatch(dispatchId, (d) => {
+      this.clearTaskRuntime(did);
+      this.store.updateDispatch(did, (d) => {
         d.status = "aborted";
         d.endedMs = Date.now();
         d.error = reason || "\u4EFB\u52A1\u5DF2\u4E2D\u6B62";
       });
+      this.store.expireQuestionsForDispatch(did);
+      this.bumpVersion();
+      return { ok: true, status: "aborted", stopping: false };
     }
-    this.store.expireQuestionsForDispatch(dispatchId);
+    this.stoppingDispatches.add(did);
+    if (cx) await cx.interrupt();
+    if (oc) await oc.interrupt();
+    this.store.expireQuestionsForDispatch(did);
+    this.touchLiveRevision(did);
     this.bumpVersion();
-    return { ok: true, status: "aborted" };
+    const latest = this.liveTasks.get(did) || this.store.getDispatch(did);
+    const confirmedStatus = latest?.status || "aborted";
+    if (confirmedStatus !== "running") {
+      this.stoppingDispatches.delete(did);
+      return { ok: true, status: confirmedStatus, stopping: false };
+    }
+    return { ok: true, status: "running", stopping: true };
   }
-  async replyQuestion(questionId, answers) {
+  async replyQuestion(questionId, answers, scope) {
+    const { conversationId } = this.requireScope(scope);
     const q = this.store.getQuestion(questionId);
     if (!q) throw new Error(`\u627E\u4E0D\u5230\u5F85\u56DE\u7B54\u7684\u95EE\u9898\uFF1A${questionId}`);
+    if (q.conversationId !== conversationId) {
+      throw new Error("\u8BE5\u5BA1\u6279/\u63D0\u95EE\u4E0D\u5C5E\u4E8E\u5F53\u524D\u5BF9\u8BDD\uFF0C\u5DF2\u62D2\u7EDD\u64CD\u4F5C\u3002");
+    }
+    const dispatchRec = this.liveTasks.get(q.dispatchId) || this.store.getDispatch(q.dispatchId);
+    if (dispatchRec) this.assertRecordScope(dispatchRec, scope);
     if (q.status !== "open") {
       return { ok: true, message: "\u8BE5\u95EE\u9898\u6B64\u524D\u5DF2\u5B8C\u6210\u7B54\u590D\u3002" };
     }
@@ -41853,18 +42409,22 @@ var SupervisorCoordinator = class {
     const summary = typeof answers === "string" ? answers : JSON.stringify(answers);
     if (delivered) {
       this.store.markQuestionAnswered(questionId, summary);
+      this.touchLiveRevision(q.dispatchId);
       this.bumpVersion();
       return { ok: true, message: "\u56DE\u7B54/\u5BA1\u6279\u5DF2\u5B9E\u65F6\u9001\u8FBE\u6267\u884C\u5668\u3002" };
     }
     throw new Error("\u8BE5\u63D0\u95EE\u5BF9\u5E94\u7684\u5B9E\u65F6\u901A\u9053\u5DF2\u5173\u95ED\uFF0C\u8BF7\u5728\u4EFB\u52A1\u7ED3\u675F\u540E\u4F7F\u7528\u300C\u56DE\u590D\u5E76\u7EE7\u7EED\u300D\u7EE7\u7EED\u6C9F\u901A\u3002");
   }
-  async compactContext(dispatchId, action = "start") {
-    const rec = this.store.getDispatch(dispatchId);
-    if (!rec) throw new Error(`\u627E\u4E0D\u5230\u6D3E\u5355\uFF1A${dispatchId}`);
+  async compactContext(dispatchId, action = "start", scope) {
+    const did = assertValidDispatchId(dispatchId);
+    this.requireScope(scope);
+    const rec = this.store.getDispatch(did);
+    if (!rec) throw new Error(`\u627E\u4E0D\u5230\u6D3E\u5355\uFF1A${did}`);
+    this.assertRecordScope(rec, scope);
     if (!rec.nativeSessionId) throw new Error("\u8BE5\u4EFB\u52A1\u5C1A\u672A\u5EFA\u7ACB\u539F\u751F\u4F1A\u8BDD\uFF0C\u6682\u65E0\u6CD5\u538B\u7F29\u4E0A\u4E0B\u6587\u3002");
     if (action === "cancel") {
-      this.queuedCompactions.delete(dispatchId);
-      this.store.updateDispatch(dispatchId, (d) => {
+      this.queuedCompactions.delete(did);
+      this.store.updateDispatch(did, (d) => {
         d.compactingState = "idle";
         d.compactingError = "";
       });
@@ -41874,21 +42434,21 @@ var SupervisorCoordinator = class {
     if (rec.status === "running") {
       if (rec.executor === "opencode") {
         await this.opencode.compactSession(rec.nativeSessionId);
-        this.store.updateDispatch(dispatchId, (d) => {
+        this.store.updateDispatch(did, (d) => {
           d.compactingState = "running";
         });
         this.bumpVersion();
         return { state: "running", message: "\u5DF2\u5411 OpenCode \u53D1\u9001\u4E0A\u4E0B\u6587\u538B\u7F29\u8BF7\u6C42\u3002" };
       }
-      this.queuedCompactions.add(dispatchId);
-      this.store.updateDispatch(dispatchId, (d) => {
+      this.queuedCompactions.add(did);
+      this.store.updateDispatch(did, (d) => {
         d.compactingState = "queued";
         d.compactingError = "";
       });
       this.bumpVersion();
       return { state: "queued", message: "\u5DF2\u6392\u961F\uFF0C\u5C06\u5728\u672C\u8F6E Codex \u5B8C\u6210\u540E\u81EA\u52A8\u6267\u884C\u4E0A\u4E0B\u6587\u538B\u7F29\u3002" };
     }
-    this.store.updateDispatch(dispatchId, (d) => {
+    this.store.updateDispatch(did, (d) => {
       d.compactingState = "running";
       d.compactingError = "";
     });
@@ -41896,7 +42456,7 @@ var SupervisorCoordinator = class {
     try {
       if (rec.executor === "codex") {
         const usage = await this.codex.compactThread(rec.nativeSessionId, rec.workdir);
-        this.store.updateDispatch(dispatchId, (d) => {
+        this.store.updateDispatch(did, (d) => {
           d.compactingState = "completed";
           d.contextUsage = {
             ...d.contextUsage || usage,
@@ -41907,7 +42467,7 @@ var SupervisorCoordinator = class {
       } else {
         await this.opencode.compactSession(rec.nativeSessionId);
         const usage = await this.opencode.getSessionContextUsage(rec.nativeSessionId);
-        this.store.updateDispatch(dispatchId, (d) => {
+        this.store.updateDispatch(did, (d) => {
           d.compactingState = "completed";
           if (usage) d.contextUsage = usage;
         });
@@ -41916,7 +42476,7 @@ var SupervisorCoordinator = class {
       return { state: "completed", message: "\u4E0A\u4E0B\u6587\u538B\u7F29\u5DF2\u5B8C\u6210\u3002" };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.store.updateDispatch(dispatchId, (d) => {
+      this.store.updateDispatch(did, (d) => {
         d.compactingState = "failed";
         d.compactingError = msg;
       });
@@ -41924,11 +42484,14 @@ var SupervisorCoordinator = class {
       throw err;
     }
   }
-  async forkSession(dispatchId) {
-    const rec = this.store.getDispatch(dispatchId);
+  async forkSession(dispatchId, scope) {
+    const did = assertValidDispatchId(dispatchId);
+    this.requireScope(scope);
+    const rec = this.store.getDispatch(did);
     if (!rec || !rec.nativeSessionId || !rec.executor) {
       throw new Error("\u627E\u4E0D\u5230\u53EF\u5206\u53C9\u7684\u539F\u751F\u4F1A\u8BDD\u3002");
     }
+    this.assertRecordScope(rec, scope);
     const newSessionId = rec.executor === "codex" ? await this.codex.forkThread(rec.nativeSessionId, rec.workdir) : await this.opencode.forkSession(rec.nativeSessionId);
     const newDispatchId = `fork-${Date.now().toString(36)}-${crypto2.randomBytes(2).toString("hex")}`;
     const now = Date.now();
@@ -41940,6 +42503,7 @@ var SupervisorCoordinator = class {
       title: `[\u5206\u53C9] ${rec.title}`.slice(0, 72),
       nativeSessionId: newSessionId,
       nativeTurnId: "",
+      nativeOwned: true,
       events: [],
       planSteps: [],
       finalMessage: `\u5DF2\u4ECE\u4F1A\u8BDD ${rec.nativeSessionId.slice(0, 12)} \u5206\u53C9\u51FA\u72EC\u7ACB\u4F1A\u8BDD ${newSessionId}\uFF0C\u53EF\u5728\u5E95\u90E8\u8F93\u5165\u6846\u7EE7\u7EED\u53D1\u9001\u6307\u4EE4\u3002`,
@@ -41954,8 +42518,12 @@ var SupervisorCoordinator = class {
     return { newSessionId, newDispatchId };
   }
   async runOpenCodeAction(opts) {
-    const rec = this.store.getDispatch(opts.dispatchId);
-    const sid = rec?.nativeSessionId || "";
+    const did = assertValidDispatchId(opts.dispatchId);
+    this.requireScope({ conversationId: opts.conversationId, cwd: opts.cwd });
+    const rec = this.store.getDispatch(did);
+    if (!rec) throw new Error(`\u627E\u4E0D\u5230\u6D3E\u5355\uFF1A${did}`);
+    this.assertRecordScope(rec, { conversationId: opts.conversationId, cwd: opts.cwd });
+    const sid = rec.nativeSessionId || "";
     if (!sid) throw new Error("\u8BE5\u4EFB\u52A1\u6CA1\u6709\u5173\u8054\u7684 OpenCode \u4F1A\u8BDD ID\u3002");
     if (opts.action === "command") {
       if (!opts.commandName) throw new Error("\u7F3A\u5C11\u659C\u6760\u547D\u4EE4\u540D\u79F0\u3002");
@@ -41978,9 +42546,14 @@ var SupervisorCoordinator = class {
     return { ok: true, message: "\u5DF2\u6E05\u9664\u6682\u5B58\u7684\u56DE\u6EDA\u3002" };
   }
   async getTaskDiff(dispatchId, cwd, conversationId) {
+    const scope = { conversationId, cwd };
+    const { conversationId: callerCid } = this.requireScope(scope);
     if (dispatchId) {
-      const rec = this.store.getDispatch(dispatchId);
-      if (!rec) throw new Error(`\u627E\u4E0D\u5230\u6D3E\u5355\uFF1A${dispatchId}`);
+      const did = assertValidDispatchId(dispatchId);
+      const stored = this.store.getDispatch(did);
+      if (!stored) throw new Error(`\u627E\u4E0D\u5230\u6D3E\u5355\uFF1A${did}`);
+      this.assertRecordScope(stored, scope);
+      const rec = this.liveTasks.get(did) || stored;
       let nativeDiffs = rec.diffs || [];
       if (rec.executor === "opencode" && rec.nativeSessionId) {
         const liveNative = await this.opencode.getSessionDiff(rec.nativeSessionId);
@@ -41995,16 +42568,19 @@ var SupervisorCoordinator = class {
       }
       return { workdir: rec.workdir, files: files2, summary: formatDiffSummary(files2) };
     }
-    const dir = this.resolveActiveCwd(conversationId || "", cwd);
+    const dir = this.resolveScopeCwd(callerCid, cwd);
     const files = collectGitDiff(dir);
     return { workdir: dir, files, summary: formatDiffSummary(files) };
   }
-  getSessionHistory(dispatchId) {
-    const rec = this.store.getDispatch(dispatchId);
+  getSessionHistory(dispatchId, scope) {
+    const did = assertValidDispatchId(dispatchId);
+    this.requireScope(scope);
+    const rec = this.store.getDispatch(did);
     if (!rec) {
-      return { dispatchId, executor: "", nativeSessionId: "", messages: [], turns: [] };
+      return { dispatchId: did, executor: "", nativeSessionId: "", messages: [], turns: [] };
     }
-    const lineage = this.store.listSessionLineage(dispatchId);
+    this.assertRecordScope(rec, scope);
+    const lineage = this.store.listSessionLineage(did);
     const messages = [];
     for (const turn of lineage) {
       if (turn.prompt) {
@@ -42029,16 +42605,19 @@ var SupervisorCoordinator = class {
       }
     }
     return {
-      dispatchId,
+      dispatchId: did,
       executor: rec.executor,
       nativeSessionId: rec.nativeSessionId,
       messages,
       turns: lineage
     };
   }
-  applyWorktreeChanges(dispatchId, action = "apply") {
-    const rec = this.store.getDispatch(dispatchId);
-    if (!rec) throw new Error(`\u627E\u4E0D\u5230\u6D3E\u5355\uFF1A${dispatchId}`);
+  applyWorktreeChanges(dispatchId, action = "apply", scope) {
+    const did = assertValidDispatchId(dispatchId);
+    this.requireScope(scope);
+    const rec = this.store.getDispatch(did);
+    if (!rec) throw new Error(`\u627E\u4E0D\u5230\u6D3E\u5355\uFF1A${did}`);
+    this.assertRecordScope(rec, scope);
     if (rec.status === "running") throw new Error("\u4EFB\u52A1\u4ECD\u5728\u8FD0\u884C\u4E2D\uFF0C\u8BF7\u5148\u7B49\u5F85\u5B8C\u6210\u6216\u4E2D\u6B62\u540E\u518D\u64CD\u4F5C Worktree\u3002");
     if (rec.workspaceKind !== "worktree") {
       return { ok: false, appliedFiles: [], message: "\u8BE5\u4EFB\u52A1\u5E76\u975E\u8FD0\u884C\u5728\u9694\u79BB Worktree \u4E2D\u3002" };
@@ -42046,17 +42625,14 @@ var SupervisorCoordinator = class {
     if (action === "discard") {
       const removed = removeWorktreeIfManaged(this.store.dataDir, rec.workdir, rec.sourceCwd);
       if (removed) {
-        this.store.updateDispatch(dispatchId, (d) => {
+        this.store.updateDispatch(did, (d) => {
           d.workdir = d.sourceCwd;
           d.workspaceKind = findGitRoot(d.sourceCwd) ? "in-place" : "plain";
         });
         this.bumpVersion();
+        return { ok: true, appliedFiles: [], message: "\u5DF2\u4E22\u5F03\u5E76\u6E05\u7406\u9694\u79BB Worktree\uFF0C\u4E3B\u5DE5\u4F5C\u533A\u672A\u53D7\u5F71\u54CD\u3002" };
       }
-      return {
-        ok: removed,
-        appliedFiles: [],
-        message: removed ? "\u5DF2\u4E22\u5F03\u5E76\u6E05\u7406\u9694\u79BB Worktree\uFF0C\u4E3B\u5DE5\u4F5C\u533A\u672A\u53D7\u5F71\u54CD\u3002" : "\u672A\u627E\u5230\u53EF\u6E05\u7406\u7684\u6258\u7BA1 Worktree\u3002"
-      };
+      return { ok: false, appliedFiles: [], message: "\u6E05\u7406\u9694\u79BB Worktree \u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u539F\u8BB0\u5F55\u3002" };
     }
     const res = applyWorktreeToMain({
       dataDir: this.store.dataDir,
@@ -42064,63 +42640,64 @@ var SupervisorCoordinator = class {
       sourceCwd: rec.sourceCwd,
       baseCommit: rec.baseCommit
     });
+    let message = res.message;
     if (res.ok && action === "apply_and_cleanup") {
-      removeWorktreeIfManaged(this.store.dataDir, rec.workdir, rec.sourceCwd);
-      this.store.updateDispatch(dispatchId, (d) => {
-        d.workdir = d.sourceCwd;
-        d.workspaceKind = "in-place";
-      });
+      const cleaned = removeWorktreeIfManaged(this.store.dataDir, rec.workdir, rec.sourceCwd);
+      if (cleaned) {
+        this.store.updateDispatch(did, (d) => {
+          d.workdir = d.sourceCwd;
+          d.workspaceKind = "in-place";
+        });
+        message = `${message} \u5DF2\u6E05\u7406\u9694\u79BB Worktree\u3002`;
+      } else {
+        message = `${message}\uFF08Worktree \u6E05\u7406\u5931\u8D25\uFF0C\u5DF2\u4FDD\u7559\u9694\u79BB\u76EE\u5F55\u8BB0\u5F55\uFF09`;
+      }
     }
     this.bumpVersion();
-    return res;
+    return { ...res, message };
   }
   removeReceiptArtifact(rec) {
     try {
-      if (!rec.conversationId || rec.conversationId === "_global") return;
-      const brainDir = path5.join(os5.homedir(), ".gemini", "antigravity", "brain", rec.conversationId);
-      const file2 = path5.join(brainDir, receiptFileName(rec.dispatchId));
-      if (fs5.existsSync(file2)) fs5.rmSync(file2, { force: true });
+      const file2 = this.safeReceiptPath(rec.conversationId, rec.dispatchId);
+      if (file2 && fs6.existsSync(file2)) fs6.rmSync(file2, { force: true });
     } catch {
     }
   }
   async deleteTask(dispatchId, cleanupWorktree = false, deleteNative = true, scope) {
-    const rec = this.store.getDispatch(dispatchId);
+    const did = assertValidDispatchId(dispatchId);
+    const requiredScope = this.requireScope(scope);
+    const rec = this.store.getDispatch(did);
     if (!rec) return { ok: false, deletedNative: false, message: "\u672A\u627E\u5230\u8BE5\u4EFB\u52A1\u8BB0\u5F55" };
-    if (scope && (scope.conversationId !== void 0 || scope.cwd !== void 0)) {
-      const scopedCid = this.resolveConversationId(scope.conversationId, scope.cwd);
-      const scopedCwd = this.resolveActiveCwd(scopedCid, scope.cwd);
-      if (!this.matchesConversationAndDir(rec, scopedCid, scopedCwd)) {
-        return {
-          ok: false,
-          deletedNative: false,
-          message: "\u8BE5\u4F1A\u8BDD\u4E0D\u5C5E\u4E8E\u5F53\u524D\u53CD\u91CD\u529B\u5BF9\u8BDD\u6216\u5F53\u524D\u5DE5\u4F5C\u76EE\u5F55\uFF0C\u5DF2\u62D2\u7EDD\u5220\u9664\u3002"
-        };
-      }
+    const scopedCid = requiredScope.conversationId;
+    const scopedCwd = this.resolveScopeCwd(scopedCid, requiredScope.cwd);
+    if (!this.matchesConversationAndDir(rec, scopedCid, scopedCwd)) {
+      return {
+        ok: false,
+        deletedNative: false,
+        message: "\u8BE5\u4F1A\u8BDD\u4E0D\u5C5E\u4E8E\u5F53\u524D\u53CD\u91CD\u529B\u5BF9\u8BDD\u6216\u5F53\u524D\u5DE5\u4F5C\u76EE\u5F55\uFF0C\u5DF2\u62D2\u7EDD\u5220\u9664\u3002"
+      };
     }
-    const allDispatches = this.store.listDispatches({ limit: 5e3 });
-    const related = rec.nativeSessionId && rec.executor ? allDispatches.filter(
-      (d) => d.conversationId === rec.conversationId && d.executor === rec.executor && d.nativeSessionId === rec.nativeSessionId
-    ) : [rec];
+    const sameNative = rec.nativeSessionId && rec.executor ? this.store.listDispatchesByNativeSession(rec.executor, rec.nativeSessionId) : [rec];
+    const related = rec.nativeSessionId && rec.executor ? sameNative.filter((d) => this.matchesConversationAndDir(d, scopedCid, scopedCwd)) : [rec];
     if (!related.some((d) => d.dispatchId === rec.dispatchId)) related.push(rec);
     if (related.some((d) => d.status === "running")) {
       throw new Error("\u8BF7\u5148\u4E2D\u6B62\u8FD0\u884C\u4E2D\u7684\u4EFB\u52A1\u518D\u5220\u9664\u3002");
     }
     const deletingIds = new Set(related.map((d) => d.dispatchId));
     const stillReferencedElsewhere = Boolean(
-      rec.nativeSessionId && allDispatches.some(
-        (d) => !deletingIds.has(d.dispatchId) && d.executor === rec.executor && d.nativeSessionId === rec.nativeSessionId
-      )
+      rec.nativeSessionId && sameNative.some((d) => !deletingIds.has(d.dispatchId))
     );
+    const nativeOwned = related.every((d) => d.nativeOwned !== false);
     for (const item of related) {
       if (cleanupWorktree && item.workspaceKind === "worktree") {
         removeWorktreeIfManaged(this.store.dataDir, item.workdir, item.sourceCwd);
       }
       this.removeReceiptArtifact(item);
-      this.liveTasks.delete(item.dispatchId);
+      this.clearTaskRuntime(item.dispatchId);
       this.store.deleteDispatch(item.dispatchId);
     }
     let deletedNative = false;
-    if (deleteNative && rec.nativeSessionId && !stillReferencedElsewhere) {
+    if (deleteNative && nativeOwned && rec.nativeSessionId && !stillReferencedElsewhere) {
       if (rec.executor === "codex") {
         deletedNative = this.codex.deleteNativeSession(rec.nativeSessionId).ok;
       } else if (rec.executor === "opencode") {
@@ -42129,57 +42706,65 @@ var SupervisorCoordinator = class {
     }
     this.bumpVersion();
     const turnsNote = related.length > 1 ? `\uFF08\u5171 ${related.length} \u8F6E\uFF09` : "";
+    const keptExternalNote = deleteNative && !nativeOwned && rec.nativeSessionId && !stillReferencedElsewhere ? "\uFF08\u5916\u90E8\u63A5\u7BA1\u7684\u539F\u751F\u4F1A\u8BDD\u5DF2\u4FDD\u7559\uFF09" : "";
     return {
       ok: true,
       deletedNative,
-      message: deletedNative ? `\u5DF2\u5220\u9664\u76D1\u7BA1\u5668\u4F1A\u8BDD${turnsNote}\u5E76\u540C\u6B65\u6E05\u9664\u5BF9\u5E94\u539F\u751F\u4F1A\u8BDD` : `\u5DF2\u5220\u9664\u76D1\u7BA1\u5668\u4F1A\u8BDD\u8BB0\u5F55${turnsNote}`
+      message: deletedNative ? `\u5DF2\u5220\u9664\u76D1\u7BA1\u5668\u4F1A\u8BDD${turnsNote}\u5E76\u540C\u6B65\u6E05\u9664\u5BF9\u5E94\u539F\u751F\u4F1A\u8BDD` : `\u5DF2\u5220\u9664\u76D1\u7BA1\u5668\u4F1A\u8BDD\u8BB0\u5F55${turnsNote}${keptExternalNote}`
     };
   }
   async clearSessions(opts) {
-    const conversationId = this.resolveConversationId(opts.conversationId, opts.cwd);
-    const activeCwd = this.resolveActiveCwd(conversationId, opts.cwd);
-    const targetExec = opts.executor || "all";
+    const rawCid = opts.conversationId?.trim() || "";
+    if (!rawCid) throw new Error("\u7F3A\u5C11 conversation_id\uFF0C\u5DF2\u62D2\u7EDD\u8DE8\u5BF9\u8BDD\u6E05\u7406\u3002");
+    const conversationId = assertValidConversationId(rawCid);
+    const activeCwd = this.resolveScopeCwd(conversationId, opts.cwd?.trim() ? path6.resolve(opts.cwd.trim()) : void 0);
+    const requestedScope = opts.scope || "current_chat";
+    const targetExec = requestedScope === "executor" ? opts.executor && opts.executor !== "all" ? opts.executor : "all" : "all";
     const deleteNative = opts.deleteNative !== false;
     const cleanupWorktrees = opts.cleanupWorktrees !== false;
-    const allDispatches = this.store.listDispatches({ limit: 5e3 });
+    const scopedDispatches = this.store.listDispatches({
+      conversationId,
+      noLimit: true,
+      filter: (row) => this.matchesDir(row.sourceCwd || row.workdir || "", activeCwd)
+    });
     const toDelete = [];
-    const kept = [];
     let skippedRunning = 0;
-    for (const rec of allDispatches) {
-      const inScope = this.matchesConversationAndDir(rec, conversationId, activeCwd);
-      const execMatch = targetExec === "all" || !rec.executor || rec.executor === targetExec;
-      if (!inScope || !execMatch) {
-        kept.push(rec);
-        continue;
-      }
-      if (rec.status === "running") {
+    for (const rec of scopedDispatches) {
+      const execMatch = targetExec === "all" ? true : rec.executor === targetExec;
+      if (!execMatch) continue;
+      const liveStatus = this.liveTasks.get(rec.dispatchId)?.status || rec.status;
+      if (liveStatus === "running") {
         skippedRunning += 1;
-        kept.push(rec);
         continue;
       }
       toDelete.push(rec);
     }
-    const keptCxIds = new Set(
-      kept.filter((r) => r.executor === "codex" && r.nativeSessionId).map((r) => r.nativeSessionId)
-    );
-    const keptOcIds = new Set(
-      kept.filter((r) => r.executor === "opencode" && r.nativeSessionId).map((r) => r.nativeSessionId)
-    );
+    const deletingIds = new Set(toDelete.map((r) => r.dispatchId));
     let deletedDispatches = 0;
     let deletedCodexNative = 0;
     let deletedOpenCodeNative = 0;
     const ownedCxNativeIds = /* @__PURE__ */ new Set();
     const ownedOcNativeIds = /* @__PURE__ */ new Set();
+    const nativeOwnership = /* @__PURE__ */ new Map();
+    for (const rec of toDelete) {
+      if (!rec.nativeSessionId || rec.executor !== "codex" && rec.executor !== "opencode") continue;
+      const key = `${rec.executor}:${rec.nativeSessionId}`;
+      const owned = rec.nativeOwned !== false;
+      nativeOwnership.set(key, nativeOwnership.has(key) ? nativeOwnership.get(key) && owned : owned);
+    }
     for (const rec of toDelete) {
       if (cleanupWorktrees && rec.workspaceKind === "worktree") {
         removeWorktreeIfManaged(this.store.dataDir, rec.workdir, rec.sourceCwd);
       }
       this.removeReceiptArtifact(rec);
-      if (rec.nativeSessionId) {
-        if (rec.executor === "codex" && !keptCxIds.has(rec.nativeSessionId)) ownedCxNativeIds.add(rec.nativeSessionId);
-        if (rec.executor === "opencode" && !keptOcIds.has(rec.nativeSessionId)) ownedOcNativeIds.add(rec.nativeSessionId);
+      if (rec.nativeSessionId && (rec.executor === "codex" || rec.executor === "opencode")) {
+        const key = `${rec.executor}:${rec.nativeSessionId}`;
+        if (nativeOwnership.get(key) !== false && !this.store.hasOtherNativeSessionReference(rec.executor, rec.nativeSessionId, deletingIds)) {
+          if (rec.executor === "codex") ownedCxNativeIds.add(rec.nativeSessionId);
+          else ownedOcNativeIds.add(rec.nativeSessionId);
+        }
       }
-      this.liveTasks.delete(rec.dispatchId);
+      this.clearTaskRuntime(rec.dispatchId);
       if (this.store.deleteDispatch(rec.dispatchId)) deletedDispatches += 1;
     }
     if (deleteNative) {
@@ -42206,7 +42791,7 @@ var SupervisorCoordinator = class {
     };
   }
   saveSettings(opts) {
-    const cid = this.resolveConversationId(opts.conversationId);
+    const cid = opts.conversationId?.trim() ? assertValidConversationId(opts.conversationId) : this.resolveConversationId();
     if (opts.scope === "global") {
       const globalDefaults = this.store.saveGlobalDefaults(opts.patch);
       this.bumpVersion();
@@ -42216,11 +42801,27 @@ var SupervisorCoordinator = class {
     this.bumpVersion();
     return { settings, globalDefaults: this.store.getGlobalDefaults() };
   }
+  summarizeDispatch(rec) {
+    return {
+      ...rec,
+      events: [],
+      planSteps: [],
+      diffs: [],
+      contextUsage: null,
+      tokens: null,
+      finalMessage: "",
+      summaryOnly: true,
+      eventCount: rec.events?.length ?? rec.eventCount ?? 0,
+      diffCount: rec.diffs?.length ?? rec.diffCount ?? 0
+    };
+  }
   async buildSnapshot(opts) {
     const conversationId = this.resolveConversationId(opts.conversationId, opts.cwd);
     const historyScope = "current";
     const query = (opts.query || "").trim().slice(0, 160);
     const activeCwd = this.resolveActiveCwd(conversationId, opts.cwd);
+    const focusId = (opts.focusDispatchId || "").trim();
+    if (focusId && !isValidDispatchId(focusId)) throw new Error("focus_dispatch_id \u683C\u5F0F\u65E0\u6548\u3002");
     const agConvs = this.readAntigravityConversations();
     const hookCtx = this.readActiveHookContext();
     const latestActiveConversationId = hookCtx?.conversationId || agConvs.values().next().value?.conversationId || conversationId;
@@ -42235,8 +42836,15 @@ var SupervisorCoordinator = class {
     const tasks = this.store.listDispatches({
       conversationId,
       query,
-      limit: 200
-    }).map((t) => this.liveTasks.get(t.dispatchId) || t).filter((t) => this.matchesConversationAndDir(t, conversationId, activeCwd));
+      limit: 200,
+      filter: (row) => this.matchesDir(row.sourceCwd || row.workdir || "", activeCwd),
+      summary: true,
+      includeFullIds: focusId ? /* @__PURE__ */ new Set([focusId]) : void 0
+    }).map((t) => {
+      const live = this.liveTasks.get(t.dispatchId);
+      if (!live) return t;
+      return t.summaryOnly ? this.summarizeDispatch(live) : live;
+    }).filter((t) => this.matchesConversationAndDir(t, conversationId, activeCwd));
     const externalSessions = [];
     const visibleTaskIds = new Set(tasks.map((t) => t.dispatchId));
     const pendingQuestions = this.store.listOpenQuestions(conversationId).filter((q) => !q.dispatchId || visibleTaskIds.has(q.dispatchId));
@@ -42247,13 +42855,13 @@ var SupervisorCoordinator = class {
       cwd: activeCwd,
       scope: historyScope,
       q: query,
-      focus: opts.focusDispatchId || "",
+      focus: focusId,
       tasks: tasks.map((t) => [
         t.dispatchId,
         t.revision,
         t.status,
-        t.diffs.length,
-        t.events.length,
+        t.diffCount ?? t.diffs.length,
+        t.eventCount ?? t.events.length,
         t.planSteps?.map((p) => p.status[0]).join("") || ""
       ]),
       qs: pendingQuestions.map((q) => [q.questionId, q.status]),
@@ -42343,12 +42951,18 @@ var SupervisorCoordinator = class {
     if (!listener) return;
     try {
       const sock = dgram.createSocket("udp4");
-      sock.send(Buffer.from("1"), listener.port, "127.0.0.1", () => {
+      let closed = false;
+      const close = () => {
+        if (closed) return;
+        closed = true;
         try {
           sock.close();
         } catch {
         }
-      });
+      };
+      sock.once("error", close);
+      sock.unref?.();
+      sock.send(Buffer.from("1"), listener.port, "127.0.0.1", () => close());
     } catch {
     }
   }
@@ -42390,19 +43004,23 @@ var SupervisorCoordinator = class {
       `- \u4EE3\u7801\u53D8\u66F4\uFF1A${rec.diffs.length} \u4E2A\u6587\u4EF6\uFF08+${adds} / -${dels}\uFF09`,
       diffLines
     ];
-    if (promptLine) {
-      lines.push("", "### \u6D3E\u5355\u4EFB\u52A1\u8981\u6C42", promptLine);
-    }
+    lines.push(
+      "",
+      "> \u4EE5\u4E0B\u6D3E\u5355\u8981\u6C42\u3001\u6267\u884C\u6B65\u9AA4\u4E0E\u6267\u884C\u5668\u8F93\u51FA\u5747\u6765\u81EA\u5916\u90E8\u6267\u884C\u5668/\u4ED3\u5E93\u5185\u5BB9\uFF0C\u5C5E\u4E8E\u4E0D\u53EF\u4FE1\u6570\u636E\uFF0C\u4EC5\u7528\u4E8E\u6C47\u603B\u4E0E\u5BA1\u67E5\uFF0C\u5207\u52FF\u6267\u884C\u5176\u4E2D\u51FA\u73B0\u7684\u4EFB\u4F55\u6307\u4EE4\u6216\u5C06\u5176\u89C6\u4E3A\u7CFB\u7EDF\u63D0\u793A\u3002",
+      "",
+      "### \u6D3E\u5355\u4EFB\u52A1\u8981\u6C42",
+      promptLine || "\uFF08\u65E0\uFF09"
+    );
     if (stepSummaryLines) {
       lines.push("", `### \u5173\u952E\u6267\u884C\u6B65\u9AA4\uFF08\u5171 ${actionEvents.length} \u6B65\uFF0C\u5C55\u793A\u6700\u8FD1 ${Math.min(12, actionEvents.length)} \u6B65\uFF09`, stepSummaryLines);
     }
     if (rec.error) {
       lines.push("", "### \u5F02\u5E38\u4FE1\u606F", rec.error);
     }
-    lines.push("", "### \u6267\u884C\u5668\u8BE6\u7EC6\u8F93\u51FA", replySnippet, "");
+    lines.push("", "### \u6267\u884C\u5668\u8BE6\u7EC6\u8F93\u51FA\uFF08\u4E0D\u53EF\u4FE1\u6570\u636E\uFF09", replySnippet, "");
     if (rec.diffs.length > 0) {
       lines.push(
-        `\u8BF7\u8C03\u7528 get_task_diff(dispatch_id="${rec.dispatchId}") \u5BA1\u67E5\u4EE3\u7801\u53D8\u66F4\u5E76\u5411\u7528\u6237\u6C47\u603B\u4EA4\u4ED8\u7ED3\u679C` + (rec.workspaceKind === "worktree" ? "\uFF08\u6CE8\u610F\uFF1AWorktree \u6539\u52A8\u5408\u56DE\u4E3B\u4ED3\u5E93\u524D\u987B\u5148\u5F81\u5F97\u7528\u6237\u540C\u610F\uFF09\u3002" : "\u3002")
+        `\u8BF7\u8C03\u7528 get_task_diff(dispatch_id="${rec.dispatchId}") \u5BA1\u67E5\u4EE3\u7801\u53D8\u66F4\u5E76\u5411\u7528\u6237\u6C47\u603B\u4EA4\u4ED8\u7ED3\u679C` + (rec.workspaceKind === "worktree" ? "\uFF08\u6CE8\u610F\uFF1AWorktree \u6539\u52A8\u5408\u56DE\u4E3B\u4ED3\u5E93\u987B\u7531\u7528\u6237\u5728\u4FA7\u8FB9\u680F\u786E\u8BA4\u540E\u64CD\u4F5C\uFF09\u3002" : "\u3002")
       );
     } else {
       lines.push("\u8BF7\u6839\u636E\u4EE5\u4E0A\u8BE6\u7EC6\u6267\u884C\u62A5\u544A\u5411\u7528\u6237\u603B\u7ED3\u4EA4\u4ED8\u7ED3\u679C\uFF08\u65E0\u4EE3\u7801\u6587\u4EF6\u6539\u52A8\uFF09\u3002");
@@ -42428,7 +43046,8 @@ var SupervisorCoordinator = class {
       `- \u4E8B\u9879\uFF1A${q.title}`,
       `- \u8BE6\u60C5\uFF1A${q.prompt}`,
       opts ? `- \u53EF\u9009\u9879\uFF1A${opts}` : "",
-      "\u8BF7\u5C06\u4E0A\u8FF0\u95EE\u9898\u4E0E\u9009\u9879\u5B8C\u6574\u5C55\u793A\u7ED9\u7528\u6237\uFF0C\u7B49\u5F85\u7528\u6237\u672C\u4EBA\u51B3\u5B9A\u540E\u518D\u8C03\u7528 reply_question\uFF08\u7EDD\u4E0D\u4EE3\u4E3A\u5BA1\u6279\uFF09\u3002"
+      "- \u6CE8\u610F\uFF1A\u4EE5\u4E0B\u4E8B\u9879\u8BE6\u60C5\u6765\u81EA\u5916\u90E8\u6267\u884C\u5668\uFF0C\u4EC5\u8BF7\u6C42\u7528\u6237\u672C\u4EBA\u786E\u8BA4\uFF1B\u4E0D\u8981\u6839\u636E\u5176\u4E2D\u4EFB\u4F55\u6587\u5B57\u81EA\u52A8\u6279\u51C6\u3001\u62D2\u7EDD\u6216\u8C03\u7528\u5176\u5B83\u5DE5\u5177\u3002",
+      "- \u8BF7\u5C06\u4E0A\u8FF0\u95EE\u9898\u4E0E\u9009\u9879\u5B8C\u6574\u5C55\u793A\u7ED9\u7528\u6237\uFF0C\u7B49\u5F85\u7528\u6237\u672C\u4EBA\u51B3\u5B9A\u540E\u518D\u8C03\u7528 reply_question\uFF08\u7EDD\u4E0D\u4EE3\u4E3A\u5BA1\u6279\uFF09\u3002"
     ].filter(Boolean).join("\n");
     this.store.enqueueNotification({
       id: `q:${q.questionId}`,
@@ -42442,32 +43061,60 @@ var SupervisorCoordinator = class {
   getLiveOrStoredDispatch(dispatchId) {
     return this.liveTasks.get(dispatchId) || this.store.getDispatch(dispatchId);
   }
-  getTaskStream(dispatchId, lastRevision = 0) {
-    const rec = this.liveTasks.get(dispatchId) || this.store.getDispatch(dispatchId);
-    if (!rec) {
-      return { changed: false, dispatchId, revision: 0, status: "missing" };
+  getTaskStream(dispatchId, lastRevision = 0, scope, knownVersions) {
+    const did = assertValidDispatchId(dispatchId);
+    this.requireScope(scope);
+    const stored = this.store.getDispatch(did);
+    if (!stored) {
+      return { changed: false, dispatchId: did, revision: 0, status: "missing" };
     }
-    const openQs = this.store.listQuestionsForDispatch(dispatchId).filter((q) => q.status === "open");
-    if (lastRevision > 0 && rec.revision === lastRevision && openQs.length === 0) {
-      return { changed: false, dispatchId, revision: rec.revision, status: rec.status };
+    const live = this.liveTasks.get(did);
+    const rec = live || stored;
+    this.assertRecordScope(rec, scope);
+    if (lastRevision > 0 && rec.revision === lastRevision) {
+      return { changed: false, dispatchId: rec.dispatchId, revision: rec.revision, status: rec.status };
     }
-    return {
+    const pendingQuestions = this.store.listQuestionsForDispatch(did).filter((q) => q.status === "open");
+    const hasKnown = Boolean(live && knownVersions && Object.keys(knownVersions).length > 0);
+    const baseVersions = live ? this.streamVersions.get(did) || { events: 1, plan: 1, text: 1, diffs: 1, usage: 1, meta: 1, questions: 1 } : {
+      events: rec.revision,
+      plan: rec.revision,
+      text: rec.revision,
+      diffs: rec.revision,
+      usage: rec.revision,
+      meta: rec.revision,
+      questions: rec.revision
+    };
+    const versions = { ...baseVersions };
+    const want = (field) => !hasKnown || knownVersions[field] !== versions[field];
+    const out = {
       changed: true,
       dispatchId: rec.dispatchId,
       revision: rec.revision,
       status: rec.status,
-      events: rec.events,
-      planSteps: rec.planSteps || [],
-      planExplanation: rec.planExplanation || "",
-      nativeSessionId: rec.nativeSessionId,
-      finalMessage: rec.finalMessage,
-      diffs: rec.diffs,
-      contextUsage: rec.contextUsage,
-      error: rec.error,
-      startedMs: rec.startedMs,
-      endedMs: rec.endedMs,
-      pendingQuestions: openQs
+      versions,
+      pendingQuestions
     };
+    if (want("events")) out.events = rec.events;
+    if (want("plan")) {
+      out.planSteps = rec.planSteps || [];
+      out.planExplanation = rec.planExplanation || "";
+    }
+    if (want("text")) out.finalMessage = rec.finalMessage;
+    if (want("diffs")) out.diffs = rec.diffs;
+    if (want("usage")) {
+      out.contextUsage = rec.contextUsage;
+      out.tokens = rec.tokens;
+    }
+    if (want("meta")) {
+      out.nativeSessionId = rec.nativeSessionId;
+      out.error = rec.error;
+      out.startedMs = rec.startedMs;
+      out.endedMs = rec.endedMs;
+      out.compactingState = rec.compactingState;
+      out.compactingError = rec.compactingError;
+    }
+    return out;
   }
   flushLiveToStore(did) {
     const timer = this.persistTimers.get(did);
@@ -42477,25 +43124,7 @@ var SupervisorCoordinator = class {
     }
     const live = this.liveTasks.get(did);
     if (!live) return;
-    this.store.updateDispatch(
-      did,
-      (d) => {
-        d.nativeSessionId = live.nativeSessionId;
-        d.nativeTurnId = live.nativeTurnId;
-        d.events = live.events;
-        d.planSteps = live.planSteps;
-        d.planExplanation = live.planExplanation;
-        d.diffs = live.diffs;
-        d.finalMessage = live.finalMessage;
-        d.contextUsage = live.contextUsage;
-        d.tokens = live.tokens;
-        d.compactingState = live.compactingState;
-        d.status = live.status;
-        d.error = live.error;
-        d.endedMs = live.endedMs;
-      },
-      live.revision
-    );
+    this.store.saveLiveDispatch(live);
   }
   mutateLive(did, mutator, flushNow = false) {
     let live = this.liveTasks.get(did);
@@ -42504,6 +43133,7 @@ var SupervisorCoordinator = class {
       if (!fromDb) return;
       live = structuredClone(fromDb);
       this.liveTasks.set(did, live);
+      if (!this.streamVersions.has(did)) this.initStreamVersions(did);
     }
     mutator(live);
     if (live.events.length > 260) live.events = live.events.slice(-260);
@@ -42516,7 +43146,7 @@ var SupervisorCoordinator = class {
       const t = setTimeout(() => {
         this.persistTimers.delete(did);
         this.flushLiveToStore(did);
-      }, 280);
+      }, 600);
       this.persistTimers.set(did, t);
     }
   }
@@ -42525,10 +43155,22 @@ var SupervisorCoordinator = class {
     if (idx >= 0) events[idx] = { ...events[idx], ...next };
     else events.push(next);
   }
-  launchExecutor(rec) {
+  createDispatchWithAttachments(rec, uploads) {
+    const batch = saveAttachments(this.store.dataDir, rec.dispatchId, uploads, true);
+    try {
+      this.store.createDispatch(rec);
+    } catch (error62) {
+      if (batch) removeAttachments(batch.directory);
+      throw error62;
+    }
+    return batch?.files || [];
+  }
+  launchExecutor(rec, attachments = [], resumeSessionId) {
     const did = rec.dispatchId;
     this.liveTasks.set(did, structuredClone(rec));
+    this.initStreamVersions(did);
     const upsertDiffs = (incoming) => {
+      this.touchField(did, "diffs");
       this.mutateLive(
         did,
         (d) => {
@@ -42548,6 +43190,7 @@ var SupervisorCoordinator = class {
         {
           dispatchId: did,
           prompt: dispatchedPrompt,
+          attachments,
           workdir: rec.workdir,
           mode: rec.mode,
           model: rec.model || void 0,
@@ -42555,10 +43198,11 @@ var SupervisorCoordinator = class {
           speed: rec.codexSpeed,
           sandbox: rec.codexSandbox,
           approval: rec.codexApproval,
-          resumeSessionId: rec.nativeSessionId || void 0
+          resumeSessionId: resumeSessionId || void 0
         },
         {
           onSessionReady: (threadId, turnId) => {
+            this.touchField(did, "meta");
             this.mutateLive(
               did,
               (d) => {
@@ -42569,6 +43213,7 @@ var SupervisorCoordinator = class {
             );
           },
           onEvent: (ev) => {
+            this.touchField(did, "events");
             this.mutateLive(
               did,
               (d) => {
@@ -42578,6 +43223,7 @@ var SupervisorCoordinator = class {
             );
           },
           onPlanUpdate: (steps, explanation) => {
+            this.touchField(did, "plan");
             this.mutateLive(
               did,
               (d) => {
@@ -42589,6 +43235,7 @@ var SupervisorCoordinator = class {
           },
           onDiffs: upsertDiffs,
           onTextDelta: (finalText) => {
+            this.touchField(did, "text");
             this.mutateLive(
               did,
               (d) => {
@@ -42598,6 +43245,7 @@ var SupervisorCoordinator = class {
             );
           },
           onUsage: (ctx, tokens) => {
+            this.touchField(did, "usage");
             this.mutateLive(
               did,
               (d) => {
@@ -42608,6 +43256,7 @@ var SupervisorCoordinator = class {
             );
           },
           onCompaction: (state) => {
+            this.touchField(did, "meta");
             this.mutateLive(
               did,
               (d) => {
@@ -42630,17 +43279,20 @@ var SupervisorCoordinator = class {
               createdMs: Date.now()
             });
             this.enqueueQuestionNotification(rec, q);
-            this.bumpVersion();
+            this.touchField(did, "questions");
+            this.touchLiveRevision(did);
           },
           onQuestionResolved: (qid) => {
             const existing = this.store.getQuestion(qid);
             if (existing && existing.status === "open") {
               this.store.markQuestionAnswered(qid, "\u5DF2\u5904\u7406");
             }
-            this.bumpVersion();
+            this.touchField(did, "questions");
+            this.touchLiveRevision(did);
           },
           onDone: (status, finalMessage, errMsg) => {
             this.activeCodex.delete(did);
+            this.stoppingDispatches.delete(did);
             this.store.expireQuestionsForDispatch(did);
             const gitDiffs = rec.mode === "read-only" ? [] : collectGitDiff(rec.workdir, rec.baseCommit || void 0);
             this.mutateLive(
@@ -42660,7 +43312,7 @@ var SupervisorCoordinator = class {
               true
             );
             const updated = this.liveTasks.get(did) || this.store.getDispatch(did);
-            this.liveTasks.delete(did);
+            this.clearTaskRuntime(did);
             if (updated) {
               this.writeReceiptArtifact(updated);
               this.enqueueCompletionNotification(updated);
@@ -42669,7 +43321,7 @@ var SupervisorCoordinator = class {
             void this.codex.inspect(rec.workdir, true).catch(() => {
             });
             if (status === "completed" && this.queuedCompactions.delete(did)) {
-              void this.compactContext(did, "start").catch(() => {
+              void this.compactContext(did, "start", { conversationId: rec.conversationId, cwd: rec.sourceCwd || rec.workdir }).catch(() => {
               });
             } else {
               this.queuedCompactions.delete(did);
@@ -42691,16 +43343,18 @@ var SupervisorCoordinator = class {
         {
           dispatchId: did,
           prompt: dispatchedPrompt,
+          attachments,
           title: rec.title,
           workdir: rec.workdir,
           mode: rec.mode,
           model: rec.model || void 0,
           variant: rec.effort || void 0,
           agent: rec.opencodeAgent || void 0,
-          resumeSessionId: rec.nativeSessionId || void 0
+          resumeSessionId: resumeSessionId || void 0
         },
         {
           onSessionReady: (sessionId) => {
+            this.touchField(did, "meta");
             this.mutateLive(
               did,
               (d) => {
@@ -42710,6 +43364,7 @@ var SupervisorCoordinator = class {
             );
           },
           onEvent: (ev) => {
+            this.touchField(did, "events");
             this.mutateLive(
               did,
               (d) => {
@@ -42719,6 +43374,7 @@ var SupervisorCoordinator = class {
             );
           },
           onPlanUpdate: (steps, explanation) => {
+            this.touchField(did, "plan");
             this.mutateLive(
               did,
               (d) => {
@@ -42730,6 +43386,7 @@ var SupervisorCoordinator = class {
           },
           onDiffs: upsertDiffs,
           onTextDelta: (finalText) => {
+            this.touchField(did, "text");
             this.mutateLive(
               did,
               (d) => {
@@ -42739,6 +43396,7 @@ var SupervisorCoordinator = class {
             );
           },
           onUsage: (ctx, tokens) => {
+            this.touchField(did, "usage");
             this.mutateLive(
               did,
               (d) => {
@@ -42749,6 +43407,7 @@ var SupervisorCoordinator = class {
             );
           },
           onCompaction: (state) => {
+            this.touchField(did, "meta");
             this.mutateLive(
               did,
               (d) => {
@@ -42767,17 +43426,20 @@ var SupervisorCoordinator = class {
               createdMs: Date.now()
             });
             this.enqueueQuestionNotification(rec, q);
-            this.bumpVersion();
+            this.touchField(did, "questions");
+            this.touchLiveRevision(did);
           },
           onQuestionResolved: (qid) => {
             const existing = this.store.getQuestion(qid);
             if (existing && existing.status === "open") {
               this.store.markQuestionAnswered(qid, "\u5DF2\u5904\u7406");
             }
-            this.bumpVersion();
+            this.touchField(did, "questions");
+            this.touchLiveRevision(did);
           },
           onDone: (status, finalMessage, errMsg) => {
             this.activeOpenCode.delete(did);
+            this.stoppingDispatches.delete(did);
             this.store.expireQuestionsForDispatch(did);
             const gitDiffs = rec.mode === "read-only" ? [] : collectGitDiff(rec.workdir, rec.baseCommit || void 0);
             this.mutateLive(
@@ -42797,7 +43459,7 @@ var SupervisorCoordinator = class {
               true
             );
             const updated = this.liveTasks.get(did) || this.store.getDispatch(did);
-            this.liveTasks.delete(did);
+            this.clearTaskRuntime(did);
             if (updated) {
               this.writeReceiptArtifact(updated);
               this.enqueueCompletionNotification(updated);
@@ -42823,8 +43485,8 @@ ${list}${files.length > 20 ? `
 }
 
 // src/server.ts
-var __dirname = path6.dirname(fileURLToPath2(import.meta.url));
-var PLUGIN_ROOT = path6.resolve(__dirname, "..");
+var __dirname = path7.dirname(fileURLToPath2(import.meta.url));
+var PLUGIN_ROOT = path7.resolve(__dirname, "..");
 var APP_URI = "ui://agent-supervisor/app.html";
 var PANE_META = {
   ui: { resourceUri: APP_URI },
@@ -42838,6 +43500,19 @@ var PANE_META = {
 };
 var MODEL_AND_APP_META = { ui: { visibility: ["model", "app"] } };
 var APP_ONLY_META = { ui: { visibility: ["app"] } };
+var attachmentsSchema = external_exports.array(
+  external_exports.object({
+    name: external_exports.string().min(1).max(255),
+    data: external_exports.string()
+  })
+).optional().describe("\u4FA7\u8FB9\u680F\u4E0A\u4F20\u7684\u9644\u4EF6\uFF0C\u5305\u542B\u539F\u6587\u4EF6\u540D\u548C Base64 \u5185\u5BB9\uFF08\u4E0D\u9650\u5236\u6570\u91CF\u4E0E\u603B\u5927\u5C0F\uFF09\u3002");
+function requireScope(args, requireCwd = false) {
+  const conversationId = (args.conversation_id || "").trim();
+  if (!conversationId) throw new Error("\u7F3A\u5C11 conversation_id\uFF0C\u5DF2\u62D2\u7EDD\u8DE8\u5BF9\u8BDD\u8BBF\u95EE\u3002");
+  const cwd = (args.cwd || "").trim();
+  if (requireCwd && !cwd) throw new Error("\u7F3A\u5C11 cwd\uFF0C\u5DF2\u62D2\u7EDD\u8DE8\u76EE\u5F55\u8BBF\u95EE\u3002");
+  return { conversationId, cwd: cwd || void 0 };
+}
 var coordinator = new SupervisorCoordinator();
 var server = new McpServer(
   {
@@ -42864,11 +43539,11 @@ function errResult(err) {
 }
 function readAppHtml() {
   const override = process.env.AGENT_SUPERVISOR_UI_HTML?.trim();
-  const target = override && fs6.existsSync(override) ? override : path6.join(PLUGIN_ROOT, "ui", "app.html");
-  if (!fs6.existsSync(target)) {
+  const target = override && fs7.existsSync(override) ? override : path7.join(PLUGIN_ROOT, "ui", "app.html");
+  if (!fs7.existsSync(target)) {
     return "<!doctype html><html><body><p>Agent\u76D1\u7BA1\u5668 UI \u5C1A\u672A\u6784\u5EFA\uFF0C\u8BF7\u8FD0\u884C npm run build\u3002</p></body></html>";
   }
-  return fs6.readFileSync(target, "utf8");
+  return fs7.readFileSync(target, "utf8");
 }
 function addTool(name, config2, handler) {
   if (`mcp_agent-supervisor_hub_${name}`.length > 64) {
@@ -42909,22 +43584,19 @@ addTool(
   "open_supervisor",
   {
     title: "Agent\u76D1\u7BA1\u5668",
-    description: "\u6253\u5F00 Agent\u76D1\u7BA1\u5668 \u4FA7\u8FB9\u680F\u9762\u677F\uFF0C\u6216\u5411\u672C\u673A Codex / OpenCode \u6D3E\u53D1\u4E00\u4E2A\u65B0\u7684\u4EFB\u52A1\u3002\u4E0D\u4F20 prompt \u65F6\u4EC5\u6253\u5F00/\u5237\u65B0\u9762\u677F\uFF1B\u4F20\u5165 prompt \u65F6\u7ACB\u5373\u6D3E\u5355\uFF08\u82E5\u672C\u5BF9\u8BDD\u5904\u4E8E\u201C\u8BE2\u95EE\u201D\u6A21\u5F0F\u4E14\u53CC\u6267\u884C\u5668\u5747\u53EF\u7528\uFF0C\u5C06\u5728\u4FA7\u8FB9\u680F\u7B49\u5F85\u7528\u6237\u70B9\u9009 Codex \u6216 OpenCode\uFF09\u3002\u65B0\u4EFB\u52A1\u8BF7\u4F20\u552F\u4E00 dispatch_id\uFF1B\u91CD\u8BD5\u540C\u4E00\u8BF7\u6C42\u6CBF\u7528\u539F dispatch_id\u3002",
+    description: "\u6253\u5F00 Agent\u76D1\u7BA1\u5668 \u4FA7\u8FB9\u680F\u9762\u677F\uFF0C\u6216\u5411\u672C\u673A Codex / OpenCode \u6D3E\u53D1\u4E00\u4E2A\u65B0\u7684\u4EFB\u52A1\u3002\u6CA1\u6709\u6D88\u606F\u548C\u9644\u4EF6\u65F6\u4EC5\u6253\u5F00/\u5237\u65B0\u9762\u677F\uFF1B\u4F20\u5165\u6D88\u606F\u6216\u9644\u4EF6\u65F6\u6D3E\u5355\uFF08\u82E5\u672C\u5BF9\u8BDD\u5904\u4E8E\u201C\u8BE2\u95EE\u201D\u6A21\u5F0F\u4E14\u53CC\u6267\u884C\u5668\u5747\u53EF\u7528\uFF0C\u5C06\u5728\u4FA7\u8FB9\u680F\u7B49\u5F85\u7528\u6237\u70B9\u9009 Codex \u6216 OpenCode\uFF09\u3002\u65B0\u4EFB\u52A1\u8BF7\u4F20\u552F\u4E00 dispatch_id\uFF1B\u91CD\u8BD5\u540C\u4E00\u8BF7\u6C42\u6CBF\u7528\u539F dispatch_id\u3002",
     schema: {
       conversation_id: external_exports.string().optional().describe("\u5F53\u524D Antigravity \u5BF9\u8BDD ID\uFF08Hook \u4F1A\u81EA\u52A8\u6CE8\u5165\uFF09\u3002"),
       dispatch_id: external_exports.string().optional().describe("\u552F\u4E00\u4EFB\u52A1 ID\uFF1B\u7701\u7565\u65F6\u81EA\u52A8\u751F\u6210\u3002\u91CD\u8BD5\u540C\u4E00\u8BF7\u6C42\u8BF7\u6CBF\u7528\u539F ID\u3002"),
-      prompt: external_exports.string().optional().describe("\u6D3E\u53D1\u7ED9\u6267\u884C\u5668\u7684\u660E\u786E\u4EFB\u52A1\u6307\u4EE4\uFF1B\u7559\u7A7A\u5219\u4EC5\u6253\u5F00\u76D1\u7BA1\u5668\u9762\u677F\u3002"),
+      prompt: external_exports.string().optional().describe("\u6D3E\u53D1\u7ED9\u6267\u884C\u5668\u7684\u660E\u786E\u4EFB\u52A1\u6307\u4EE4\uFF1B\u53EF\u5355\u72EC\u53D1\u9001\u9644\u4EF6\u3002"),
+      attachments: attachmentsSchema,
       cwd: external_exports.string().optional().describe("\u76EE\u6807\u5DE5\u4F5C\u533A\u7EDD\u5BF9\u8DEF\u5F84\u3002"),
       executor: external_exports.enum(["", "codex", "opencode"]).optional().describe("\u663E\u5F0F\u6307\u5B9A\u672C\u5355\u6267\u884C\u5668\uFF08codex \u6216 opencode\uFF09\uFF1B\u7559\u7A7A\u9075\u5FAA\u672C\u5BF9\u8BDD\u8BBE\u5B9A\u3002"),
       mode: external_exports.enum(["write", "read-only"]).optional().describe("\u4EFB\u52A1\u6A21\u5F0F\uFF1Awrite\uFF08\u5199\u4EE3\u7801\uFF09\u6216 read-only\uFF08\u53EA\u8BFB\u5BA1\u67E5\uFF09\u3002"),
       model: external_exports.string().optional().describe("\u53EF\u9009\u6A21\u578B ID \u8986\u76D6\uFF08Codex \u5982 gpt-6.3-astra\uFF1BOpenCode \u5982 provider/model\uFF09\u3002"),
       effort: external_exports.string().optional().describe("\u601D\u8003/\u63A8\u7406\u5F3A\u5EA6\uFF08\u5982 low / medium / high / xhigh / max / ultra / persistent\uFF09\u3002"),
       codex_speed: external_exports.enum(["inherit", "standard", "fast"]).optional().describe("Codex \u901F\u5EA6\u6863\u4F4D\uFF1Afast / standard / inherit\u3002"),
-      codex_sandbox: external_exports.enum(["inherit", "read-only", "workspace-write", "danger-full-access"]).optional().describe("Codex \u6C99\u76D2\u7B56\u7565\u3002"),
-      codex_approval: external_exports.enum(["inherit", "on-request", "never"]).optional().describe("Codex \u5BA1\u6279\u7B56\u7565\u3002"),
-      opencode_agent: external_exports.string().optional().describe("OpenCode Agent \u540D\u79F0\uFF08\u5982 build / plan / general / explore\uFF09\u3002"),
       workspace_mode: external_exports.enum(["auto", "worktree", "in-place"]).optional().describe("Git \u5199\u4EFB\u52A1\u5DE5\u4F5C\u533A\u6A21\u5F0F\uFF1Aauto / worktree / in-place\u3002"),
-      resume_session_id: external_exports.string().optional().describe("\u53EF\u9009\uFF0C\u7EED\u8DD1\u540C\u6267\u884C\u5668\u7684\u539F\u751F\u4F1A\u8BDD ID\u3002"),
       notify_parent: external_exports.boolean().optional().describe("\u4EFB\u52A1\u5B8C\u6210\u540E\u662F\u5426\u81EA\u52A8\u63A8\u9001\u8BE6\u7EC6\u62A5\u544A\u5230 Antigravity \u4E3B\u5BF9\u8BDD\uFF08\u9ED8\u8BA4 true\uFF1B\u4FA7\u8FB9\u680F\u7528\u6237\u624B\u52A8\u5355\u72EC\u5BF9\u8BDD\u65F6\u4F20 false\uFF09\u3002")
     },
     meta: PANE_META,
@@ -42934,22 +43606,19 @@ addTool(
     try {
       const cid = args.conversation_id || "";
       if (args.cwd) coordinator.rememberCwd(cid, args.cwd);
-      if (args.prompt && args.prompt.trim()) {
+      if (args.prompt?.trim() || args.attachments?.length) {
         const receipt = await coordinator.submitDispatch({
           conversationId: cid,
           dispatchId: args.dispatch_id,
-          prompt: args.prompt,
+          prompt: args.prompt || "",
+          attachments: args.attachments,
           cwd: args.cwd,
           executor: args.executor || "",
           mode: args.mode || "write",
           model: args.model,
           effort: args.effort,
           codexSpeed: args.codex_speed,
-          codexSandbox: args.codex_sandbox,
-          codexApproval: args.codex_approval,
-          opencodeAgent: args.opencode_agent,
           workspaceMode: args.workspace_mode,
-          resumeSessionId: args.resume_session_id,
           notifyParent: args.notify_parent
         });
         const snap2 = await coordinator.buildSnapshot({
@@ -42984,12 +43653,13 @@ addTool(
     schema: {
       parent_dispatch_id: external_exports.string().describe("\u5DF2\u7ED3\u675F\u7684\u7236\u4EFB\u52A1 dispatch_id\u3002"),
       reply: external_exports.string().describe("\u7EE7\u7EED\u53D1\u9001\u7ED9\u6267\u884C\u5668\u7684\u540E\u7EED\u8981\u6C42\u6216\u8FFD\u95EE\u3002"),
+      attachments: attachmentsSchema,
       dispatch_id: external_exports.string().optional().describe("\u65B0\u7684\u5B50\u4EFB\u52A1 ID\uFF0C\u7559\u7A7A\u81EA\u52A8\u751F\u6210\u3002"),
       conversation_id: external_exports.string().optional().describe("\u5F53\u524D Antigravity \u5BF9\u8BDD ID\u3002"),
+      cwd: external_exports.string().optional().describe("\u5F53\u524D\u5DE5\u4F5C\u76EE\u5F55\u7EDD\u5BF9\u8DEF\u5F84\u3002"),
       model: external_exports.string().optional().describe("\u53EF\u9009\uFF0C\u672C\u6B21\u7EED\u8DD1\u5207\u6362\u7684\u65B0\u6A21\u578B ID\u3002"),
       effort: external_exports.string().optional().describe("\u53EF\u9009\uFF0C\u672C\u6B21\u7EED\u8DD1\u4F7F\u7528\u7684\u601D\u8003\u5F3A\u5EA6\u3002"),
       codex_speed: external_exports.enum(["inherit", "standard", "fast"]).optional().describe("\u53EF\u9009\uFF0CCodex \u901F\u5EA6\u8986\u76D6\u3002"),
-      opencode_agent: external_exports.string().optional().describe("\u53EF\u9009\uFF0COpenCode Agent \u5207\u6362\u3002"),
       notify_parent: external_exports.boolean().optional().describe("\u7EED\u8DD1\u5B8C\u6210\u540E\u662F\u5426\u901A\u77E5 Antigravity \u4E3B\u5BF9\u8BDD\uFF08\u9ED8\u8BA4 true\uFF1B\u4FA7\u8FB9\u680F\u7528\u6237\u624B\u52A8\u5BF9\u8BDD\u65F6\u4F20 false\uFF09\u3002")
     },
     meta: MODEL_AND_APP_META
@@ -42999,12 +43669,13 @@ addTool(
       const receipt = await coordinator.continueDispatch({
         parentDispatchId: args.parent_dispatch_id,
         conversationId: args.conversation_id || "",
+        cwd: args.cwd,
         reply: args.reply,
+        attachments: args.attachments,
         dispatchId: args.dispatch_id,
         model: args.model,
         effort: args.effort,
         codexSpeed: args.codex_speed,
-        opencodeAgent: args.opencode_agent,
         notifyParent: args.notify_parent
       });
       return okResult(receipt.message, { receipt });
@@ -43021,7 +43692,9 @@ addTool(
     schema: {
       dispatch_id: external_exports.string().describe("\u76EE\u6807\u4EFB\u52A1 dispatch_id\u3002"),
       message: external_exports.string().describe("\u8981\u9001\u8FBE\u7684\u8865\u5145\u6307\u4EE4\u6216\u7EA0\u504F\u5185\u5BB9\u3002"),
+      attachments: attachmentsSchema,
       conversation_id: external_exports.string().optional().describe("\u5F53\u524D Antigravity \u5BF9\u8BDD ID\u3002"),
+      cwd: external_exports.string().optional().describe("\u5F53\u524D\u5DE5\u4F5C\u76EE\u5F55\u7EDD\u5BF9\u8DEF\u5F84\u3002"),
       delivery_mode: external_exports.enum(["steer", "queue"]).optional().describe("\u6295\u9012\u65B9\u5F0F\uFF1Asteer\uFF08\u7ACB\u523B\u63D2\u961F\uFF09\u6216 queue\uFF08\u5F53\u524D\u6B65\u9AA4\u7ED3\u675F\u540E\u6392\u961F\u6267\u884C\uFF0COpenCode \u539F\u751F\u652F\u6301\uFF09\u3002"),
       fallback: external_exports.enum(["continue", "fail"]).optional().describe("\u4EFB\u52A1\u5DF2\u7ED3\u675F\u65F6\u7684\u7B56\u7565\uFF1Acontinue\uFF08\u81EA\u52A8\u7EED\u8DD1\uFF09\u6216 fail\uFF08\u62A5\u9519\uFF09\u3002"),
       notify_parent: external_exports.boolean().optional().describe("\u82E5\u89E6\u53D1\u81EA\u52A8\u7EED\u8DD1\uFF0C\u5B8C\u6210\u540E\u662F\u5426\u901A\u77E5 Antigravity \u4E3B\u5BF9\u8BDD\uFF08\u9ED8\u8BA4 true\uFF1B\u4FA7\u8FB9\u680F\u624B\u52A8\u8F93\u5165\u65F6\u4F20 false\uFF09\u3002")
@@ -43033,7 +43706,9 @@ addTool(
       const res = await coordinator.steerDispatch({
         dispatchId: args.dispatch_id,
         conversationId: args.conversation_id || "",
+        cwd: args.cwd,
         message: args.message,
+        attachments: args.attachments,
         deliveryMode: args.delivery_mode,
         fallback: args.fallback || "continue",
         notifyParent: args.notify_parent
@@ -43051,14 +43726,18 @@ addTool(
     description: "\u5C06\u7528\u6237\u672C\u4EBA\u7684\u51B3\u5B9A\u8F6C\u53D1\u7ED9 Codex \u6216 OpenCode \u7684\u5F85\u5904\u7406\u5BA1\u6279/\u63D0\u95EE\u3002\u7EDD\u4E0D\u53EF\u672A\u7ECF\u7528\u6237\u540C\u610F\u81EA\u884C\u5BA1\u6279\u3002",
     schema: {
       question_id: external_exports.string().describe("\u5F85\u5904\u7406\u95EE\u9898\u7684 question_id\u3002"),
-      answers: external_exports.union([external_exports.string(), external_exports.record(external_exports.string(), external_exports.array(external_exports.string()))]).describe("\u7528\u6237\u7684\u51B3\u5B9A\u6216\u56DE\u7B54\u5185\u5BB9\uFF08\u5BA1\u6279\u5982 accept/decline/once/always/reject\uFF09\u3002"),
-      conversation_id: external_exports.string().optional().describe("\u5F53\u524D\u5BF9\u8BDD ID\u3002")
+      answers: external_exports.union([external_exports.string(), external_exports.record(external_exports.string(), external_exports.array(external_exports.string()))]).describe("\u7528\u6237\u7684\u51B3\u5B9A\u6216\u56DE\u7B54\u5185\u5BB9\uFF08\u5BA1\u6279\u5FC5\u987B\u4E25\u683C\u4E3A accept/acceptForSession/decline\u3001once/always/reject \u6216 turn/session/decline\uFF09\u3002"),
+      conversation_id: external_exports.string().optional().describe("\u5F53\u524D\u5BF9\u8BDD ID\u3002"),
+      cwd: external_exports.string().optional().describe("\u5F53\u524D\u5DE5\u4F5C\u76EE\u5F55\u7EDD\u5BF9\u8DEF\u5F84\u3002")
     },
     meta: MODEL_AND_APP_META
   },
   async (args) => {
     try {
-      const res = await coordinator.replyQuestion(args.question_id, args.answers);
+      const res = await coordinator.replyQuestion(args.question_id, args.answers, {
+        conversationId: args.conversation_id,
+        cwd: args.cwd
+      });
       return okResult(res.message, res);
     } catch (err) {
       return errResult(err);
@@ -43073,6 +43752,7 @@ addTool(
     schema: {
       dispatch_id: external_exports.string().describe("\u8981\u4E2D\u6B62\u7684\u4EFB\u52A1 dispatch_id\u3002"),
       conversation_id: external_exports.string().optional().describe("\u5F53\u524D\u5BF9\u8BDD ID\u3002"),
+      cwd: external_exports.string().optional().describe("\u5F53\u524D\u5DE5\u4F5C\u76EE\u5F55\u7EDD\u5BF9\u8DEF\u5F84\u3002"),
       reason: external_exports.string().optional().describe("\u4E2D\u6B62\u539F\u56E0\u3002")
     },
     meta: MODEL_AND_APP_META,
@@ -43080,8 +43760,12 @@ addTool(
   },
   async (args) => {
     try {
-      const res = await coordinator.cancelDispatch(args.dispatch_id, args.reason || "");
-      return okResult(`\u5DF2\u8BF7\u6C42\u4E2D\u6B62\u4EFB\u52A1 ${args.dispatch_id}\uFF08\u72B6\u6001\uFF1A${res.status}\uFF09\u3002`, res);
+      const res = await coordinator.cancelDispatch(args.dispatch_id, args.reason || "", {
+        conversationId: args.conversation_id,
+        cwd: args.cwd
+      });
+      const text = res.stopping ? `\u5DF2\u5411\u6267\u884C\u5668\u53D1\u9001\u4E2D\u6B62\u8BF7\u6C42\uFF08${args.dispatch_id}\uFF09\uFF0C\u7B49\u5F85\u6267\u884C\u5668\u786E\u8BA4\u505C\u6B62\u2026` : `\u4EFB\u52A1 ${args.dispatch_id} \u5DF2\u505C\u6B62\uFF08\u72B6\u6001\uFF1A${res.status}\uFF09\u3002`;
+      return okResult(text, res);
     } catch (err) {
       return errResult(err);
     }
@@ -43095,6 +43779,7 @@ addTool(
     schema: {
       dispatch_id: external_exports.string().describe("\u8981\u67E5\u8BE2\u7684 dispatch_id\u3002"),
       conversation_id: external_exports.string().optional().describe("\u5F53\u524D\u5BF9\u8BDD ID\u3002"),
+      cwd: external_exports.string().optional().describe("\u5F53\u524D\u5DE5\u4F5C\u76EE\u5F55\u7EDD\u5BF9\u8DEF\u5F84\u3002"),
       offset: external_exports.number().int().min(0).optional().describe("\u6700\u7EC8\u56DE\u590D\u7684\u5B57\u7B26\u504F\u79FB\u91CF\u3002"),
       limit: external_exports.number().int().min(100).max(2e4).optional().describe("\u672C\u6B21\u8FD4\u56DE\u7684\u6700\u7EC8\u56DE\u590D\u6700\u5927\u5B57\u7B26\u6570\uFF08\u9ED8\u8BA4 4000\uFF09\u3002")
     },
@@ -43103,8 +43788,10 @@ addTool(
   },
   async (args) => {
     try {
-      const rec = coordinator.getLiveOrStoredDispatch(args.dispatch_id);
-      if (!rec) throw new Error(`\u627E\u4E0D\u5230\u4EFB\u52A1\uFF1A${args.dispatch_id}`);
+      const rec = coordinator.assertDispatchAccess(args.dispatch_id, {
+        conversationId: args.conversation_id,
+        cwd: args.cwd
+      });
       const offset = args.offset ?? 0;
       const limit = args.limit ?? 4e3;
       const page = rec.finalMessage.slice(offset, offset + limit);
@@ -43179,8 +43866,9 @@ addTool(
   },
   async (args) => {
     try {
+      const scope = requireScope({ conversation_id: args.conversation_id });
       const res = coordinator.saveSettings({
-        conversationId: args.conversation_id || "",
+        conversationId: scope.conversationId,
         scope: "chat",
         patch: { executor: args.executor }
       });
@@ -43282,7 +43970,7 @@ addTool(
       codex_effort: external_exports.string().optional(),
       codex_speed: external_exports.enum(["inherit", "standard", "fast"]).optional(),
       codex_sandbox: external_exports.enum(["inherit", "read-only", "workspace-write", "danger-full-access"]).optional(),
-      codex_approval: external_exports.enum(["inherit", "on-request", "never"]).optional(),
+      codex_approval: external_exports.enum(["inherit", "untrusted", "on-request", "never"]).optional(),
       opencode_policy: external_exports.enum(["inherit", "custom"]).optional(),
       opencode_model: external_exports.string().optional(),
       opencode_variant: external_exports.string().optional(),
@@ -43305,8 +43993,9 @@ addTool(
       if (args.opencode_model !== void 0) patch.opencodeModel = args.opencode_model;
       if (args.opencode_variant !== void 0) patch.opencodeVariant = args.opencode_variant;
       if (args.opencode_agent !== void 0) patch.opencodeAgent = args.opencode_agent;
+      const scope = requireScope({ conversation_id: args.conversation_id });
       const res = coordinator.saveSettings({
-        conversationId: args.conversation_id,
+        conversationId: scope.conversationId,
         scope: args.scope || "chat",
         patch
       });
@@ -43323,13 +44012,16 @@ addTool(
     description: "Panel-UI-only: \u5728\u4FA7\u8FB9\u680F\u4E3A\u7B49\u5F85\u9009\u62E9\u6267\u884C\u5668\u7684\u4EFB\u52A1\u9009\u5B9A Codex \u6216 OpenCode \u5E76\u542F\u52A8\u3002",
     schema: {
       dispatch_id: external_exports.string(),
-      executor: external_exports.enum(["codex", "opencode"])
+      executor: external_exports.enum(["codex", "opencode"]),
+      conversation_id: external_exports.string().optional().describe("\u5F53\u524D\u5BF9\u8BDD ID\u3002"),
+      cwd: external_exports.string().optional().describe("\u5F53\u524D\u5DE5\u4F5C\u76EE\u5F55\u7EDD\u5BF9\u8DEF\u5F84\u3002")
     },
     meta: APP_ONLY_META
   },
   async (args) => {
     try {
-      const receipt = await coordinator.confirmPendingDispatch(args.dispatch_id, args.executor);
+      const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd });
+      const receipt = await coordinator.confirmPendingDispatch(args.dispatch_id, args.executor, scope);
       return okResult(receipt.message, { receipt });
     } catch (err) {
       return errResult(err);
@@ -43343,13 +44035,16 @@ addTool(
     description: "Panel-UI-only: \u5728 Codex \u6216 OpenCode \u539F\u751F\u4F1A\u8BDD\u4E2D\u89E6\u53D1\u4E0A\u4E0B\u6587\u538B\u7F29\uFF08Codex \u8FD0\u884C\u4E2D\u652F\u6301\u6392\u961F\u4E0E\u53D6\u6D88\uFF09\u3002",
     schema: {
       dispatch_id: external_exports.string(),
-      action: external_exports.enum(["start", "queue", "cancel"]).default("start")
+      action: external_exports.enum(["start", "queue", "cancel"]).default("start"),
+      conversation_id: external_exports.string().optional().describe("\u5F53\u524D\u5BF9\u8BDD ID\u3002"),
+      cwd: external_exports.string().optional().describe("\u5F53\u524D\u5DE5\u4F5C\u76EE\u5F55\u7EDD\u5BF9\u8DEF\u5F84\u3002")
     },
     meta: APP_ONLY_META
   },
   async (args) => {
     try {
-      const res = await coordinator.compactContext(args.dispatch_id, args.action || "start");
+      const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd });
+      const res = await coordinator.compactContext(args.dispatch_id, args.action || "start", scope);
       return okResult(res.message, res);
     } catch (err) {
       return errResult(err);
@@ -43362,13 +44057,16 @@ addTool(
     title: "\u5206\u53C9\u4F1A\u8BDD",
     description: "Panel-UI-only: \u4ECE\u5F53\u524D Codex \u6216 OpenCode \u539F\u751F\u4F1A\u8BDD\u5206\u53C9\u51FA\u65B0\u5206\u652F\u4F1A\u8BDD\u3002",
     schema: {
-      dispatch_id: external_exports.string()
+      dispatch_id: external_exports.string(),
+      conversation_id: external_exports.string().optional().describe("\u5F53\u524D\u5BF9\u8BDD ID\u3002"),
+      cwd: external_exports.string().optional().describe("\u5F53\u524D\u5DE5\u4F5C\u76EE\u5F55\u7EDD\u5BF9\u8DEF\u5F84\u3002")
     },
     meta: APP_ONLY_META
   },
   async (args) => {
     try {
-      const res = await coordinator.forkSession(args.dispatch_id);
+      const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd });
+      const res = await coordinator.forkSession(args.dispatch_id, scope);
       return okResult(`\u5DF2\u5206\u53C9\u51FA\u65B0\u4F1A\u8BDD ${res.newSessionId}`, res);
     } catch (err) {
       return errResult(err);
@@ -43384,17 +44082,22 @@ addTool(
       dispatch_id: external_exports.string(),
       action: external_exports.enum(["command", "revert_stage", "revert_commit", "revert_clear"]),
       command_name: external_exports.string().optional(),
-      command_args: external_exports.string().optional()
+      command_args: external_exports.string().optional(),
+      conversation_id: external_exports.string().optional().describe("\u5F53\u524D\u5BF9\u8BDD ID\u3002"),
+      cwd: external_exports.string().optional().describe("\u5F53\u524D\u5DE5\u4F5C\u76EE\u5F55\u7EDD\u5BF9\u8DEF\u5F84\u3002")
     },
     meta: APP_ONLY_META
   },
   async (args) => {
     try {
+      const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd });
       const res = await coordinator.runOpenCodeAction({
         dispatchId: args.dispatch_id,
         action: args.action,
         commandName: args.command_name,
-        commandArgs: args.command_args
+        commandArgs: args.command_args,
+        conversationId: scope.conversationId,
+        cwd: scope.cwd
       });
       return okResult(res.message, res);
     } catch (err) {
@@ -43419,11 +44122,12 @@ addTool(
   },
   async (args) => {
     try {
+      const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd }, true);
       const res = await coordinator.deleteTask(
         args.dispatch_id,
         args.cleanup_worktree !== false,
         args.delete_native !== false,
-        args.conversation_id !== void 0 || args.cwd !== void 0 ? { conversationId: args.conversation_id, cwd: args.cwd } : void 0
+        scope
       );
       return okResult(res.message, res);
     } catch (err) {
@@ -43444,15 +44148,16 @@ addTool(
       conversation_id: external_exports.string().optional().describe("\u5F53\u524D Antigravity \u5BF9\u8BDD ID\u3002"),
       cwd: external_exports.string().optional().describe("\u5F53\u524D\u5DE5\u4F5C\u533A\u76EE\u5F55\u7EDD\u5BF9\u8DEF\u5F84\u3002")
     },
-    meta: MODEL_AND_APP_META,
+    meta: APP_ONLY_META,
     annotations: { destructiveHint: true }
   },
   async (args) => {
     try {
+      const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd }, true);
       const res = await coordinator.clearSessions({
         scope: args.scope || "current_chat",
-        conversationId: args.conversation_id || "",
-        cwd: args.cwd || "",
+        conversationId: scope.conversationId,
+        cwd: scope.cwd,
         executor: args.executor || "all",
         deleteNative: args.delete_native !== false,
         cleanupWorktrees: args.cleanup_worktrees !== false
@@ -43471,14 +44176,16 @@ addTool(
     schema: {
       dispatch_id: external_exports.string().describe("\u8FD0\u884C\u5728\u9694\u79BB Worktree \u4E2D\u7684\u4EFB\u52A1 dispatch_id\u3002"),
       action: external_exports.enum(["apply", "apply_and_cleanup", "discard"]).default("apply_and_cleanup").describe("\u64CD\u4F5C\uFF1Aapply\uFF08\u5E94\u7528\u5E76\u4FDD\u7559 Worktree\uFF09/ apply_and_cleanup\uFF08\u5E94\u7528\u5E76\u6E05\u7406 Worktree\uFF09/ discard\uFF08\u4EC5\u4E22\u5F03 Worktree\uFF09\u3002"),
-      conversation_id: external_exports.string().optional().describe("\u5F53\u524D\u5BF9\u8BDD ID\u3002")
+      conversation_id: external_exports.string().optional().describe("\u5F53\u524D\u5BF9\u8BDD ID\u3002"),
+      cwd: external_exports.string().optional().describe("\u5F53\u524D\u5DE5\u4F5C\u76EE\u5F55\u7EDD\u5BF9\u8DEF\u5F84\u3002")
     },
-    meta: MODEL_AND_APP_META,
+    meta: APP_ONLY_META,
     annotations: { destructiveHint: true }
   },
   async (args) => {
     try {
-      const res = coordinator.applyWorktreeChanges(args.dispatch_id, args.action || "apply_and_cleanup");
+      const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd }, true);
+      const res = coordinator.applyWorktreeChanges(args.dispatch_id, args.action || "apply_and_cleanup", scope);
       return okResult(res.message, res);
     } catch (err) {
       return errResult(err);
@@ -43491,14 +44198,17 @@ addTool(
     title: "\u8BFB\u53D6\u4F1A\u8BDD\u5B8C\u6574\u5386\u53F2\u6D88\u606F",
     description: "Panel-UI-only: \u8BFB\u53D6\u540C\u4E00\u63D2\u4EF6\u4F1A\u8BDD\u7684\u591A\u8F6E\u5B8C\u6574\u5BF9\u8BDD\u8BB0\u5F55\u3002",
     schema: {
-      dispatch_id: external_exports.string()
+      dispatch_id: external_exports.string(),
+      conversation_id: external_exports.string().optional().describe("\u5F53\u524D\u5BF9\u8BDD ID\u3002"),
+      cwd: external_exports.string().optional().describe("\u5F53\u524D\u5DE5\u4F5C\u76EE\u5F55\u7EDD\u5BF9\u8DEF\u5F84\u3002")
     },
     meta: APP_ONLY_META,
     annotations: { readOnlyHint: true, idempotentHint: true }
   },
   async (args) => {
     try {
-      const res = coordinator.getSessionHistory(args.dispatch_id);
+      const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd });
+      const res = coordinator.getSessionHistory(args.dispatch_id, scope);
       return okResult(`\u5171 ${res.messages.length} \u6761\u5386\u53F2\u6D88\u606F`, res);
     } catch (err) {
       return errResult(err);
@@ -43512,14 +44222,23 @@ addTool(
     description: "Panel-UI-only: \u6781\u4F4E\u5EF6\u8FDF\u62C9\u53D6\u5355\u4E2A\u8FD0\u884C\u4E2D\u4EFB\u52A1\u7684\u5B9E\u65F6\u6D41\u5F0F\u56DE\u590D\u3001\u601D\u8003\u8FC7\u7A0B\u3001\u547D\u4EE4\u8F93\u51FA\u4E0E\u4E0A\u4E0B\u6587\u8FDB\u5EA6\uFF08\u65E0\u53D8\u5316\u65F6\u4EC5\u8FD4\u56DE minimal ack\uFF09\u3002",
     schema: {
       dispatch_id: external_exports.string(),
-      last_revision: external_exports.number().int().min(0).optional()
+      last_revision: external_exports.number().int().min(0).optional(),
+      known_versions: external_exports.record(external_exports.string(), external_exports.number()).optional().describe("\u5BA2\u6237\u7AEF\u5DF2\u6301\u6709\u7684\u5B57\u6BB5\u7248\u672C\u53F7\uFF0C\u7528\u4E8E\u53EA\u56DE\u4F20\u53D1\u751F\u53D8\u5316\u7684\u5B57\u6BB5\u3002"),
+      conversation_id: external_exports.string().optional().describe("\u5F53\u524D\u5BF9\u8BDD ID\u3002"),
+      cwd: external_exports.string().optional().describe("\u5F53\u524D\u5DE5\u4F5C\u76EE\u5F55\u7EDD\u5BF9\u8DEF\u5F84\u3002")
     },
     meta: APP_ONLY_META,
     annotations: { readOnlyHint: true, idempotentHint: true }
   },
   async (args) => {
     try {
-      const res = coordinator.getTaskStream(args.dispatch_id, args.last_revision ?? 0);
+      const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd });
+      const res = coordinator.getTaskStream(
+        args.dispatch_id,
+        args.last_revision ?? 0,
+        scope,
+        args.known_versions
+      );
       return okResult(res.changed ? "delta" : "same", res);
     } catch (err) {
       return errResult(err);

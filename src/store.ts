@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { removeDispatchAttachments } from './attachments.js';
 import type {
   ChatSettings,
   CodexApproval,
@@ -108,6 +109,7 @@ export class SupervisorStore {
         opencode_agent TEXT NOT NULL DEFAULT '',
         native_session_id TEXT NOT NULL DEFAULT '',
         native_turn_id TEXT NOT NULL DEFAULT '',
+        native_owned INTEGER NOT NULL DEFAULT 1,
         events_json TEXT NOT NULL DEFAULT '[]',
         plan_json TEXT NOT NULL DEFAULT '[]',
         diffs_json TEXT NOT NULL DEFAULT '[]',
@@ -192,6 +194,7 @@ export class SupervisorStore {
     safeAlter("ALTER TABLE notifications ADD COLUMN last_error TEXT NOT NULL DEFAULT ''");
     safeAlter('ALTER TABLE dispatches ADD COLUMN notify_parent INTEGER NOT NULL DEFAULT 1');
     safeAlter("ALTER TABLE dispatches ADD COLUMN plan_json TEXT NOT NULL DEFAULT '[]'");
+    safeAlter('ALTER TABLE dispatches ADD COLUMN native_owned INTEGER NOT NULL DEFAULT 1');
 
     const row = this.db.prepare('SELECT id FROM global_defaults WHERE id = 1').get();
     if (!row) {
@@ -290,6 +293,7 @@ export class SupervisorStore {
       opencodeAgent: String(row.opencode_agent || ''),
       nativeSessionId: String(row.native_session_id || ''),
       nativeTurnId: String(row.native_turn_id || ''),
+      nativeOwned: row.native_owned == null ? true : Number(row.native_owned) !== 0,
       events: safeJson<TimelineEvent[]>(row.events_json, []),
       planSteps: safeJson<PlanStep[]>(row.plan_json, []),
       diffs: safeJson<DiffFile[]>(row.diffs_json, []),
@@ -315,7 +319,7 @@ export class SupervisorStore {
           dispatch_id, conversation_id, parent_dispatch_id, executor, status, mode,
           prompt, title, source_cwd, workdir, workspace_kind, workspace_mode_requested,
           base_commit, model, effort, codex_speed, codex_sandbox, codex_approval,
-          opencode_agent, native_session_id, native_turn_id,
+          opencode_agent, native_session_id, native_turn_id, native_owned,
           events_json, plan_json, diffs_json, context_json, tokens_json,
           final_message, error, compacting_state, compacting_error,
           created_ms, started_ms, ended_ms, updated_ms, revision, notify_parent
@@ -323,7 +327,7 @@ export class SupervisorStore {
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
-          ?, ?, ?,
+          ?, ?, ?, ?,
           ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?
@@ -351,6 +355,7 @@ export class SupervisorStore {
         rec.opencodeAgent,
         rec.nativeSessionId,
         rec.nativeTurnId,
+        rec.nativeOwned === false ? 0 : 1,
         JSON.stringify(rec.events),
         JSON.stringify(rec.planSteps || []),
         JSON.stringify(rec.diffs),
@@ -398,7 +403,7 @@ export class SupervisorStore {
         `UPDATE dispatches SET
           executor = ?, status = ?, workdir = ?, workspace_kind = ?, base_commit = ?,
           model = ?, effort = ?, codex_speed = ?, codex_sandbox = ?, codex_approval = ?,
-          opencode_agent = ?, native_session_id = ?, native_turn_id = ?,
+          opencode_agent = ?, native_session_id = ?, native_turn_id = ?, native_owned = ?,
           events_json = ?, plan_json = ?, diffs_json = ?, context_json = ?, tokens_json = ?,
           final_message = ?, error = ?, compacting_state = ?, compacting_error = ?,
           started_ms = ?, ended_ms = ?, updated_ms = ?, revision = ?
@@ -418,6 +423,7 @@ export class SupervisorStore {
         current.opencodeAgent,
         current.nativeSessionId,
         current.nativeTurnId,
+        current.nativeOwned === false ? 0 : 1,
         JSON.stringify(current.events),
         JSON.stringify(current.planSteps || []),
         JSON.stringify(current.diffs),
@@ -436,33 +442,285 @@ export class SupervisorStore {
     return current;
   }
 
-  listDispatches(opts: { conversationId?: string; query?: string; limit?: number } = {}): DispatchRecord[] {
-    const limit = Math.max(1, Math.min(opts.limit ?? 50, 5000));
-    let rows: Record<string, unknown>[];
-    if (opts.conversationId) {
-      rows = this.db
-        .prepare('SELECT * FROM dispatches WHERE conversation_id = ? ORDER BY created_ms DESC LIMIT ?')
-        .all(opts.conversationId, limit) as Record<string, unknown>[];
-    } else {
-      rows = this.db
-        .prepare('SELECT * FROM dispatches ORDER BY updated_ms DESC LIMIT ?')
-        .all(limit) as Record<string, unknown>[];
-    }
-    let items = rows.map((r) => this.mapDispatchRow(r));
-    const q = opts.query?.trim().toLowerCase();
-    if (q) {
-      items = items.filter(
-        (d) =>
-          d.title.toLowerCase().includes(q) ||
-          d.prompt.toLowerCase().includes(q) ||
-          d.model.toLowerCase().includes(q) ||
-          d.sourceCwd.toLowerCase().includes(q) ||
-          d.workdir.toLowerCase().includes(q) ||
-          d.executor.toLowerCase().includes(q) ||
-          d.dispatchId.toLowerCase().includes(q),
+  private mapDispatchSummaryRow(row: Record<string, unknown>): DispatchRecord {
+    return {
+      dispatchId: String(row.dispatch_id),
+      conversationId: String(row.conversation_id),
+      parentDispatchId: String(row.parent_dispatch_id || ''),
+      executor: (row.executor as Executor | '') || '',
+      status: row.status as TaskStatus,
+      mode: (row.mode as TaskMode) || 'write',
+      prompt: String(row.prompt || ''),
+      title: String(row.title || ''),
+      sourceCwd: String(row.source_cwd || ''),
+      workdir: String(row.workdir || ''),
+      workspaceKind: (row.workspace_kind as WorkspaceKind) || 'in-place',
+      workspaceModeRequested: (row.workspace_mode_requested as WorkspaceMode | '') || '',
+      baseCommit: String(row.base_commit || ''),
+      model: String(row.model || ''),
+      effort: String(row.effort || ''),
+      codexSpeed: (row.codex_speed as CodexSpeed) || 'inherit',
+      codexSandbox: (row.codex_sandbox as CodexSandbox) || 'inherit',
+      codexApproval: (row.codex_approval as CodexApproval) || 'inherit',
+      opencodeAgent: String(row.opencode_agent || ''),
+      nativeSessionId: String(row.native_session_id || ''),
+      nativeTurnId: String(row.native_turn_id || ''),
+      nativeOwned: row.native_owned == null ? true : Number(row.native_owned) !== 0,
+      events: [],
+      planSteps: [],
+      diffs: [],
+      contextUsage: null,
+      tokens: null,
+      finalMessage: '',
+      error: String(row.error || ''),
+      compactingState: (row.compacting_state as DispatchRecord['compactingState']) || 'idle',
+      compactingError: String(row.compacting_error || ''),
+      createdMs: Number(row.created_ms || 0),
+      startedMs: row.started_ms == null ? null : Number(row.started_ms),
+      endedMs: row.ended_ms == null ? null : Number(row.ended_ms),
+      updatedMs: Number(row.updated_ms || 0),
+      revision: Number(row.revision || 1),
+      notifyParent: row.notify_parent == null ? true : Number(row.notify_parent) !== 0,
+      summaryOnly: true,
+      eventCount: Number(row.event_count || 0),
+      diffCount: Number(row.diff_count || 0),
+    };
+  }
+
+  /**
+   * Fast path for live task persistence: writes the in-memory live record directly without
+   * reading/parsing the previous events/diffs JSON blob from SQLite.
+   */
+  saveLiveDispatch(rec: DispatchRecord): void {
+    if (this.closed) return;
+    const events = rec.events.length > 260 ? rec.events.slice(-260) : rec.events;
+    this.db
+      .prepare(
+        `UPDATE dispatches SET
+          executor = ?, status = ?, workdir = ?, workspace_kind = ?, base_commit = ?,
+          model = ?, effort = ?, codex_speed = ?, codex_sandbox = ?, codex_approval = ?,
+          opencode_agent = ?, native_session_id = ?, native_turn_id = ?, native_owned = ?,
+          events_json = ?, plan_json = ?, diffs_json = ?, context_json = ?, tokens_json = ?,
+          final_message = ?, error = ?, compacting_state = ?, compacting_error = ?,
+          started_ms = ?, ended_ms = ?, updated_ms = ?,
+          revision = CASE WHEN revision + 1 > ? THEN revision + 1 ELSE ? END
+        WHERE dispatch_id = ?`,
+      )
+      .run(
+        rec.executor,
+        rec.status,
+        rec.workdir,
+        rec.workspaceKind,
+        rec.baseCommit,
+        rec.model,
+        rec.effort,
+        rec.codexSpeed,
+        rec.codexSandbox,
+        rec.codexApproval,
+        rec.opencodeAgent,
+        rec.nativeSessionId,
+        rec.nativeTurnId,
+        rec.nativeOwned === false ? 0 : 1,
+        JSON.stringify(events),
+        JSON.stringify(rec.planSteps || []),
+        JSON.stringify(rec.diffs),
+        JSON.stringify(rec.contextUsage),
+        JSON.stringify(rec.tokens),
+        rec.finalMessage,
+        rec.error,
+        rec.compactingState,
+        rec.compactingError,
+        rec.startedMs,
+        rec.endedMs,
+        Date.now(),
+        rec.revision,
+        rec.revision,
+        rec.dispatchId,
       );
+  }
+
+  listDispatches(opts: {
+    conversationId?: string;
+    query?: string;
+    filter?: (row: {
+      dispatchId: string;
+      conversationId: string;
+      sourceCwd: string;
+      workdir: string;
+      executor: string;
+      nativeSessionId: string;
+      status: string;
+    }) => boolean;
+    limit?: number;
+    noLimit?: boolean;
+    /** Return lightweight metadata rows (no events/diffs/finalMessage/context JSON parsing). */
+    summary?: boolean;
+    /** When summary=true, fetch full payload only for these dispatch IDs (e.g. selected/focused task). */
+    includeFullIds?: Set<string>;
+  } = {}): DispatchRecord[] {
+    const limit = opts.noLimit ? Number.POSITIVE_INFINITY : Math.max(1, Math.min(opts.limit ?? 50, 5000));
+    const q = opts.query?.trim().toLowerCase() || '';
+    const summary = Boolean(opts.summary);
+    const includeFullIds = opts.includeFullIds;
+    const needsFullScan = Boolean(q || opts.filter || opts.noLimit);
+    const summaryCols = `dispatch_id, conversation_id, parent_dispatch_id, executor, status, mode,
+      prompt, title, source_cwd, workdir, workspace_kind, workspace_mode_requested,
+      base_commit, model, effort, codex_speed, codex_sandbox, codex_approval,
+      opencode_agent, native_session_id, native_turn_id, native_owned,
+      compacting_state, compacting_error, error, created_ms, started_ms, ended_ms,
+      updated_ms, revision, notify_parent,
+      CASE WHEN json_valid(events_json) THEN json_array_length(events_json) ELSE 0 END AS event_count,
+      CASE WHEN json_valid(diffs_json) THEN json_array_length(diffs_json) ELSE 0 END AS diff_count`;
+
+    if (!needsFullScan) {
+      const cols = summary ? summaryCols : '*';
+      const rows = opts.conversationId
+        ? (this.db
+            .prepare(`SELECT ${cols} FROM dispatches WHERE conversation_id = ? ORDER BY created_ms DESC LIMIT ?`)
+            .all(opts.conversationId, limit) as Record<string, unknown>[])
+        : (this.db
+            .prepare(`SELECT ${cols} FROM dispatches ORDER BY updated_ms DESC LIMIT ?`)
+            .all(limit) as Record<string, unknown>[]);
+      return rows.map((r) => (summary ? this.mapDispatchSummaryRow(r) : this.mapDispatchRow(r)));
     }
-    return items;
+
+    // Filter lightweight scalar metadata rows BEFORE applying LIMIT so older matching tasks
+    // and tasks from other directories never get truncated by LIMIT 200.
+    const metaCols = summary
+      ? summaryCols
+      : 'dispatch_id, conversation_id, parent_dispatch_id, title, prompt, model, source_cwd, workdir, executor, native_session_id, status';
+    const metaRows = opts.conversationId
+      ? (this.db
+          .prepare(
+            `SELECT ${metaCols}
+             FROM dispatches WHERE conversation_id = ? ORDER BY created_ms DESC`,
+          )
+          .all(opts.conversationId) as Record<string, unknown>[])
+      : (this.db
+          .prepare(
+            `SELECT ${metaCols}
+             FROM dispatches ORDER BY updated_ms DESC`,
+          )
+          .all() as Record<string, unknown>[]);
+
+    const metaById = summary ? new Map<string, Record<string, unknown>>() : null;
+    const matchedIds: string[] = [];
+    for (const r of metaRows) {
+      const dispatchId = String(r.dispatch_id || '');
+      const conversationId = String(r.conversation_id || '');
+      const title = String(r.title || '');
+      const prompt = String(r.prompt || '');
+      const model = String(r.model || '');
+      const sourceCwd = String(r.source_cwd || '');
+      const workdir = String(r.workdir || '');
+      const executor = String(r.executor || '');
+      const nativeSessionId = String(r.native_session_id || '');
+      const status = String(r.status || '');
+
+      if (q) {
+        const hit =
+          title.toLowerCase().includes(q) ||
+          prompt.toLowerCase().includes(q) ||
+          model.toLowerCase().includes(q) ||
+          sourceCwd.toLowerCase().includes(q) ||
+          workdir.toLowerCase().includes(q) ||
+          executor.toLowerCase().includes(q) ||
+          dispatchId.toLowerCase().includes(q);
+        if (!hit) continue;
+      }
+      if (
+        opts.filter &&
+        !opts.filter({
+          dispatchId,
+          conversationId,
+          sourceCwd,
+          workdir,
+          executor,
+          nativeSessionId,
+          status,
+        })
+      ) {
+        continue;
+      }
+      matchedIds.push(dispatchId);
+      if (summary) metaById!.set(dispatchId, r);
+      if (matchedIds.length >= limit) break;
+    }
+
+    if (matchedIds.length === 0) return [];
+    const byId = new Map<string, DispatchRecord>();
+    const fetchIds = summary ? matchedIds.filter((id) => includeFullIds?.has(id)) : matchedIds;
+    const chunkSize = 400;
+    for (let i = 0; i < fetchIds.length; i += chunkSize) {
+      const chunk = fetchIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(',');
+      const fullRows = this.db
+        .prepare(`SELECT * FROM dispatches WHERE dispatch_id IN (${placeholders})`)
+        .all(...chunk) as Record<string, unknown>[];
+      for (const fr of fullRows) {
+        const mapped = this.mapDispatchRow(fr);
+        byId.set(mapped.dispatchId, mapped);
+      }
+    }
+    const out: DispatchRecord[] = [];
+    for (const id of matchedIds) {
+      const full = byId.get(id);
+      if (full) {
+        out.push(full);
+        continue;
+      }
+      if (summary) {
+        const meta = metaById?.get(id);
+        if (meta) out.push(this.mapDispatchSummaryRow(meta));
+      }
+    }
+    return out;
+  }
+
+  listDispatchesByNativeSession(executor: string, nativeSessionId: string): DispatchRecord[] {
+    if (!executor || !nativeSessionId) return [];
+    const rows = this.db
+      .prepare('SELECT * FROM dispatches WHERE executor = ? AND native_session_id = ? ORDER BY created_ms ASC')
+      .all(executor, nativeSessionId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapDispatchRow(r));
+  }
+
+  hasOtherNativeSessionReference(executor: string, nativeSessionId: string, excludingIds: Set<string>): boolean {
+    if (!executor || !nativeSessionId) return false;
+    const rows = this.db
+      .prepare('SELECT dispatch_id FROM dispatches WHERE executor = ? AND native_session_id = ?')
+      .all(executor, nativeSessionId) as Array<{ dispatch_id: string }>;
+    return rows.some((r) => !excludingIds.has(String(r.dispatch_id)));
+  }
+
+  listDispatchSummaries(): Array<{
+    dispatchId: string;
+    conversationId: string;
+    executor: Executor | '';
+    status: TaskStatus;
+    title: string;
+    sourceCwd: string;
+    workdir: string;
+    nativeSessionId: string;
+    updatedMs: number;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT dispatch_id, conversation_id, executor, status, title, source_cwd, workdir, native_session_id, updated_ms
+         FROM dispatches ORDER BY updated_ms DESC`,
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => ({
+      dispatchId: String(r.dispatch_id || ''),
+      conversationId: String(r.conversation_id || ''),
+      executor: (r.executor || '') as Executor | '',
+      status: r.status as TaskStatus,
+      title: String(r.title || ''),
+      sourceCwd: String(r.source_cwd || ''),
+      workdir: String(r.workdir || ''),
+      nativeSessionId: String(r.native_session_id || ''),
+      updatedMs: Number(r.updated_ms || 0),
+    }));
   }
 
   listRunningDispatches(): DispatchRecord[] {
@@ -522,7 +780,9 @@ export class SupervisorStore {
     this.db.prepare('DELETE FROM questions WHERE dispatch_id = ?').run(dispatchId);
     this.db.prepare('DELETE FROM notifications WHERE dispatch_id = ?').run(dispatchId);
     const res = this.db.prepare('DELETE FROM dispatches WHERE dispatch_id = ?').run(dispatchId);
-    return Number(res.changes) > 0;
+    const deleted = Number(res.changes) > 0;
+    if (deleted) removeDispatchAttachments(this.dataDir, dispatchId);
+    return deleted;
   }
 
   createQuestion(q: PendingQuestion): PendingQuestion {
@@ -590,6 +850,8 @@ export class SupervisorStore {
     this.db
       .prepare("UPDATE questions SET status = 'answered', answer_summary = ?, answered_ms = ? WHERE question_id = ?")
       .run(summary, Date.now(), questionId);
+    // Never wake the originating Antigravity conversation for an approval that is already answered.
+    this.cancelNotification(`q:${questionId}`);
   }
 
   expireQuestionsForDispatch(dispatchId: string): void {
@@ -597,6 +859,26 @@ export class SupervisorStore {
     this.db
       .prepare("UPDATE questions SET status = 'expired' WHERE dispatch_id = ? AND status = 'open'")
       .run(dispatchId);
+    this.db
+      .prepare(
+        `UPDATE notifications SET status = 'cancelled'
+         WHERE status = 'pending'
+           AND id IN (SELECT 'q:' || question_id FROM questions WHERE dispatch_id = ? AND status = 'expired')`,
+      )
+      .run(dispatchId);
+  }
+
+  isQuestionOpen(questionId: string): boolean {
+    if (this.closed) return false;
+    const row = this.db.prepare('SELECT status FROM questions WHERE question_id = ?').get(questionId) as
+      | { status?: string }
+      | undefined;
+    return row?.status === 'open';
+  }
+
+  cancelNotification(id: string): void {
+    if (this.closed) return;
+    this.db.prepare("UPDATE notifications SET status = 'cancelled' WHERE id = ? AND status = 'pending'").run(id);
   }
 
   listOpenQuestions(conversationId?: string): PendingQuestion[] {
@@ -692,7 +974,9 @@ export class SupervisorStore {
 
   markNotificationDelivered(id: string): void {
     if (this.closed) return;
-    this.db.prepare("UPDATE notifications SET status = 'delivered', last_error = '' WHERE id = ?").run(id);
+    this.db
+      .prepare("UPDATE notifications SET status = 'delivered', last_error = '' WHERE id = ? AND status = 'pending'")
+      .run(id);
   }
 
   markNotificationRetryFailed(id: string, errMsg: string, maxRetries = 10): boolean {
@@ -712,6 +996,14 @@ export class SupervisorStore {
     const cutoff = Date.now() - ttlMs;
     const res = this.db
       .prepare("UPDATE notifications SET status = 'expired' WHERE status = 'pending' AND created_ms < ?")
+      .run(cutoff);
+    return Number(res.changes || 0);
+  }
+
+  pruneFinishedNotifications(olderThanMs = 7 * 24 * 3600 * 1000): number {
+    const cutoff = Date.now() - olderThanMs;
+    const res = this.db
+      .prepare("DELETE FROM notifications WHERE status != 'pending' AND created_ms < ?")
       .run(cutoff);
     return Number(res.changes || 0);
   }

@@ -5,7 +5,7 @@ description: 使用 Agent监管器（Agent Supervisor）向本机 Codex 或 Open
 
 # Agent监管器派单与代码审查工作流
 
-使用已注册的 `agent-supervisor` MCP 工具（`open_supervisor`、`continue_task`、`steer_task`、`reply_question`、`cancel_task`、`get_task_status`、`get_task_diff`、`set_executor`、`list_models`、`apply_worktree`、`clear_sessions`）调度本机 **Codex** 或 **OpenCode**，同时保持它们原有的全部原生配置与能力不变。
+使用已注册的 `agent-supervisor` MCP 工具（`open_supervisor`、`continue_task`、`steer_task`、`reply_question`、`cancel_task`、`get_task_status`、`get_task_diff`、`set_executor`、`list_models`）调度本机 **Codex** 或 **OpenCode**，同时保持它们原有的全部原生配置与能力不变。`clear_sessions`、`apply_worktree`、`delete_task` 等破坏性操作仅在侧边栏面板内由用户二次确认执行，不对模型开放。
 
 ## 1. 派单前准备
 
@@ -23,8 +23,8 @@ description: 使用 Agent监管器（Agent Supervisor）向本机 Codex 或 Open
   - `medium`（默认）：常规脚本、单模块修 Bug、补充单测
   - `high`：跨多文件重构、疑难排错、复杂逻辑实现
   - `xhigh` / `max` / `ultra`：核心算法、安全鉴权、高风险并发（仅在所选模型支持时使用）
-- Codex 支持 `codex_speed`（`fast` / `standard` / `inherit`）、`codex_sandbox`（`read-only` / `workspace-write` / `danger-full-access`）和 `codex_approval`（`on-request` / `never`）。
-- OpenCode 支持 `opencode_agent`（如 `build` / `plan` / `general` / `explore`）及全部本机已安装的插件、MCP、技能与斜杠命令。
+- Codex 的 `codex_speed`（`fast` / `standard` / `inherit`）可由模型传参；**沙盒/审批权限与 OpenCode Agent 只能由用户在侧边栏权限按钮 / Agent 选择器里设置**（`save_settings` 仅面板可用），模型不得尝试传 `codex_sandbox` / `codex_approval` / `opencode_agent` 提权。
+- OpenCode 的原生 Agent（`build` / `plan` / `general` / `explore` 等）及全部本机已安装的插件、MCP、技能与斜杠命令由用户在侧边栏切换，或按任务 `mode="read-only"` 由插件自动使用只读 Agent。
 
 ## 3. 提交任务与并发隔离
 
@@ -52,6 +52,6 @@ description: 使用 Agent监管器（Agent Supervisor）向本机 Codex 或 Open
 ## 6. Diff 代码审查与验收（必做）
 
 - 任务完成后，**必须**调用 `get_task_diff`（传入 `dispatch_id`）审查所有新增/修改/删除文件的红绿 Diff，并在实际 `workdir` 中核验关键测试或构建结果。
-- 若任务运行在隔离 Worktree 中，**必须先获得用户明确同意**后再调用 `apply_worktree` 将更改安全预检并合回主工作区（或丢弃 Worktree）。
-- 需要清理当前对话与当前工作目录的插件会话（及对应的 Codex/OpenCode 原生会话）时，经用户要求后可调用 `clear_sessions`（严格限定当前 Antigravity 对话与当前工作目录，自动跳过运行中任务，绝不触碰其他对话、其他目录、外部应用会话或配置/登录态）。
+- 若任务运行在隔离 Worktree 中，请提醒用户在右侧 **Agent监管器** 侧边栏点击「应用回主目录 / 丢弃 Worktree」并二次确认（`apply_worktree` 对模型隐藏，不可直接调用）。
+- 需要清理当前对话与当前工作目录的插件会话（及对应的 Codex/OpenCode 原生会话）时，请引导用户在侧边栏「会话管理」中二次确认清理（`clear_sessions` 对模型隐藏；清理严格限定当前 Antigravity 对话与当前目录，自动跳过运行中任务，绝不触碰其他对话、其他目录、外部应用会话或配置/登录态）。
 - 用用户的语言简洁汇报：完成情况、核心 Diff 审查结论、验证结果，以及任何需要用户决策的待办项。

@@ -3,20 +3,41 @@ import { createRequire as __createRequire } from 'node:module'; const require = 
 // src/notifier.ts
 import { execFile } from "node:child_process";
 import dgram from "node:dgram";
-import fs2 from "node:fs";
+import fs3 from "node:fs";
 import os2 from "node:os";
-import path2 from "node:path";
+import path3 from "node:path";
 import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
 
 // src/store.ts
-import fs from "node:fs";
+import fs2 from "node:fs";
 import os from "node:os";
-import path from "node:path";
+import path2 from "node:path";
 import { DatabaseSync } from "node:sqlite";
+
+// src/attachments.ts
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+function dispatchDirectory(dataDir, dispatchId) {
+  const key = createHash("sha256").update(dispatchId).digest("hex");
+  return path.resolve(dataDir, "attachments", key);
+}
+function removeAttachments(directory) {
+  try {
+    fs.rmSync(directory, { recursive: true, force: true });
+  } catch (error) {
+    console.error("Agent\u76D1\u7BA1\u5668\u6E05\u7406\u9644\u4EF6\u5931\u8D25:", error);
+  }
+}
+function removeDispatchAttachments(dataDir, dispatchId) {
+  removeAttachments(dispatchDirectory(dataDir, dispatchId));
+}
+
+// src/store.ts
 function resolveDataDir() {
   const fromEnv = process.env.AGENT_SUPERVISOR_DATA_DIR?.trim();
-  const dir = fromEnv || path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "agent-supervisor");
-  fs.mkdirSync(dir, { recursive: true });
+  const dir = fromEnv || path2.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "agent-supervisor");
+  fs2.mkdirSync(dir, { recursive: true });
   return dir;
 }
 var DEFAULT_GLOBAL_SETTINGS = {
@@ -48,8 +69,8 @@ var SupervisorStore = class {
   closed = false;
   constructor(dataDir) {
     this.dataDir = dataDir || resolveDataDir();
-    fs.mkdirSync(this.dataDir, { recursive: true });
-    this.dbPath = path.join(this.dataDir, "supervisor.sqlite");
+    fs2.mkdirSync(this.dataDir, { recursive: true });
+    this.dbPath = path2.join(this.dataDir, "supervisor.sqlite");
     this.db = new DatabaseSync(this.dbPath);
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
@@ -92,6 +113,7 @@ var SupervisorStore = class {
         opencode_agent TEXT NOT NULL DEFAULT '',
         native_session_id TEXT NOT NULL DEFAULT '',
         native_turn_id TEXT NOT NULL DEFAULT '',
+        native_owned INTEGER NOT NULL DEFAULT 1,
         events_json TEXT NOT NULL DEFAULT '[]',
         plan_json TEXT NOT NULL DEFAULT '[]',
         diffs_json TEXT NOT NULL DEFAULT '[]',
@@ -173,6 +195,7 @@ var SupervisorStore = class {
     safeAlter("ALTER TABLE notifications ADD COLUMN last_error TEXT NOT NULL DEFAULT ''");
     safeAlter("ALTER TABLE dispatches ADD COLUMN notify_parent INTEGER NOT NULL DEFAULT 1");
     safeAlter("ALTER TABLE dispatches ADD COLUMN plan_json TEXT NOT NULL DEFAULT '[]'");
+    safeAlter("ALTER TABLE dispatches ADD COLUMN native_owned INTEGER NOT NULL DEFAULT 1");
     const row = this.db.prepare("SELECT id FROM global_defaults WHERE id = 1").get();
     if (!row) {
       this.db.prepare("INSERT INTO global_defaults (id, data_json, updated_ms) VALUES (1, ?, ?)").run(JSON.stringify(DEFAULT_GLOBAL_SETTINGS), Date.now());
@@ -251,6 +274,7 @@ var SupervisorStore = class {
       opencodeAgent: String(row.opencode_agent || ""),
       nativeSessionId: String(row.native_session_id || ""),
       nativeTurnId: String(row.native_turn_id || ""),
+      nativeOwned: row.native_owned == null ? true : Number(row.native_owned) !== 0,
       events: safeJson(row.events_json, []),
       planSteps: safeJson(row.plan_json, []),
       diffs: safeJson(row.diffs_json, []),
@@ -274,7 +298,7 @@ var SupervisorStore = class {
           dispatch_id, conversation_id, parent_dispatch_id, executor, status, mode,
           prompt, title, source_cwd, workdir, workspace_kind, workspace_mode_requested,
           base_commit, model, effort, codex_speed, codex_sandbox, codex_approval,
-          opencode_agent, native_session_id, native_turn_id,
+          opencode_agent, native_session_id, native_turn_id, native_owned,
           events_json, plan_json, diffs_json, context_json, tokens_json,
           final_message, error, compacting_state, compacting_error,
           created_ms, started_ms, ended_ms, updated_ms, revision, notify_parent
@@ -282,7 +306,7 @@ var SupervisorStore = class {
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
-          ?, ?, ?,
+          ?, ?, ?, ?,
           ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?
@@ -309,6 +333,7 @@ var SupervisorStore = class {
       rec.opencodeAgent,
       rec.nativeSessionId,
       rec.nativeTurnId,
+      rec.nativeOwned === false ? 0 : 1,
       JSON.stringify(rec.events),
       JSON.stringify(rec.planSteps || []),
       JSON.stringify(rec.diffs),
@@ -346,7 +371,7 @@ var SupervisorStore = class {
       `UPDATE dispatches SET
           executor = ?, status = ?, workdir = ?, workspace_kind = ?, base_commit = ?,
           model = ?, effort = ?, codex_speed = ?, codex_sandbox = ?, codex_approval = ?,
-          opencode_agent = ?, native_session_id = ?, native_turn_id = ?,
+          opencode_agent = ?, native_session_id = ?, native_turn_id = ?, native_owned = ?,
           events_json = ?, plan_json = ?, diffs_json = ?, context_json = ?, tokens_json = ?,
           final_message = ?, error = ?, compacting_state = ?, compacting_error = ?,
           started_ms = ?, ended_ms = ?, updated_ms = ?, revision = ?
@@ -365,6 +390,7 @@ var SupervisorStore = class {
       current.opencodeAgent,
       current.nativeSessionId,
       current.nativeTurnId,
+      current.nativeOwned === false ? 0 : 1,
       JSON.stringify(current.events),
       JSON.stringify(current.planSteps || []),
       JSON.stringify(current.diffs),
@@ -382,22 +408,211 @@ var SupervisorStore = class {
     );
     return current;
   }
+  mapDispatchSummaryRow(row) {
+    return {
+      dispatchId: String(row.dispatch_id),
+      conversationId: String(row.conversation_id),
+      parentDispatchId: String(row.parent_dispatch_id || ""),
+      executor: row.executor || "",
+      status: row.status,
+      mode: row.mode || "write",
+      prompt: String(row.prompt || ""),
+      title: String(row.title || ""),
+      sourceCwd: String(row.source_cwd || ""),
+      workdir: String(row.workdir || ""),
+      workspaceKind: row.workspace_kind || "in-place",
+      workspaceModeRequested: row.workspace_mode_requested || "",
+      baseCommit: String(row.base_commit || ""),
+      model: String(row.model || ""),
+      effort: String(row.effort || ""),
+      codexSpeed: row.codex_speed || "inherit",
+      codexSandbox: row.codex_sandbox || "inherit",
+      codexApproval: row.codex_approval || "inherit",
+      opencodeAgent: String(row.opencode_agent || ""),
+      nativeSessionId: String(row.native_session_id || ""),
+      nativeTurnId: String(row.native_turn_id || ""),
+      nativeOwned: row.native_owned == null ? true : Number(row.native_owned) !== 0,
+      events: [],
+      planSteps: [],
+      diffs: [],
+      contextUsage: null,
+      tokens: null,
+      finalMessage: "",
+      error: String(row.error || ""),
+      compactingState: row.compacting_state || "idle",
+      compactingError: String(row.compacting_error || ""),
+      createdMs: Number(row.created_ms || 0),
+      startedMs: row.started_ms == null ? null : Number(row.started_ms),
+      endedMs: row.ended_ms == null ? null : Number(row.ended_ms),
+      updatedMs: Number(row.updated_ms || 0),
+      revision: Number(row.revision || 1),
+      notifyParent: row.notify_parent == null ? true : Number(row.notify_parent) !== 0,
+      summaryOnly: true,
+      eventCount: Number(row.event_count || 0),
+      diffCount: Number(row.diff_count || 0)
+    };
+  }
+  /**
+   * Fast path for live task persistence: writes the in-memory live record directly without
+   * reading/parsing the previous events/diffs JSON blob from SQLite.
+   */
+  saveLiveDispatch(rec) {
+    if (this.closed) return;
+    const events = rec.events.length > 260 ? rec.events.slice(-260) : rec.events;
+    this.db.prepare(
+      `UPDATE dispatches SET
+          executor = ?, status = ?, workdir = ?, workspace_kind = ?, base_commit = ?,
+          model = ?, effort = ?, codex_speed = ?, codex_sandbox = ?, codex_approval = ?,
+          opencode_agent = ?, native_session_id = ?, native_turn_id = ?, native_owned = ?,
+          events_json = ?, plan_json = ?, diffs_json = ?, context_json = ?, tokens_json = ?,
+          final_message = ?, error = ?, compacting_state = ?, compacting_error = ?,
+          started_ms = ?, ended_ms = ?, updated_ms = ?,
+          revision = CASE WHEN revision + 1 > ? THEN revision + 1 ELSE ? END
+        WHERE dispatch_id = ?`
+    ).run(
+      rec.executor,
+      rec.status,
+      rec.workdir,
+      rec.workspaceKind,
+      rec.baseCommit,
+      rec.model,
+      rec.effort,
+      rec.codexSpeed,
+      rec.codexSandbox,
+      rec.codexApproval,
+      rec.opencodeAgent,
+      rec.nativeSessionId,
+      rec.nativeTurnId,
+      rec.nativeOwned === false ? 0 : 1,
+      JSON.stringify(events),
+      JSON.stringify(rec.planSteps || []),
+      JSON.stringify(rec.diffs),
+      JSON.stringify(rec.contextUsage),
+      JSON.stringify(rec.tokens),
+      rec.finalMessage,
+      rec.error,
+      rec.compactingState,
+      rec.compactingError,
+      rec.startedMs,
+      rec.endedMs,
+      Date.now(),
+      rec.revision,
+      rec.revision,
+      rec.dispatchId
+    );
+  }
   listDispatches(opts = {}) {
-    const limit = Math.max(1, Math.min(opts.limit ?? 50, 5e3));
-    let rows;
-    if (opts.conversationId) {
-      rows = this.db.prepare("SELECT * FROM dispatches WHERE conversation_id = ? ORDER BY created_ms DESC LIMIT ?").all(opts.conversationId, limit);
-    } else {
-      rows = this.db.prepare("SELECT * FROM dispatches ORDER BY updated_ms DESC LIMIT ?").all(limit);
+    const limit = opts.noLimit ? Number.POSITIVE_INFINITY : Math.max(1, Math.min(opts.limit ?? 50, 5e3));
+    const q = opts.query?.trim().toLowerCase() || "";
+    const summary = Boolean(opts.summary);
+    const includeFullIds = opts.includeFullIds;
+    const needsFullScan = Boolean(q || opts.filter || opts.noLimit);
+    const summaryCols = `dispatch_id, conversation_id, parent_dispatch_id, executor, status, mode,
+      prompt, title, source_cwd, workdir, workspace_kind, workspace_mode_requested,
+      base_commit, model, effort, codex_speed, codex_sandbox, codex_approval,
+      opencode_agent, native_session_id, native_turn_id, native_owned,
+      compacting_state, compacting_error, error, created_ms, started_ms, ended_ms,
+      updated_ms, revision, notify_parent,
+      CASE WHEN json_valid(events_json) THEN json_array_length(events_json) ELSE 0 END AS event_count,
+      CASE WHEN json_valid(diffs_json) THEN json_array_length(diffs_json) ELSE 0 END AS diff_count`;
+    if (!needsFullScan) {
+      const cols = summary ? summaryCols : "*";
+      const rows = opts.conversationId ? this.db.prepare(`SELECT ${cols} FROM dispatches WHERE conversation_id = ? ORDER BY created_ms DESC LIMIT ?`).all(opts.conversationId, limit) : this.db.prepare(`SELECT ${cols} FROM dispatches ORDER BY updated_ms DESC LIMIT ?`).all(limit);
+      return rows.map((r) => summary ? this.mapDispatchSummaryRow(r) : this.mapDispatchRow(r));
     }
-    let items = rows.map((r) => this.mapDispatchRow(r));
-    const q = opts.query?.trim().toLowerCase();
-    if (q) {
-      items = items.filter(
-        (d) => d.title.toLowerCase().includes(q) || d.prompt.toLowerCase().includes(q) || d.model.toLowerCase().includes(q) || d.sourceCwd.toLowerCase().includes(q) || d.workdir.toLowerCase().includes(q) || d.executor.toLowerCase().includes(q) || d.dispatchId.toLowerCase().includes(q)
-      );
+    const metaCols = summary ? summaryCols : "dispatch_id, conversation_id, parent_dispatch_id, title, prompt, model, source_cwd, workdir, executor, native_session_id, status";
+    const metaRows = opts.conversationId ? this.db.prepare(
+      `SELECT ${metaCols}
+             FROM dispatches WHERE conversation_id = ? ORDER BY created_ms DESC`
+    ).all(opts.conversationId) : this.db.prepare(
+      `SELECT ${metaCols}
+             FROM dispatches ORDER BY updated_ms DESC`
+    ).all();
+    const metaById = summary ? /* @__PURE__ */ new Map() : null;
+    const matchedIds = [];
+    for (const r of metaRows) {
+      const dispatchId = String(r.dispatch_id || "");
+      const conversationId = String(r.conversation_id || "");
+      const title = String(r.title || "");
+      const prompt = String(r.prompt || "");
+      const model = String(r.model || "");
+      const sourceCwd = String(r.source_cwd || "");
+      const workdir = String(r.workdir || "");
+      const executor = String(r.executor || "");
+      const nativeSessionId = String(r.native_session_id || "");
+      const status = String(r.status || "");
+      if (q) {
+        const hit = title.toLowerCase().includes(q) || prompt.toLowerCase().includes(q) || model.toLowerCase().includes(q) || sourceCwd.toLowerCase().includes(q) || workdir.toLowerCase().includes(q) || executor.toLowerCase().includes(q) || dispatchId.toLowerCase().includes(q);
+        if (!hit) continue;
+      }
+      if (opts.filter && !opts.filter({
+        dispatchId,
+        conversationId,
+        sourceCwd,
+        workdir,
+        executor,
+        nativeSessionId,
+        status
+      })) {
+        continue;
+      }
+      matchedIds.push(dispatchId);
+      if (summary) metaById.set(dispatchId, r);
+      if (matchedIds.length >= limit) break;
     }
-    return items;
+    if (matchedIds.length === 0) return [];
+    const byId = /* @__PURE__ */ new Map();
+    const fetchIds = summary ? matchedIds.filter((id) => includeFullIds?.has(id)) : matchedIds;
+    const chunkSize = 400;
+    for (let i = 0; i < fetchIds.length; i += chunkSize) {
+      const chunk = fetchIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => "?").join(",");
+      const fullRows = this.db.prepare(`SELECT * FROM dispatches WHERE dispatch_id IN (${placeholders})`).all(...chunk);
+      for (const fr of fullRows) {
+        const mapped = this.mapDispatchRow(fr);
+        byId.set(mapped.dispatchId, mapped);
+      }
+    }
+    const out = [];
+    for (const id of matchedIds) {
+      const full = byId.get(id);
+      if (full) {
+        out.push(full);
+        continue;
+      }
+      if (summary) {
+        const meta = metaById?.get(id);
+        if (meta) out.push(this.mapDispatchSummaryRow(meta));
+      }
+    }
+    return out;
+  }
+  listDispatchesByNativeSession(executor, nativeSessionId) {
+    if (!executor || !nativeSessionId) return [];
+    const rows = this.db.prepare("SELECT * FROM dispatches WHERE executor = ? AND native_session_id = ? ORDER BY created_ms ASC").all(executor, nativeSessionId);
+    return rows.map((r) => this.mapDispatchRow(r));
+  }
+  hasOtherNativeSessionReference(executor, nativeSessionId, excludingIds) {
+    if (!executor || !nativeSessionId) return false;
+    const rows = this.db.prepare("SELECT dispatch_id FROM dispatches WHERE executor = ? AND native_session_id = ?").all(executor, nativeSessionId);
+    return rows.some((r) => !excludingIds.has(String(r.dispatch_id)));
+  }
+  listDispatchSummaries() {
+    const rows = this.db.prepare(
+      `SELECT dispatch_id, conversation_id, executor, status, title, source_cwd, workdir, native_session_id, updated_ms
+         FROM dispatches ORDER BY updated_ms DESC`
+    ).all();
+    return rows.map((r) => ({
+      dispatchId: String(r.dispatch_id || ""),
+      conversationId: String(r.conversation_id || ""),
+      executor: r.executor || "",
+      status: r.status,
+      title: String(r.title || ""),
+      sourceCwd: String(r.source_cwd || ""),
+      workdir: String(r.workdir || ""),
+      nativeSessionId: String(r.native_session_id || ""),
+      updatedMs: Number(r.updated_ms || 0)
+    }));
   }
   listRunningDispatches() {
     const rows = this.db.prepare("SELECT * FROM dispatches WHERE status = 'running' ORDER BY started_ms ASC").all();
@@ -444,7 +659,9 @@ var SupervisorStore = class {
     this.db.prepare("DELETE FROM questions WHERE dispatch_id = ?").run(dispatchId);
     this.db.prepare("DELETE FROM notifications WHERE dispatch_id = ?").run(dispatchId);
     const res = this.db.prepare("DELETE FROM dispatches WHERE dispatch_id = ?").run(dispatchId);
-    return Number(res.changes) > 0;
+    const deleted = Number(res.changes) > 0;
+    if (deleted) removeDispatchAttachments(this.dataDir, dispatchId);
+    return deleted;
   }
   createQuestion(q) {
     if (this.closed) return q;
@@ -502,10 +719,25 @@ var SupervisorStore = class {
   markQuestionAnswered(questionId, summary) {
     if (this.closed) return;
     this.db.prepare("UPDATE questions SET status = 'answered', answer_summary = ?, answered_ms = ? WHERE question_id = ?").run(summary, Date.now(), questionId);
+    this.cancelNotification(`q:${questionId}`);
   }
   expireQuestionsForDispatch(dispatchId) {
     if (this.closed) return;
     this.db.prepare("UPDATE questions SET status = 'expired' WHERE dispatch_id = ? AND status = 'open'").run(dispatchId);
+    this.db.prepare(
+      `UPDATE notifications SET status = 'cancelled'
+         WHERE status = 'pending'
+           AND id IN (SELECT 'q:' || question_id FROM questions WHERE dispatch_id = ? AND status = 'expired')`
+    ).run(dispatchId);
+  }
+  isQuestionOpen(questionId) {
+    if (this.closed) return false;
+    const row = this.db.prepare("SELECT status FROM questions WHERE question_id = ?").get(questionId);
+    return row?.status === "open";
+  }
+  cancelNotification(id) {
+    if (this.closed) return;
+    this.db.prepare("UPDATE notifications SET status = 'cancelled' WHERE id = ? AND status = 'pending'").run(id);
   }
   listOpenQuestions(conversationId) {
     const rows = conversationId ? this.db.prepare("SELECT * FROM questions WHERE conversation_id = ? AND status = 'open' ORDER BY created_ms ASC").all(conversationId) : this.db.prepare("SELECT * FROM questions WHERE status = 'open' ORDER BY created_ms ASC").all();
@@ -559,7 +791,7 @@ var SupervisorStore = class {
   }
   markNotificationDelivered(id) {
     if (this.closed) return;
-    this.db.prepare("UPDATE notifications SET status = 'delivered', last_error = '' WHERE id = ?").run(id);
+    this.db.prepare("UPDATE notifications SET status = 'delivered', last_error = '' WHERE id = ? AND status = 'pending'").run(id);
   }
   markNotificationRetryFailed(id, errMsg, maxRetries = 10) {
     if (this.closed) return false;
@@ -572,6 +804,11 @@ var SupervisorStore = class {
   expireStaleNotifications(ttlMs = 24 * 3600 * 1e3) {
     const cutoff = Date.now() - ttlMs;
     const res = this.db.prepare("UPDATE notifications SET status = 'expired' WHERE status = 'pending' AND created_ms < ?").run(cutoff);
+    return Number(res.changes || 0);
+  }
+  pruneFinishedNotifications(olderThanMs = 7 * 24 * 3600 * 1e3) {
+    const cutoff = Date.now() - olderThanMs;
+    const res = this.db.prepare("DELETE FROM notifications WHERE status != 'pending' AND created_ms < ?").run(cutoff);
     return Number(res.changes || 0);
   }
   registerNotifierListener(port, pid) {
@@ -613,14 +850,15 @@ var shuttingDown = false;
 var listenReady = false;
 var activeQueuePromise = null;
 var retryTimer = null;
+var lastMaintenanceMs = 0;
 function resolveAgentApiBin() {
-  const localBin = path2.join(os2.homedir(), ".gemini", "antigravity", "bin", "agentapi");
-  if (fs2.existsSync(localBin)) return localBin;
+  const localBin = path3.join(os2.homedir(), ".gemini", "antigravity", "bin", "agentapi");
+  if (fs3.existsSync(localBin)) return localBin;
   return "agentapi";
 }
 function isConversationIdle(conversationId) {
-  const summaryDbPath = process.env.AGENT_SUPERVISOR_CONVERSATION_DB?.trim() || path2.join(os2.homedir(), ".gemini", "antigravity", "conversation_summaries.db");
-  if (!fs2.existsSync(summaryDbPath)) return true;
+  const summaryDbPath = process.env.AGENT_SUPERVISOR_CONVERSATION_DB?.trim() || path3.join(os2.homedir(), ".gemini", "antigravity", "conversation_summaries.db");
+  if (!fs3.existsSync(summaryDbPath)) return true;
   let db = null;
   try {
     db = new DatabaseSync2(summaryDbPath, { readOnly: true });
@@ -673,10 +911,26 @@ async function processQueue() {
   let needsQuickRetry = false;
   const run = (async () => {
     try {
-      store.expireStaleNotifications(24 * 3600 * 1e3);
+      const nowTick = Date.now();
+      if (nowTick - lastMaintenanceMs >= 6e4) {
+        lastMaintenanceMs = nowTick;
+        store.expireStaleNotifications(24 * 3600 * 1e3);
+        store.pruneFinishedNotifications(7 * 24 * 3600 * 1e3);
+      }
+      if (idleSince.size > 200) {
+        for (const key of Array.from(idleSince.keys()).slice(0, idleSince.size - 100)) idleSince.delete(key);
+      }
       const pending = store.listPendingNotifications(20);
       for (const item of pending) {
         if (shuttingDown) break;
+        if (item.id.startsWith("q:")) {
+          const qid = item.id.slice(2);
+          if (!store.isQuestionOpen(qid)) {
+            store.cancelNotification(item.id);
+            idleSince.delete(item.conversationId);
+            continue;
+          }
+        }
         const now = Date.now();
         const backoffMs = item.retryCount > 0 ? Math.min(9e4, 1e4 * item.retryCount) : 9e4;
         if (item.attemptedMs && now - item.attemptedMs < backoffMs) {
@@ -699,6 +953,11 @@ async function processQueue() {
           continue;
         }
         if (!store.claimNotification(item.id, item.attemptedMs)) {
+          continue;
+        }
+        if (item.id.startsWith("q:") && !store.isQuestionOpen(item.id.slice(2))) {
+          store.cancelNotification(item.id);
+          idleSince.delete(item.conversationId);
           continue;
         }
         try {

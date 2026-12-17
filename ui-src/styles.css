@@ -1148,6 +1148,73 @@ button, input, select, textarea {
 }
 .alert-title { font-size: 12.5px; font-weight: 700; display: flex; align-items: center; gap: 6px; }
 .alert-body { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink-2); }
+.q-inline-error {
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--g-red-soft);
+  border: 1px solid rgba(234, 67, 53, 0.35);
+  color: var(--g-red-ink);
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.q-perm-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  margin-top: 2px;
+  border-top: 1px dashed var(--border-soft);
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+/* Inline Error-Only Bar (below subbar; zero popup on normal operations) */
+.panel-error-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px clamp(10px, 2cqi, 16px);
+  background: rgba(234, 67, 53, 0.14);
+  border-bottom: 1px solid rgba(234, 67, 53, 0.32);
+  color: var(--g-red-ink);
+  font-size: 12px;
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+.panel-error-bar[hidden] { display: none; }
+.panel-error-ico {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--g-red);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.panel-error-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.panel-error-close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  opacity: 0.72;
+  cursor: pointer;
+  padding: 2px 5px;
+  border-radius: 6px;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.panel-error-close:hover { opacity: 1; background: rgba(234, 67, 53, 0.18); }
 
 /* Compact Collapsible Activity Fold (Minimalist Codex/OpenCode style) */
 .activity-fold {
@@ -1603,6 +1670,56 @@ button, input, select, textarea {
   box-shadow: 0 0 0 3px var(--g-blue-soft), var(--shadow-sm);
 }
 
+.composer-card.is-dragging {
+  border-color: var(--g-blue);
+  background: var(--g-blue-soft);
+  outline: 1px dashed var(--g-blue);
+  outline-offset: -4px;
+}
+.composer-attachments {
+  display: flex;
+  gap: 6px;
+  padding: 0 1px;
+  max-height: 76px;
+  flex-wrap: wrap;
+  overflow-y: auto;
+}
+.composer-attachment {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  gap: 5px;
+  padding: 2px 4px 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--ink-2);
+  font-size: 11px;
+}
+.composer-attachment span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.composer-attachment button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 2px 5px;
+}
+.composer-attach {
+  justify-content: center;
+  height: 34px;
+  width: 30px;
+  padding: 0;
+}
+.composer-error {
+  color: var(--g-red);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
 .composer-input-row {
   display: flex;
   align-items: flex-end;
@@ -1721,6 +1838,126 @@ button, input, select, textarea {
 .inline-trigger:hover { background: var(--surface-hover); }
 .inline-trigger.is-on { background: var(--g-yellow-soft); color: var(--g-yellow-ink); }
 .inline-trigger.is-oc { background: var(--g-green-soft); color: var(--g-green-ink); }
+.perm-trigger .perm-ico { flex-shrink: 0; opacity: 0.85; }
+.perm-trigger.tone-auto { background: var(--g-green-soft); color: var(--g-green-ink); }
+.perm-trigger.tone-full { background: rgba(155, 92, 255, 0.18); color: #caa6ff; }
+.perm-trigger.tone-safe { background: var(--g-blue-soft); color: var(--g-blue-ink); }
+.perm-trigger.tone-strict { background: var(--g-yellow-soft); color: var(--g-yellow-ink); }
+
+/* Codex Session Permission Popover */
+.perm-cli-note {
+  font-size: 11px;
+  color: var(--ink-3);
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border-soft);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.perm-cli-note code {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--ink-2);
+}
+.perm-preset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.perm-preset {
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-soft);
+  background: var(--surface-2);
+  color: var(--ink);
+  cursor: pointer;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.perm-preset:hover { background: var(--surface-hover); border-color: var(--border); }
+.perm-preset.active {
+  background: var(--g-blue-soft);
+  border-color: rgba(66, 133, 244, 0.45);
+}
+.perm-preset.active.is-full {
+  background: rgba(155, 92, 255, 0.15);
+  border-color: rgba(155, 92, 255, 0.48);
+}
+.perm-preset.active.is-auto {
+  background: var(--g-green-soft);
+  border-color: rgba(52, 168, 83, 0.45);
+}
+.perm-preset-title {
+  font-size: 12px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.perm-preset-desc {
+  font-size: 11px;
+  color: var(--ink-3);
+  margin-top: 2px;
+  line-height: 1.4;
+}
+.perm-fine-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-soft);
+}
+.perm-fine-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.perm-fine-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-2);
+  flex-shrink: 0;
+}
+.perm-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.perm-pill {
+  border: 1px solid var(--border-soft);
+  background: var(--bg);
+  color: var(--ink-2);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 3px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.perm-pill:hover { background: var(--surface-hover); color: var(--ink); }
+.perm-pill.active {
+  background: var(--g-blue-soft);
+  border-color: rgba(66, 133, 244, 0.5);
+  color: var(--g-blue-ink);
+  font-weight: 600;
+}
+.perm-pill.active.warn {
+  background: rgba(155, 92, 255, 0.2);
+  border-color: rgba(155, 92, 255, 0.55);
+  color: #d6bcff;
+}
 .inline-trigger-label {
   overflow: hidden;
   text-overflow: ellipsis;

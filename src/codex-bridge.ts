@@ -5,11 +5,12 @@ import readline from 'node:readline';
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { countPatchStats, resolveExecutable } from './workspace.js';
+import { appendFileReferences, type StoredAttachment } from './attachments.js';
 import {
   extractPlanUpdateFromText,
   normalizePlanSteps,
-  stripSupervisorPromptPrefix,
 } from './plan-utils.js';
+import { isValidCodexThreadId } from './validation.js';
 import type {
   CodexApproval,
   CodexQuota,
@@ -17,14 +18,12 @@ import type {
   CodexSpeed,
   ContextUsage,
   DiffFile,
-  DispatchRecord,
   ExecutorStatus,
   ModelDescriptor,
   PendingQuestion,
   PlanStep,
   QuestionField,
   QuotaWindow,
-  SessionTurnMessage,
   TaskMode,
   TimelineEvent,
   TokenUsage,
@@ -39,7 +38,7 @@ export interface CodexInspectResult {
 
 export interface ActiveCodexTurn {
   dispatchId: string;
-  steer: (message: string) => Promise<{ ok: boolean; error?: string }>;
+  steer: (message: string, attachments?: StoredAttachment[]) => Promise<{ ok: boolean; error?: string }>;
   interrupt: () => Promise<void>;
   answerQuestion: (questionId: string, answers: Record<string, string[]> | string) => Promise<boolean>;
 }
@@ -60,6 +59,7 @@ export interface CodexTurnCallbacks {
 export interface CodexTurnOptions {
   dispatchId: string;
   prompt: string;
+  attachments?: StoredAttachment[];
   workdir: string;
   mode: TaskMode;
   model?: string;
@@ -76,15 +76,67 @@ interface PendingRpc {
   timer: NodeJS.Timeout;
 }
 
+function codexInput(message: string, attachments: StoredAttachment[] = []) {
+  const text = appendFileReferences(message, attachments.filter(({ kind }) => kind !== 'image'));
+  return [
+    ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
+    ...attachments.filter(({ kind }) => kind === 'image').map(({ path }) => ({ type: 'localImage', path })),
+  ];
+}
+
 function codexHomeDir(): string {
   return process.env.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex');
 }
 
+function terminateChildProcess(child: ChildProcessWithoutNullStreams, graceMs = 300, termMs = 1500): void {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  let settled = false;
+  let termTimer: NodeJS.Timeout | null = null;
+  let killTimer: NodeJS.Timeout | null = null;
+  const cleanup = () => {
+    settled = true;
+    if (termTimer) clearTimeout(termTimer);
+    if (killTimer) clearTimeout(killTimer);
+    termTimer = null;
+    killTimer = null;
+  };
+  child.once('exit', cleanup);
+  termTimer = setTimeout(() => {
+    termTimer = null;
+    if (settled || child.exitCode !== null || child.signalCode !== null) return;
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+    killTimer = setTimeout(() => {
+      killTimer = null;
+      if (settled || child.exitCode !== null || child.signalCode !== null) return;
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }, termMs);
+    killTimer.unref?.();
+  }, graceMs);
+  termTimer.unref?.();
+}
+
+let modelsCacheCtx: { path: string; mtimeMs: number; size: number; map: Map<string, number> } | null = null;
+
 function readModelsCacheContextWindows(): Map<string, number> {
+  const cachePath = path.join(codexHomeDir(), 'models_cache.json');
+  try {
+    const st = fs.statSync(cachePath);
+    if (modelsCacheCtx && modelsCacheCtx.path === cachePath && modelsCacheCtx.mtimeMs === st.mtimeMs && modelsCacheCtx.size === st.size) {
+      return modelsCacheCtx.map;
+    }
+  } catch {
+    return new Map();
+  }
   const map = new Map<string, number>();
   try {
-    const cachePath = path.join(codexHomeDir(), 'models_cache.json');
-    if (!fs.existsSync(cachePath)) return map;
     const raw = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as {
       models?: Array<{ slug?: string; model?: string; context_window?: number }>;
     };
@@ -94,6 +146,8 @@ function readModelsCacheContextWindows(): Map<string, number> {
         map.set(slug, m.context_window);
       }
     }
+    const st = fs.statSync(cachePath);
+    modelsCacheCtx = { path: cachePath, mtimeMs: st.mtimeMs, size: st.size, map };
   } catch {
     // ignore
   }
@@ -150,6 +204,174 @@ function resolveSandboxPolicy(mode: TaskMode, requested: CodexSandbox): { sandbo
   if (requested === 'danger-full-access') return { sandbox: 'danger-full-access', approvalPolicy: 'never' };
   // inherit: omit sandbox so Codex respects the user's native ~/.codex/config.toml
   return {};
+}
+
+type CodexPendingQuestion =
+  | { rpcId: number | string; kind: 'approval'; fieldIds: string[]; approvalFormat: 'v2' | 'legacy' }
+  | {
+      rpcId: number | string;
+      kind: 'permission';
+      fieldIds: string[];
+      requestedPermissions: { network?: unknown; fileSystem?: unknown };
+    }
+  | {
+      rpcId: number | string;
+      kind: 'elicitation';
+      fieldIds: string[];
+      elicitation: { mode: string; fieldTypes: Record<string, string>; requiredFieldIds: string[] };
+    }
+  | { rpcId: number | string; kind: 'user_input'; fieldIds: string[] };
+
+function extractSingleAnswerToken(answers: Record<string, string[]> | string): string {
+  if (typeof answers === 'string') {
+    const token = answers.trim();
+    if (!token) throw new Error('审批选项不能为空。');
+    return token;
+  }
+  const values = Object.values(answers)
+    .flat()
+    .map((v) => String(v).trim())
+    .filter(Boolean);
+  const unique = Array.from(new Set(values));
+  if (unique.length !== 1) throw new Error('审批必须且只能选择一项明确的操作。');
+  return unique[0];
+}
+
+function normalizeCodexApprovalDecision(raw: string): 'accept' | 'acceptForSession' | 'decline' {
+  const key = raw.trim().toLowerCase();
+  if (key === 'accept') return 'accept';
+  if (key === 'acceptforsession') return 'acceptForSession';
+  if (key === 'decline' || key === 'reject') return 'decline';
+  throw new Error('无效的审批选项：仅支持 accept / acceptForSession / decline。');
+}
+
+function normalizeCodexPermissionDecision(raw: string): 'turn' | 'session' | 'decline' {
+  const key = raw.trim().toLowerCase();
+  if (key === 'turn' || key === 'once' || key === 'accept') return 'turn';
+  if (key === 'session' || key === 'always' || key === 'acceptforsession') return 'session';
+  if (key === 'decline' || key === 'reject') return 'decline';
+  throw new Error('无效的权限选项：仅支持 turn / session / decline。');
+}
+
+function normalizeElicitationAction(raw: string): 'accept' | 'decline' | 'cancel' {
+  const key = raw.trim().toLowerCase();
+  if (key === 'accept' || key === 'decline' || key === 'cancel') return key;
+  throw new Error('无效的 MCP 交互选项：仅支持 accept / decline / cancel。');
+}
+
+function describePermissionRequest(permissions: Record<string, unknown>): string {
+  const lines: string[] = [];
+  const network = permissions.network as Record<string, unknown> | null | undefined;
+  if (network && typeof network === 'object') {
+    lines.push(`- 网络访问：${network.enabled === true ? '允许' : network.enabled === false ? '禁止' : '请求调整'}`);
+  }
+  const fs = permissions.fileSystem as Record<string, unknown> | null | undefined;
+  if (fs && typeof fs === 'object') {
+    const read = Array.isArray(fs.read) ? fs.read.map(String) : [];
+    const write = Array.isArray(fs.write) ? fs.write.map(String) : [];
+    if (read.length) lines.push(`- 读取路径：${read.join(', ')}`);
+    if (write.length) lines.push(`- 写入路径：${write.join(', ')}`);
+    const entries = Array.isArray(fs.entries) ? (fs.entries as Array<Record<string, unknown>>) : [];
+    for (const entry of entries.slice(0, 12)) {
+      const pathObj = (entry.path && typeof entry.path === 'object' ? entry.path : {}) as Record<string, unknown>;
+      const pathDesc =
+        pathObj.type === 'path'
+          ? String(pathObj.path || '')
+          : pathObj.type === 'glob_pattern'
+            ? String(pathObj.pattern || '')
+            : JSON.stringify(pathObj);
+      lines.push(`- ${String(entry.access || 'access')}：${pathDesc}`);
+    }
+  }
+  return lines.join('\n') || '- 请求额外沙盒权限';
+}
+
+function parseElicitationSchema(rawSchema: unknown): {
+  fields: QuestionField[];
+  fieldTypes: Record<string, string>;
+  requiredFieldIds: string[];
+} {
+  const fields: QuestionField[] = [];
+  const fieldTypes: Record<string, string> = {};
+  const schema = (rawSchema && typeof rawSchema === 'object' ? rawSchema : {}) as Record<string, unknown>;
+  const props = (schema.properties && typeof schema.properties === 'object' ? schema.properties : {}) as Record<
+    string,
+    unknown
+  >;
+  const required = Array.isArray(schema.required) ? schema.required.map(String) : [];
+
+  const extractOptions = (s: Record<string, unknown>) => {
+    const opts: Array<{ label: string; value: string; description?: string }> = [];
+    if (Array.isArray(s.enum)) {
+      const names = Array.isArray(s.enumNames) ? s.enumNames : [];
+      s.enum.forEach((v, idx) => {
+        const val = String(v);
+        opts.push({ label: String(names[idx] ?? val), value: val });
+      });
+    }
+    for (const key of ['oneOf', 'anyOf'] as const) {
+      if (!Array.isArray(s[key])) continue;
+      for (const item of s[key] as unknown[]) {
+        if (!item || typeof item !== 'object') continue;
+        const io = item as Record<string, unknown>;
+        const val = io.const ?? (Array.isArray(io.enum) ? io.enum[0] : undefined);
+        if (val === undefined) continue;
+        opts.push({
+          label: String(io.title ?? val),
+          value: String(val),
+          description: typeof io.description === 'string' ? io.description : undefined,
+        });
+      }
+    }
+    return opts;
+  };
+
+  for (const [key, raw] of Object.entries(props)) {
+    const s = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+    let opts = extractOptions(s);
+    if (!Array.isArray(s.items) && s.items && typeof s.items === 'object') {
+      opts = opts.concat(extractOptions(s.items as Record<string, unknown>));
+    }
+    const type = String(s.type || 'string');
+    fieldTypes[key] = type;
+    fields.push({
+      id: key,
+      label: String(s.title || key),
+      prompt: typeof s.description === 'string' ? s.description : '',
+      options: opts,
+      allowFreeText: true,
+    });
+  }
+  if (fields.length === 0) {
+    fields.push({ id: 'response', label: '回复', prompt: '请输入回复内容', allowFreeText: true });
+    fieldTypes.response = 'string';
+  }
+  return {
+    fields,
+    fieldTypes,
+    requiredFieldIds: required.filter((id) => id in fieldTypes && fields.some((f) => f.id === id)),
+  };
+}
+
+function coerceElicitationValue(fieldType: string | undefined, raw: unknown): unknown {
+  if (raw === undefined) return undefined;
+  if (fieldType === 'boolean') {
+    if (typeof raw === 'boolean') return raw;
+    const s = String(raw).trim().toLowerCase();
+    return s === 'true' || s === 'yes' || s === '1' || s === 'on' || s === '是';
+  }
+  if (fieldType === 'number' || fieldType === 'integer') {
+    const n = Number(raw);
+    return Number.isFinite(n) ? (fieldType === 'integer' ? Math.trunc(n) : n) : String(raw);
+  }
+  if (fieldType === 'array') {
+    if (Array.isArray(raw)) return raw.map(String);
+    return String(raw)
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return typeof raw === 'string' ? raw : String(raw);
 }
 
 export class CodexBridge {
@@ -286,13 +508,7 @@ export class CodexBridge {
       } catch {
         // ignore
       }
-      setTimeout(() => {
-        try {
-          if (child.exitCode === null) child.kill('SIGTERM');
-        } catch {
-          // ignore
-        }
-      }, 300);
+      terminateChildProcess(child, 300, 1500);
     }
   }
 
@@ -481,10 +697,7 @@ export class CodexBridge {
 
     const child = this.spawnAppServer(cliPath, opts.workdir);
     const pendingRpc = new Map<number, PendingRpc>();
-    const pendingQuestions = new Map<
-      string,
-      { rpcId: number | string; kind: 'approval' | 'user_input'; fieldIds: string[] }
-    >();
+    const pendingQuestions = new Map<string, CodexPendingQuestion>();
     const items = new Map<string, Record<string, unknown>>();
     const itemStartMs = new Map<string, number>();
     const ctxWindows = readModelsCacheContextWindows();
@@ -559,18 +772,15 @@ export class CodexBridge {
         p.reject(new Error('Turn ended'));
       }
       pendingRpc.clear();
+      pendingQuestions.clear();
+      items.clear();
+      itemStartMs.clear();
       try {
         child.stdin.end();
       } catch {
         // ignore
       }
-      setTimeout(() => {
-        try {
-          if (child.exitCode === null) child.kill('SIGTERM');
-        } catch {
-          // ignore
-        }
-      }, 600);
+      terminateChildProcess(child, 600, 1500);
     };
 
     const finish = (status: 'completed' | 'aborted' | 'failed', errMsg = '') => {
@@ -726,13 +936,30 @@ export class CodexBridge {
       }
     };
 
+    const warnedUnsupported = new Set<string>();
+    const approvalOptions = [
+      { label: '允许本次 (Accept)', value: 'accept', description: '仅允许当前操作' },
+      { label: '本会话始终允许', value: 'acceptForSession', description: '本会话内同类操作自动放行' },
+      { label: '拒绝 (Decline)', value: 'decline', description: '拒绝该操作' },
+    ];
+
+    const declineIncomingRequest = (method: string, rpcId: number | string) => {
+      if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
+        send({ id: rpcId, result: { decision: 'decline' } });
+      } else if (method === 'item/permissions/requestApproval') {
+        send({ id: rpcId, result: { permissions: {}, scope: 'turn' } });
+      } else if (method === 'mcpServer/elicitation/request') {
+        send({ id: rpcId, result: { action: 'decline', content: null, _meta: null } });
+      } else if (method === 'applyPatchApproval' || method === 'execCommandApproval') {
+        send({ id: rpcId, result: { decision: { denied: { rejection: 'Turn interrupted' } } } });
+      } else {
+        send({ id: rpcId, error: { code: -32800, message: 'Turn interrupted' } });
+      }
+    };
+
     const handleServerRequest = (method: string, params: Record<string, unknown>, rpcId: number | string) => {
       if (interrupted || finished) {
-        if (method.includes('Approval')) {
-          send({ id: rpcId, result: { decision: 'decline' } });
-        } else {
-          send({ id: rpcId, error: { code: -32800, message: 'Turn interrupted' } });
-        }
+        declineIncomingRequest(method, rpcId);
         return;
       }
 
@@ -747,19 +974,129 @@ export class CodexBridge {
         if (cmdText) promptLines.push(`命令：${cmdText}`);
         if (params.cwd) promptLines.push(`目录：${String(params.cwd)}`);
         if (reason) promptLines.push(`原因：${reason}`);
-        pendingQuestions.set(qid, { rpcId, kind: 'approval', fieldIds: [] });
+        pendingQuestions.set(qid, { rpcId, kind: 'approval', fieldIds: [], approvalFormat: 'v2' });
         callbacks.onQuestion({
           questionId: qid,
           kind: 'approval',
           title: isCmd ? 'Codex 命令审批' : 'Codex 文件修改审批',
           prompt: promptLines.join('\n'),
           details: { ...itemDetails, ...params },
+          options: approvalOptions,
+          allowFreeText: false,
+          nativeRequestId: String(rpcId),
+        });
+        return;
+      }
+
+      if (method === 'applyPatchApproval' || method === 'execCommandApproval') {
+        const isPatch = method === 'applyPatchApproval';
+        const promptLines = [isPatch ? 'Codex 请求修改文件（旧协议审批）：' : 'Codex 请求执行命令（旧协议审批）：'];
+        if (isPatch) {
+          const fileChanges = (params.fileChanges && typeof params.fileChanges === 'object'
+            ? params.fileChanges
+            : {}) as Record<string, unknown>;
+          const paths = Object.keys(fileChanges).slice(0, 12);
+          if (paths.length) promptLines.push(`文件：${paths.join(', ')}`);
+          if (params.grantRoot) promptLines.push(`授权目录：${String(params.grantRoot)}`);
+        } else {
+          const cmd = Array.isArray(params.command) ? params.command.join(' ') : String(params.command || '');
+          if (cmd) promptLines.push(`命令：${cmd}`);
+          if (params.cwd) promptLines.push(`目录：${String(params.cwd)}`);
+        }
+        if (params.reason) promptLines.push(`原因：${String(params.reason)}`);
+        pendingQuestions.set(qid, { rpcId, kind: 'approval', fieldIds: [], approvalFormat: 'legacy' });
+        callbacks.onQuestion({
+          questionId: qid,
+          kind: 'approval',
+          title: isPatch ? 'Codex 文件修改审批' : 'Codex 命令审批',
+          prompt: promptLines.join('\n'),
+          details: params,
+          options: approvalOptions,
+          allowFreeText: false,
+          nativeRequestId: String(rpcId),
+        });
+        return;
+      }
+
+      if (method === 'item/permissions/requestApproval') {
+        const permissionsRaw =
+          params.permissions && typeof params.permissions === 'object'
+            ? (params.permissions as Record<string, unknown>)
+            : {};
+        const requestedPermissions: { network?: unknown; fileSystem?: unknown } = {};
+        if (permissionsRaw.network != null) requestedPermissions.network = permissionsRaw.network;
+        if (permissionsRaw.fileSystem != null) requestedPermissions.fileSystem = permissionsRaw.fileSystem;
+        const promptLines = ['Codex 请求提升当前会话的沙盒权限：', describePermissionRequest(permissionsRaw)];
+        if (params.cwd) promptLines.push(`目录：${String(params.cwd)}`);
+        if (params.reason) promptLines.push(`原因：${String(params.reason)}`);
+        pendingQuestions.set(qid, { rpcId, kind: 'permission', fieldIds: [], requestedPermissions });
+        callbacks.onQuestion({
+          questionId: qid,
+          kind: 'permission',
+          title: 'Codex 权限提升审批',
+          prompt: promptLines.join('\n'),
+          details: params,
           options: [
-            { label: '允许本次 (Accept)', value: 'accept', description: '仅允许当前操作' },
-            { label: '本会话始终允许', value: 'acceptForSession', description: '本会话内同类操作自动放行' },
-            { label: '拒绝 (Decline)', value: 'decline', description: '拒绝该操作' },
+            { label: '允许本次 (turn)', value: 'turn', description: '仅本轮允许所请求的额外权限' },
+            { label: '本会话始终允许 (session)', value: 'session', description: '本会话内允许所请求的额外权限' },
+            { label: '拒绝 (decline)', value: 'decline', description: '不授予任何额外权限' },
           ],
           allowFreeText: false,
+          nativeRequestId: String(rpcId),
+        });
+        return;
+      }
+
+      if (method === 'mcpServer/elicitation/request') {
+        const serverName = String(params.serverName || 'MCP');
+        const message = String(params.message || '');
+        const mode = String(params.mode || 'form');
+        if (mode === 'url') {
+          const url = String(params.url || '');
+          pendingQuestions.set(qid, {
+            rpcId,
+            kind: 'elicitation',
+            fieldIds: [],
+            elicitation: { mode: 'url', fieldTypes: {}, requiredFieldIds: [] },
+          });
+          callbacks.onQuestion({
+            questionId: qid,
+            kind: 'elicitation',
+            title: `${serverName} 请求打开外部授权页面`,
+            prompt: [message, url ? `链接：${url}` : '', '请确认是否允许该 MCP 服务继续。'].filter(Boolean).join('\n'),
+            details: params,
+            options: [
+              { label: '允许 (accept)', value: 'accept', description: '允许该 MCP 交互继续' },
+              { label: '拒绝 (decline)', value: 'decline', description: '拒绝该请求' },
+              { label: '取消 (cancel)', value: 'cancel', description: '取消本次交互' },
+            ],
+            allowFreeText: false,
+            nativeRequestId: String(rpcId),
+          });
+          return;
+        }
+        const parsed = parseElicitationSchema(params.requestedSchema);
+        const first = parsed.fields[0];
+        const titleLine = message.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || first?.label || '需要你的输入';
+        pendingQuestions.set(qid, {
+          rpcId,
+          kind: 'elicitation',
+          fieldIds: parsed.fields.map((f) => f.id),
+          elicitation: {
+            mode,
+            fieldTypes: parsed.fieldTypes,
+            requiredFieldIds: parsed.requiredFieldIds,
+          },
+        });
+        callbacks.onQuestion({
+          questionId: qid,
+          kind: 'form',
+          title: `${serverName}：${titleLine.slice(0, 72)}`,
+          prompt: message || first?.prompt || '请填写以下内容',
+          details: params,
+          options: first?.options || [],
+          fields: parsed.fields,
+          allowFreeText: true,
           nativeRequestId: String(rpcId),
         });
         return;
@@ -805,7 +1142,16 @@ export class CodexBridge {
         return;
       }
 
-      send({ id: rpcId, error: { code: -32601, message: `Unsupported server request: ${method}` } });
+      // Explicit degradation for server requests this bridge does not implement (dynamic tools, auth token
+      // refresh, attestation, future experimental methods). Log once per method per turn so failures are diagnosable.
+      if (!warnedUnsupported.has(method)) {
+        warnedUnsupported.add(method);
+        console.error(`[agent-supervisor] Codex server request unsupported and degraded: ${method}`);
+      }
+      send({
+        id: rpcId,
+        error: { code: -32601, message: `Agent监管器暂不支持处理该 Codex 请求：${method}` },
+      });
     };
 
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -961,10 +1307,14 @@ export class CodexBridge {
           ephemeral: false,
         };
         if (sb.sandbox) threadParams.sandbox = sb.sandbox;
+        let effectiveApproval: string | undefined;
         if (opts.approval && opts.approval !== 'inherit') {
-          threadParams.approvalPolicy = opts.approval;
+          effectiveApproval = opts.approval;
         } else if (sb.approvalPolicy) {
-          threadParams.approvalPolicy = sb.approvalPolicy;
+          effectiveApproval = sb.approvalPolicy;
+        }
+        if (effectiveApproval) {
+          threadParams.approvalPolicy = effectiveApproval;
         }
         if (opts.model) threadParams.model = opts.model;
         if (opts.speed === 'fast') threadParams.serviceTier = 'fast';
@@ -985,9 +1335,10 @@ export class CodexBridge {
 
         const turnParams: Record<string, unknown> = {
           threadId,
-          input: [{ type: 'text', text: opts.prompt, text_elements: [] }],
+          input: codexInput(opts.prompt, opts.attachments),
         };
         if (opts.effort) turnParams.effort = opts.effort;
+        if (effectiveApproval) turnParams.approvalPolicy = effectiveApproval;
         const turnRes = (await call('turn/start', turnParams)) as { turn: { id: string } };
         if (interrupted || finished) {
           finish('aborted');
@@ -1003,7 +1354,7 @@ export class CodexBridge {
 
     return {
       dispatchId: opts.dispatchId,
-      steer: async (message: string) => {
+      steer: async (message: string, attachments?: StoredAttachment[]) => {
         if (finished || !threadId || !turnId) {
           return { ok: false, error: '当前轮次尚未就绪或已结束' };
         }
@@ -1011,7 +1362,7 @@ export class CodexBridge {
           await call('turn/steer', {
             threadId,
             expectedTurnId: turnId,
-            input: [{ type: 'text', text: message, text_elements: [] }],
+            input: codexInput(message, attachments),
           });
           callbacks.onEvent({
             id: `steer-${Date.now()}`,
@@ -1029,8 +1380,19 @@ export class CodexBridge {
       interrupt: async () => {
         interrupted = true;
         for (const [qid, info] of pendingQuestions.entries()) {
-          if (info.kind === 'approval') send({ id: info.rpcId, result: { decision: 'decline' } });
-          else send({ id: info.rpcId, error: { code: -32800, message: 'Turn interrupted' } });
+          if (info.kind === 'approval') {
+            if (info.approvalFormat === 'legacy') {
+              send({ id: info.rpcId, result: { decision: { denied: { rejection: 'Turn interrupted' } } } });
+            } else {
+              send({ id: info.rpcId, result: { decision: 'decline' } });
+            }
+          } else if (info.kind === 'permission') {
+            send({ id: info.rpcId, result: { permissions: {}, scope: 'turn' } });
+          } else if (info.kind === 'elicitation') {
+            send({ id: info.rpcId, result: { action: 'cancel', content: null, _meta: null } });
+          } else {
+            send({ id: info.rpcId, error: { code: -32800, message: 'Turn interrupted' } });
+          }
           callbacks.onQuestionResolved(qid);
         }
         pendingQuestions.clear();
@@ -1052,15 +1414,66 @@ export class CodexBridge {
         if (finished || !child.stdin.writable) return false;
         const entry = pendingQuestions.get(questionId);
         if (!entry) return false;
-        pendingQuestions.delete(questionId);
-        let delivered = false;
+        let result: Record<string, unknown>;
         if (entry.kind === 'approval') {
-          let decision = 'accept';
-          const raw = typeof answers === 'string' ? answers : Object.values(answers).flat()[0] || '';
-          const low = raw.toLowerCase();
-          if (low.includes('decline') || low.includes('reject') || raw.includes('拒绝')) decision = 'decline';
-          else if (low.includes('session') || raw.includes('始终')) decision = 'acceptForSession';
-          delivered = send({ id: entry.rpcId, result: { decision } });
+          const token = extractSingleAnswerToken(answers);
+          const decision = normalizeCodexApprovalDecision(token);
+          if (entry.approvalFormat === 'legacy') {
+            result = {
+              decision:
+                decision === 'accept'
+                  ? 'approved'
+                  : decision === 'acceptForSession'
+                    ? 'approved_for_session'
+                    : { denied: { rejection: 'Rejected by user' } },
+            };
+          } else {
+            result = { decision };
+          }
+        } else if (entry.kind === 'permission') {
+          const decision = normalizeCodexPermissionDecision(extractSingleAnswerToken(answers));
+          if (decision === 'decline') {
+            result = { permissions: {}, scope: 'turn' };
+          } else {
+            const permissions: Record<string, unknown> = {};
+            if (entry.requestedPermissions.network != null) {
+              permissions.network = entry.requestedPermissions.network;
+            }
+            if (entry.requestedPermissions.fileSystem != null) {
+              permissions.fileSystem = entry.requestedPermissions.fileSystem;
+            }
+            result = { permissions, scope: decision };
+          }
+        } else if (entry.kind === 'elicitation') {
+          if (entry.elicitation.mode === 'url') {
+            const action = normalizeElicitationAction(extractSingleAnswerToken(answers));
+            result = { action, content: null, _meta: null };
+          } else {
+            const content: Record<string, unknown> = {};
+            const assignField = (fid: string, raw: unknown) => {
+              const val = coerceElicitationValue(entry.elicitation.fieldTypes[fid], raw);
+              if (val !== undefined && !(typeof val === 'string' && !val.trim())) content[fid] = val;
+            };
+            if (typeof answers === 'string') {
+              assignField(entry.fieldIds[0] || 'response', answers);
+            } else {
+              for (const [k, v] of Object.entries(answers)) {
+                const fid = k === 'answer' && entry.fieldIds[0] ? entry.fieldIds[0] : k;
+                const raw = Array.isArray(v) ? (v.length <= 1 ? v[0] : v) : v;
+                assignField(fid, raw);
+              }
+              for (const fid of entry.fieldIds) {
+                if (!(fid in content)) {
+                  const firstVal = Object.values(answers).flat();
+                  if (firstVal.length) assignField(fid, firstVal[0]);
+                }
+              }
+            }
+            const missing = entry.elicitation.requiredFieldIds.filter((fid) => !(fid in content));
+            if (missing.length > 0) throw new Error(`请填写必填项：${missing.join(', ')}`);
+            if (Object.keys(content).length === 0) throw new Error('请输入回复内容。');
+            result = { action: 'accept', content, _meta: null };
+          }
         } else {
           const payload: Record<string, { answers: string[] }> = {};
           const knownIds = entry.fieldIds.length > 0 ? entry.fieldIds : ['answer'];
@@ -1080,9 +1493,11 @@ export class CodexBridge {
               }
             }
           }
-          delivered = send({ id: entry.rpcId, result: { answers: payload } });
+          result = { answers: payload };
         }
+        const delivered = send({ id: entry.rpcId, result });
         if (!delivered) return false;
+        pendingQuestions.delete(questionId);
         callbacks.onQuestionResolved(questionId);
         return true;
       },
@@ -1223,13 +1638,7 @@ export class CodexBridge {
       } catch {
         // ignore
       }
-      setTimeout(() => {
-        try {
-          if (child.exitCode === null) child.kill('SIGTERM');
-        } catch {
-          // ignore
-        }
-      }, 300);
+      terminateChildProcess(child, 300, 1500);
     }
   }
 
@@ -1244,7 +1653,9 @@ export class CodexBridge {
 
   deleteNativeSession(threadId: string): { ok: boolean; deletedFiles: number } {
     const sid = (threadId || '').trim();
-    if (!sid) return { ok: false, deletedFiles: 0 };
+    // Codex thread IDs are UUIDs. Reject non-UUID inputs so they can never be used for
+    // substring path matching or accidental native session removal.
+    if (!isValidCodexThreadId(sid)) return { ok: false, deletedFiles: 0 };
     const home = codexHomeDir();
     const resolvedHome = path.resolve(home);
     let deletedRow = false;
@@ -1316,106 +1727,9 @@ export class CodexBridge {
       return { ok: false, deletedFiles: 0 };
     }
 
-    // Safely remove rollout .jsonl files strictly inside ~/.codex/
+    // Only delete the exact rollout path recorded for this thread row in Codex's own database.
+    // Never sweep directories by substring: without an exact DB row match nothing is deleted.
     const removeIfInsideCodex = (targetPath: string) => {
-      if (!targetPath) return;
-      const abs = path.resolve(targetPath);
-      if (!abs.startsWith(resolvedHome + path.sep)) return;
-      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-        try {
-          fs.rmSync(abs, { force: true });
-          deletedFiles += 1;
-        } catch {
-          // ignore
-        }
-      }
-    };
-    for (const rp of rolloutPaths) removeIfInsideCodex(rp);
-
-    // Also sweep sessions/ and archived_sessions/ for any rollout file containing threadId
-    const walkAndSweep = (dir: string, depth = 0) => {
-      if (depth > 5 || !fs.existsSync(dir)) return;
-      let entries: fs.Dirent[];
-      try {
-        entries = fs.readdirSync(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const e of entries) {
-        const full = path.join(dir, e.name);
-        if (e.isDirectory()) walkAndSweep(full, depth + 1);
-        else if (e.isFile() && e.name.endsWith('.jsonl') && e.name.includes(sid)) {
-          removeIfInsideCodex(full);
-        }
-      }
-    };
-    walkAndSweep(path.join(home, 'sessions'));
-    walkAndSweep(path.join(home, 'archived_sessions'));
-
-    return { ok: deletedRow || deletedFiles > 0, deletedFiles };
-  }
-
-  clearAllNativeSessions(excludeIds: Set<string> = new Set()): { deletedThreads: number; deletedFiles: number } {
-    const home = codexHomeDir();
-    const resolvedHome = path.resolve(home);
-    let deletedThreads = 0;
-    let deletedFiles = 0;
-    const rolloutPaths = new Set<string>();
-
-    let files: string[] = [];
-    try {
-      files = fs
-        .readdirSync(home)
-        .filter((f) => /^state_\d+\.sqlite$/.test(f))
-        .map((f) => path.join(home, f))
-        .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
-    } catch {
-      files = [];
-    }
-
-    for (const dbFile of files) {
-      let db: DatabaseSync | null = null;
-      try {
-        db = new DatabaseSync(dbFile, { open: true, readOnly: false });
-        db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
-        const rows = db.prepare('SELECT id, rollout_path FROM threads').all() as Array<{
-          id?: string;
-          rollout_path?: string;
-        }>;
-        for (const r of rows) {
-          const id = String(r.id || '');
-          if (!id || excludeIds.has(id)) continue;
-          if (r.rollout_path) rolloutPaths.add(String(r.rollout_path));
-          try {
-            db.prepare('DELETE FROM thread_spawn_edges WHERE parent_thread_id = ? OR child_thread_id = ?').run(id, id);
-          } catch {
-            // ignore
-          }
-          try {
-            db.prepare('DELETE FROM thread_read_receipts WHERE thread_id = ?').run(id);
-          } catch {
-            // ignore
-          }
-          try {
-            db.prepare('DELETE FROM session_model_ids WHERE session_id = ?').run(id);
-          } catch {
-            // ignore
-          }
-          const res = db.prepare('DELETE FROM threads WHERE id = ?').run(id);
-          deletedThreads += Number(res.changes || 0);
-        }
-      } catch {
-        // ignore
-      } finally {
-        try {
-          db?.close();
-        } catch {
-          // ignore
-        }
-      }
-    }
-
-    const removeIfInside = (targetPath: string) => {
       if (!targetPath) return;
       const abs = path.resolve(targetPath);
       if (!abs.startsWith(resolvedHome + path.sep)) return;
@@ -1428,215 +1742,10 @@ export class CodexBridge {
         // ignore
       }
     };
-    for (const rp of rolloutPaths) removeIfInside(rp);
-
-    const sweepDir = (dir: string, depth = 0) => {
-      if (depth > 5 || !fs.existsSync(dir)) return;
-      let entries: fs.Dirent[];
-      try {
-        entries = fs.readdirSync(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const e of entries) {
-        const full = path.join(dir, e.name);
-        if (e.isDirectory()) sweepDir(full, depth + 1);
-        else if (e.isFile() && e.name.endsWith('.jsonl')) {
-          const skip = [...excludeIds].some((id) => id && e.name.includes(id));
-          if (!skip) removeIfInside(full);
-        }
-      }
-    };
-    sweepDir(path.join(home, 'sessions'));
-    sweepDir(path.join(home, 'archived_sessions'));
-
-    if (excludeIds.size === 0) {
-      const historyFile = path.join(home, 'history.jsonl');
-      if (fs.existsSync(historyFile)) {
-        try {
-          fs.writeFileSync(historyFile, '', 'utf8');
-        } catch {
-          // ignore
-        }
-      }
+    if (deletedRow) {
+      for (const rp of rolloutPaths) removeIfInsideCodex(rp);
     }
 
-    return { deletedThreads, deletedFiles };
-  }
-
-  readExternalSessionHistory(threadId: string, limit = 40): SessionTurnMessage[] {
-    const sid = (threadId || '').trim();
-    if (!sid) return [];
-    const home = codexHomeDir();
-    let rolloutPath = '';
-    try {
-      const files = fs
-        .readdirSync(home)
-        .filter((f) => /^state_\d+\.sqlite$/.test(f))
-        .map((f) => path.join(home, f))
-        .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
-      for (const dbFile of files) {
-        let db: DatabaseSync | null = null;
-        try {
-          db = new DatabaseSync(dbFile, { open: true, readOnly: true });
-          db.exec('PRAGMA busy_timeout = 5000;');
-          const row = db.prepare('SELECT rollout_path FROM threads WHERE id = ?').get(sid) as
-            | { rollout_path?: string }
-            | undefined;
-          if (row?.rollout_path && fs.existsSync(row.rollout_path)) {
-            rolloutPath = String(row.rollout_path);
-            break;
-          }
-        } catch {
-          // try next sqlite
-        } finally {
-          try {
-            db?.close();
-          } catch {
-            // ignore
-          }
-        }
-      }
-    } catch {
-      return [];
-    }
-    if (!rolloutPath || !fs.existsSync(rolloutPath)) return [];
-
-    const messages: SessionTurnMessage[] = [];
-    try {
-      const raw = fs.readFileSync(rolloutPath, 'utf8');
-      for (const line of raw.split('\n')) {
-        if (!line.trim()) continue;
-        let obj: Record<string, unknown>;
-        try {
-          obj = JSON.parse(line) as Record<string, unknown>;
-        } catch {
-          continue;
-        }
-        const payload = (obj.payload && typeof obj.payload === 'object' ? obj.payload : obj) as Record<string, unknown>;
-        const tsVal = typeof obj.timestamp === 'string' ? Date.parse(obj.timestamp) : undefined;
-        // Codex rollout format: event_msg (user_message / agent_message) or response_item (message)
-        if (obj.type === 'event_msg') {
-          if (payload.type === 'user_message' && typeof payload.message === 'string' && payload.message.trim()) {
-            const cleanUser = stripSupervisorPromptPrefix(payload.message.trim());
-            if (cleanUser) messages.push({ role: 'user', text: cleanUser, ts: Number.isFinite(tsVal) ? tsVal : undefined });
-          } else if (payload.type === 'agent_message' && typeof payload.message === 'string' && payload.message.trim()) {
-            messages.push({ role: 'assistant', text: payload.message.trim(), ts: Number.isFinite(tsVal) ? tsVal : undefined });
-          }
-        } else if (obj.type === 'response_item' && payload.type === 'message') {
-          const role = payload.role === 'user' ? 'user' : payload.role === 'assistant' ? 'assistant' : null;
-          if (!role) continue;
-          const content = Array.isArray(payload.content) ? (payload.content as Array<Record<string, unknown>>) : [];
-          let text = content
-            .filter((c) => typeof c.text === 'string' && (c.type === 'input_text' || c.type === 'output_text' || c.type === 'text'))
-            .map((c) => String(c.text))
-            .join('\n')
-            .trim();
-          if (role === 'user') text = stripSupervisorPromptPrefix(text);
-          // Skip system/environment boilerplate blocks injected as user_instructions
-          if (!text || text.startsWith('<environment_context>') || text.startsWith('# AGENTS.md')) continue;
-          // Avoid duplicate when both event_msg and response_item exist
-          const prev = messages[messages.length - 1];
-          if (prev && prev.role === role && prev.text === text) continue;
-          messages.push({ role, text, ts: Number.isFinite(tsVal) ? tsVal : undefined });
-        }
-      }
-    } catch {
-      return [];
-    }
-    return messages.slice(-limit);
-  }
-
-  listExternalSessions(limit = 20, excludeNativeIds: Set<string> = new Set()): DispatchRecord[] {
-    const home = codexHomeDir();
-    let files: string[] = [];
-    try {
-      files = fs
-        .readdirSync(home)
-        .filter((f) => /^state_\d+\.sqlite$/.test(f))
-        .map((f) => path.join(home, f))
-        .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
-    } catch {
-      return [];
-    }
-    for (const dbFile of files) {
-      let db: DatabaseSync | null = null;
-      try {
-        db = new DatabaseSync(dbFile, { open: true, readOnly: true });
-        db.exec('PRAGMA busy_timeout = 5000;');
-        let rows: Array<Record<string, unknown>> = [];
-        try {
-          rows = db
-            .prepare(
-              `SELECT id, title, cwd, model, updated_at, created_at FROM threads
-               WHERE id IS NOT NULL AND (archived IS NULL OR archived = 0)
-               ORDER BY updated_at DESC LIMIT ?`,
-            )
-            .all(limit + excludeNativeIds.size) as Array<Record<string, unknown>>;
-        } catch {
-          rows = db
-            .prepare(
-              `SELECT id, title, cwd, model, updated_at, created_at FROM threads
-               WHERE id IS NOT NULL ORDER BY updated_at DESC LIMIT ?`,
-            )
-            .all(limit + excludeNativeIds.size) as Array<Record<string, unknown>>;
-        }
-        const out: DispatchRecord[] = [];
-        for (const r of rows) {
-          const sid = String(r.id || '');
-          if (!sid || excludeNativeIds.has(sid)) continue;
-          const updatedMs = Number(r.updated_at || 0);
-          const createdMs = Number(r.created_at || updatedMs);
-          out.push({
-            dispatchId: `ext-cx-${sid}`,
-            conversationId: '',
-            parentDispatchId: '',
-            executor: 'codex',
-            status: 'completed',
-            mode: 'write',
-            prompt: String(r.title || '外部 Codex 会话'),
-            title: String(r.title || sid.slice(0, 12)),
-            sourceCwd: String(r.cwd || ''),
-            workdir: String(r.cwd || ''),
-            workspaceKind: 'in-place',
-            workspaceModeRequested: '',
-            baseCommit: '',
-            model: String(r.model || ''),
-            effort: '',
-            codexSpeed: 'inherit',
-            codexSandbox: 'inherit',
-            codexApproval: 'inherit',
-            opencodeAgent: '',
-            nativeSessionId: sid,
-            nativeTurnId: '',
-            events: [],
-            diffs: [],
-            contextUsage: null,
-            tokens: null,
-            finalMessage: '（本机 Codex 外部会话 — 可直接选中后在底部输入框续跑或查看工作区 Diff）',
-            error: '',
-            compactingState: 'idle',
-            compactingError: '',
-            createdMs: createdMs > 1e12 ? createdMs : createdMs * 1000,
-            startedMs: createdMs > 1e12 ? createdMs : createdMs * 1000,
-            endedMs: updatedMs > 1e12 ? updatedMs : updatedMs * 1000,
-            updatedMs: updatedMs > 1e12 ? updatedMs : updatedMs * 1000,
-            revision: 1,
-            external: true,
-          });
-          if (out.length >= limit) break;
-        }
-        return out;
-      } catch {
-        continue;
-      } finally {
-        try {
-          db?.close();
-        } catch {
-          // ignore
-        }
-      }
-    }
-    return [];
+    return { ok: deletedRow || deletedFiles > 0, deletedFiles };
   }
 }

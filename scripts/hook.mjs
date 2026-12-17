@@ -1,16 +1,17 @@
 #!/usr/bin/env node
 /**
  * Antigravity lifecycle hooks for Agent监管器 (agent-supervisor):
- * - pre-tool: Automatically injects the real Antigravity conversationId into hub tool calls.
- * - post-schedule: Tracks one-shot timers beginning with "Supervisor-Task: <dispatch_id>".
- * - pre-invocation: Delivers concise status / pending-question notices on wake.
+ * - record-context: stores the active top-level Antigravity conversation/workspace safely.
+ * - pre-tool: injects the real (parent-mapped) conversationId and cwd into model-visible hub tool calls,
+ *   overwriting any caller-supplied scope so one conversation can never act on another.
  */
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+// Model-visible tools only. Destructive APP_ONLY tools (clear_sessions / apply_worktree / delete_task)
+// deliberately receive no injected scope from model tool calls.
 const TOOL_NAMES = new Set([
   'open_supervisor',
   'continue_task',
@@ -21,9 +22,21 @@ const TOOL_NAMES = new Set([
   'get_task_diff',
   'set_executor',
   'list_models',
-  'clear_sessions',
-  'apply_worktree',
 ]);
+
+// Tools whose server schema accepts a cwd scope field.
+const CWD_TOOL_NAMES = new Set([
+  'open_supervisor',
+  'continue_task',
+  'steer_task',
+  'reply_question',
+  'cancel_task',
+  'get_task_status',
+  'get_task_diff',
+  'list_models',
+]);
+
+const SAFE_CID_RE = /^(?:_global|[A-Za-z0-9][A-Za-z0-9_-]{0,127})$/;
 
 function readStdinJson() {
   try {
@@ -33,28 +46,6 @@ function readStdinJson() {
     return {};
   }
 }
-
-function receiptFileName(dispatchId) {
-  const h = crypto.createHash('sha256').update(dispatchId).digest('hex').slice(0, 16);
-  return `supervisor-receipt-${h}.json`;
-}
-
-function extractTaskIdFromPrompt(prompt) {
-  if (typeof prompt !== 'string' || !prompt.trim()) return null;
-  let text = prompt;
-  if (text.startsWith('"')) {
-    try {
-      text = JSON.parse(text);
-    } catch {
-      return null;
-    }
-  }
-  const first = String(text).split(/\r?\n/)[0]?.trim() || '';
-  const m = first.match(/^Supervisor-Task:\s*([A-Za-z0-9][A-Za-z0-9._:-]{0,127})$/);
-  return m ? m[1] : null;
-}
-
-const CWD_TOOL_NAMES = new Set(['open_supervisor', 'get_task_diff', 'list_models', 'clear_sessions']);
 
 function resolveDataDir() {
   return (
@@ -73,23 +64,42 @@ function extractEventCwd(event) {
   return '';
 }
 
-function isSubagentConversation(cid) {
-  if (!cid) return false;
+/**
+ * Map a subagent conversation to its top-level Antigravity conversation using a single
+ * read-only SQLite lookup (walking parent links, bounded to 8 hops).
+ */
+function resolveConversationHierarchy(cid, explicitParent) {
+  const parent = typeof explicitParent === 'string' ? explicitParent.trim() : '';
+  if (!cid) return { callCid: parent, isSubagent: Boolean(parent) };
+  if (parent) {
+    const top = resolveConversationHierarchy(parent, '').callCid || parent;
+    return { callCid: top, isSubagent: true };
+  }
   const dbPath =
     process.env.AGENT_SUPERVISOR_CONVERSATION_DB ||
     path.join(os.homedir(), '.gemini', 'antigravity', 'conversation_summaries.db');
-  if (!fs.existsSync(dbPath)) return false;
+  if (!fs.existsSync(dbPath)) return { callCid: cid, isSubagent: false };
   let db = null;
   try {
     db = new DatabaseSync(dbPath, { open: true, readOnly: true });
     db.exec('PRAGMA busy_timeout = 1000;');
-    const row = db
-      .prepare('SELECT parent_conversation_id, nesting_depth FROM conversation_summaries WHERE conversation_id = ?')
-      .get(cid);
-    if (!row) return false;
-    return Boolean(row.parent_conversation_id) || Number(row.nesting_depth || 0) > 0;
+    const stmt = db.prepare(
+      'SELECT parent_conversation_id, nesting_depth FROM conversation_summaries WHERE conversation_id = ?',
+    );
+    let current = cid;
+    let isSubagent = false;
+    for (let i = 0; i < 8; i++) {
+      const row = stmt.get(current);
+      if (!row) break;
+      if (Number(row.nesting_depth || 0) > 0) isSubagent = true;
+      const nextParent = typeof row.parent_conversation_id === 'string' ? row.parent_conversation_id.trim() : '';
+      if (!nextParent || nextParent === current) break;
+      isSubagent = true;
+      current = nextParent;
+    }
+    return { callCid: current, isSubagent };
   } catch {
-    return false;
+    return { callCid: cid, isSubagent: false };
   } finally {
     try {
       db?.close();
@@ -99,12 +109,13 @@ function isSubagentConversation(cid) {
   }
 }
 
-function recordActiveContext(event) {
-  const cid = typeof event.conversationId === 'string' ? event.conversationId.trim() : '';
+function recordActiveContext(event, hierarchy) {
+  const rawCid = typeof event.conversationId === 'string' ? event.conversationId.trim() : '';
+  const cid = rawCid && SAFE_CID_RE.test(rawCid) ? rawCid : '';
   const cwd = extractEventCwd(event);
   if (!cid && !cwd) return;
   // Never let child subagent hooks hijack the user's active top-level Antigravity conversation
-  if (event.parentConversationId || (cid && isSubagentConversation(cid))) return;
+  if (event.parentConversationId || hierarchy?.isSubagent) return;
   try {
     const dataDir = resolveDataDir();
     fs.mkdirSync(dataDir, { recursive: true });
@@ -141,8 +152,10 @@ function recordActiveContext(event) {
 }
 
 function handlePreTool(event) {
-  recordActiveContext(event);
-  const cid = event.conversationId;
+  const rawCid = typeof event.conversationId === 'string' ? event.conversationId.trim() : '';
+  const hierarchy = resolveConversationHierarchy(rawCid, event.parentConversationId);
+  recordActiveContext(event, hierarchy);
+  const cid = hierarchy.callCid;
   const eventCwd = extractEventCwd(event);
   if (typeof cid !== 'string' || !cid) return { decision: 'allow' };
   const call = event.toolCall || {};
@@ -201,75 +214,12 @@ function handlePreTool(event) {
   return { decision: 'allow' };
 }
 
-function handlePostSchedule(event) {
-  const call = event.toolCall || {};
-  const args = call.args || {};
-  if (event.error || call.name !== 'schedule' || !args.DurationSeconds || args.CronExpression) {
-    return {};
-  }
-  const dispatchId = extractTaskIdFromPrompt(args.Prompt);
-  const artDir = event.artifactDirectoryPath;
-  if (!dispatchId || !artDir || !fs.existsSync(artDir)) return {};
-  try {
-    const watchDir = path.join(artDir, '.supervisor-watches');
-    fs.mkdirSync(watchDir, { recursive: true });
-    const watchFile = path.join(watchDir, `${crypto.createHash('sha256').update(dispatchId).digest('hex').slice(0, 16)}.json`);
-    fs.writeFileSync(watchFile, JSON.stringify({ dispatchId, createdMs: Date.now() }), 'utf8');
-  } catch {
-    // ignore
-  }
-  return {};
-}
-
-function handlePreInvocation(event) {
-  const artDir = event.artifactDirectoryPath;
-  const target = extractTaskIdFromPrompt(event.lastUserInput);
-  if (!artDir || !fs.existsSync(artDir)) return {};
-  const watchDir = path.join(artDir, '.supervisor-watches');
-  if (!fs.existsSync(watchDir)) return {};
-
-  const steps = [];
-  try {
-    for (const file of fs.readdirSync(watchDir)) {
-      if (!file.endsWith('.json')) continue;
-      const watchPath = path.join(watchDir, file);
-      const watch = JSON.parse(fs.readFileSync(watchPath, 'utf8'));
-      const dispatchId = watch.dispatchId;
-      if (!dispatchId) continue;
-      if (Date.now() - (watch.createdMs || 0) > 24 * 3600 * 1000) {
-        fs.rmSync(watchPath, { force: true });
-        continue;
-      }
-      const receiptName = receiptFileName(dispatchId);
-      const receiptPath = path.join(artDir, receiptName);
-      if (!fs.existsSync(receiptPath)) continue;
-      const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
-      const terminal = receipt.status === 'completed' || receipt.status === 'failed' || receipt.status === 'aborted';
-      if (dispatchId === target || terminal) {
-        steps.push({
-          systemMessage: {
-            systemMessage:
-              `Agent监管器任务回执 ${dispatchId}：状态=${receipt.status}，执行器=${receipt.executor || '未选定'}。` +
-              `请读取本对话目录中的 ${receiptName}，并可使用 get_task_diff 审查代码变更。`,
-          },
-        });
-        if (terminal) fs.rmSync(watchPath, { force: true });
-      }
-    }
-  } catch {
-    // ignore hook errors
-  }
-
-  return steps.length > 0 ? { injectSteps: steps } : {};
-}
-
 const mode = process.argv[2] || 'pre-tool';
 const event = readStdinJson();
 let output = {};
 if (mode === 'record-context') {
-  recordActiveContext(event);
+  const rawCid = typeof event.conversationId === 'string' ? event.conversationId.trim() : '';
+  recordActiveContext(event, resolveConversationHierarchy(rawCid, event.parentConversationId));
   output = {};
 } else if (mode === 'pre-tool') output = handlePreTool(event);
-else if (mode === 'post-schedule') output = handlePostSchedule(event);
-else if (mode === 'pre-invocation') output = handlePreInvocation(event);
 process.stdout.write(JSON.stringify(output));

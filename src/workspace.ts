@@ -222,15 +222,17 @@ export function removeWorktreeIfManaged(dataDir: string, workdir: string, source
   // Find the top-level worktree folder right under wtRoot
   const rel = path.relative(wtRoot, resolved);
   const topDir = path.join(wtRoot, rel.split(path.sep)[0]);
+  if (!fs.existsSync(topDir)) return false;
   if (gitRoot) {
     runGit(gitRoot, ['worktree', 'remove', '--force', topDir]);
   }
   try {
     fs.rmSync(topDir, { recursive: true, force: true });
   } catch {
-    // ignore
+    // fall through to existence check
   }
-  return true;
+  // Report success only when the managed worktree directory is actually gone.
+  return !fs.existsSync(topDir);
 }
 
 export function applyWorktreeToMain(opts: {
