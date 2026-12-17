@@ -454,6 +454,28 @@ button, input, select, textarea {
   background: var(--g-blue-soft);
   color: var(--g-blue-ink);
 }
+.exec-cnt {
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.10);
+  color: var(--ink-2);
+  font-family: var(--mono);
+}
+.exec-btn.active .exec-cnt {
+  background: rgba(255, 255, 255, 0.16);
+  color: var(--ink);
+}
+.conv-bind-tag.cx {
+  background: var(--g-blue-soft);
+  color: var(--g-blue-ink);
+}
+.conv-bind-tag.oc {
+  background: var(--g-green-soft);
+  color: var(--g-green-ink);
+}
 .conv-bind-tag.live {
   background: var(--g-green-soft);
   color: var(--g-green-ink);

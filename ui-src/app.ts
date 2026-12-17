@@ -116,6 +116,7 @@ let turnJumpOpen = false;
 let lastTurnJumpHtml = '';
 let convBindOpen = false;
 let lastConvBindHtml = '';
+let autoFocusOnConvSwitch = false;
 let taskPickerOpen = false;
 let sidebarCollapsed = false;
 let renderedTaskId = '';
@@ -704,6 +705,19 @@ function renderHeaderAndBar(): void {
   $('#ws-val').textContent = workspaceLabel(state.settings.workspaceMode);
 
   // Tab counts (scoped to active executor + pending choices awaiting executor selection)
+  const cxCount = groupedVisibleTasks('codex').length;
+  const ocCount = groupedVisibleTasks('opencode').length;
+  const cxCntEl = document.getElementById('cnt-codex');
+  const ocCntEl = document.getElementById('cnt-opencode');
+  if (cxCntEl) {
+    cxCntEl.hidden = cxCount === 0;
+    if (cxCount > 0) cxCntEl.textContent = String(cxCount);
+  }
+  if (ocCntEl) {
+    ocCntEl.hidden = ocCount === 0;
+    if (ocCount > 0) ocCntEl.textContent = String(ocCount);
+  }
+
   const grouped = groupedVisibleTasks(exec);
   const runningCnt = state.tasks.filter(
     (t) => (t.executor === exec && t.status === 'running') || t.status === 'pending',
@@ -775,7 +789,9 @@ function renderConvBindControl(): void {
                   <div class="conv-bind-item-meta">
                     ${dirShort ? `<span class="conv-bind-dir" title="${esc(c.cwd)}">${esc(dirShort)}</span>` : ''}
                     ${c.runningTaskCount > 0 ? `<span class="conv-bind-tag run">${c.runningTaskCount} 运行中</span>` : ''}
-                    ${c.taskCount > 0 ? `<span class="conv-bind-tag">${c.taskCount} 会话</span>` : '<span class="conv-bind-tag">暂无任务</span>'}
+                    ${c.codexCount > 0 ? `<span class="conv-bind-tag cx">Codex ${c.codexCount}</span>` : ''}
+                    ${c.opencodeCount > 0 ? `<span class="conv-bind-tag oc">OpenCode ${c.opencodeCount}</span>` : ''}
+                    ${c.taskCount === 0 ? '<span class="conv-bind-tag">暂无任务</span>' : c.codexCount === 0 && c.opencodeCount === 0 ? `<span class="conv-bind-tag">${c.taskCount} 待选</span>` : ''}
                     ${c.isLatestActive && !isAct ? '<span class="conv-bind-tag live">刚活跃</span>' : ''}
                   </div>
                 </div>
@@ -801,6 +817,16 @@ function switchBoundConversation(targetCid: string, targetCwd: string): void {
   closePopover();
   pinnedConversationId = targetCid;
   pinnedCwd = targetCwd || '';
+  autoFocusOnConvSwitch = true;
+  // Jump to Progress tab immediately so the selected conversation's tasks are visible right away
+  if (activeTab !== 'tasks') {
+    activeTab = 'tasks';
+    document.querySelectorAll<HTMLButtonElement>('.nav-tab').forEach((b) => {
+      const on = b.dataset.tab === 'tasks';
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', String(on));
+    });
+  }
   selectedByExecutor = { codex: '', opencode: '' };
   workspaceDiffs = [];
   renderedTaskId = '';
@@ -2590,6 +2616,23 @@ function applySnapshot(incoming: SupervisorSnapshot): void {
   }
   if (preserveSettings) {
     state.settings = preserveSettings;
+  }
+  // When switching Antigravity conversations, if the current executor tab has 0 tasks while the other has tasks,
+  // auto-focus the executor that actually holds sessions for this conversation!
+  if (autoFocusOnConvSwitch) {
+    autoFocusOnConvSwitch = false;
+    const curExec = activeExecutor();
+    const otherExec: Executor = curExec === 'codex' ? 'opencode' : 'codex';
+    const curHas = state.tasks.some((t) => t.executor === curExec);
+    const otherHas = state.tasks.some((t) => t.executor === otherExec);
+    if (!curHas && otherHas) {
+      state.settings = { ...state.settings, executor: otherExec, updatedMs: Date.now() };
+      void callTool('save_settings', {
+        conversation_id: pinnedConversationId || state.conversationId || '',
+        scope: 'chat',
+        executor: otherExec,
+      });
+    }
   }
   if (incoming.focusDispatchId) {
     const focused = incoming.tasks.find((t) => t.dispatchId === incoming.focusDispatchId);

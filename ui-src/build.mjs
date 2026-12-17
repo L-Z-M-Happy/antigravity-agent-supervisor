@@ -69,10 +69,10 @@ const html = `<!doctype html>
       <div class="exec-switch" id="exec-switch" data-active="codex" role="group" aria-label="选择执行器">
         <div class="exec-thumb" aria-hidden="true"></div>
         <button type="button" class="exec-btn active" data-exec="codex" id="btn-exec-codex">
-          <span class="dot" id="dot-codex"></span><span>Codex</span>
+          <span class="dot" id="dot-codex"></span><span>Codex</span><span class="exec-cnt" id="cnt-codex" hidden></span>
         </button>
         <button type="button" class="exec-btn" data-exec="opencode" id="btn-exec-opencode">
-          <span class="dot" id="dot-opencode"></span><span>OpenCode</span>
+          <span class="dot" id="dot-opencode"></span><span>OpenCode</span><span class="exec-cnt" id="cnt-opencode" hidden></span>
         </button>
       </div>
 
