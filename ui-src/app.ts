@@ -1605,7 +1605,7 @@ function computeTaskProgress(task: DispatchRecord, nowMs = Date.now()): TaskProg
   };
 }
 
-function renderPlanChecklistItems(steps: PlanStep[]): string {
+function renderPlanChecklistItems(steps: PlanStep[], isRunning = true): string {
   return steps
     .map((s) => {
       const cls =
@@ -1620,7 +1620,9 @@ function renderPlanChecklistItems(steps: PlanStep[]): string {
         s.status === 'completed'
           ? '✓'
           : s.status === 'in_progress'
-            ? '<span class="dot pulse"></span>'
+            ? isRunning
+              ? '<span class="dot pulse"></span>'
+              : '<span class="dot"></span>'
             : s.status === 'cancelled'
               ? '–'
               : '○';
@@ -1629,10 +1631,16 @@ function renderPlanChecklistItems(steps: PlanStep[]): string {
     .join('');
 }
 
+function planListSig(steps: PlanStep[], isRunning: boolean): string {
+  return `${isRunning ? '1' : '0'}|${steps.map((s) => `${s.status}:${s.step}`).join('\u001f')}`;
+}
+
 function renderPlanFoldInner(task: DispatchRecord, info: TaskProgressInfo): string {
   const allSteps = Array.isArray(task.planSteps) ? task.planSteps : [];
   if (!info.activeSteps.length) return '';
   const planKey = `plan-${task.dispatchId}`;
+  const isRunning = task.status === 'running';
+  const sig = planListSig(allSteps, isRunning);
   // Show real plan checklist expanded by default (matching screenshot UX); remember if user manually collapses it
   const isOpen = !userClosedPlanKeys.has(planKey) ? 'open' : '';
   return `<details class="plan-fold" data-plan-key="${esc(planKey)}" ${isOpen}>
@@ -1640,7 +1648,7 @@ function renderPlanFoldInner(task: DispatchRecord, info: TaskProgressInfo): stri
       <svg class="plan-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 4 4 4-4 4"/></svg>
       <span id="live-plan-summary">执行计划清单（${info.completedSteps}/${info.totalSteps}）</span>
     </summary>
-    <div class="plan-list" id="live-plan-list">${renderPlanChecklistItems(allSteps)}</div>
+    <div class="plan-list" id="live-plan-list" data-plan-sig="${esc(sig)}">${renderPlanChecklistItems(allSteps, isRunning)}</div>
   </details>`;
 }
 
@@ -1719,8 +1727,11 @@ function patchLiveProgressDom(task: DispatchRecord): void {
     if (planListEl && planSumEl) {
       const nextSum = `执行计划清单（${info.completedSteps}/${info.totalSteps}）`;
       if (planSumEl.textContent !== nextSum) planSumEl.textContent = nextSum;
-      const nextListHtml = renderPlanChecklistItems(allSteps);
-      if (planListEl.innerHTML !== nextListHtml) planListEl.innerHTML = nextListHtml;
+      const nextSig = planListSig(allSteps, isRunning);
+      if (planListEl.dataset.planSig !== nextSig) {
+        planListEl.dataset.planSig = nextSig;
+        planListEl.innerHTML = renderPlanChecklistItems(allSteps, isRunning);
+      }
     } else {
       planHost.innerHTML = renderPlanFoldInner(task, info);
     }
@@ -1888,7 +1899,7 @@ function renderTasksTab(container: HTMLElement): void {
       }
     </div>
     <div id="live-progress-host">${renderTaskProgress(task, nowMs)}</div>
-    ${renderContextMeter(task)}
+    <div id="live-ctx-host" data-ctx-sig="${esc(contextMeterSig(task))}">${renderContextMeter(task)}</div>
     <div class="action-row">
       ${task.diffs.length > 0 ? `<button type="button" class="btn sm primary" data-jump-diff="1">查看 Diff (${task.diffs.length})</button>` : ''}
       ${worktreeBtns}
@@ -1979,7 +1990,7 @@ function renderTasksTab(container: HTMLElement): void {
                 <strong style="font-size:11.5px;color:var(--ink-2)">${task.executor === 'opencode' ? 'OpenCode 回复' : 'Codex 回复'}</strong>
                 <button type="button" class="btn sm subtle" data-copy-reply="1">复制</button>
               </div>
-              <div class="reply-content" id="live-reply-content">${renderSimpleMarkdown(task.finalMessage)}${caret}</div>
+              <div class="reply-content" id="live-reply-content" data-reply-sig="${esc(`${task.dispatchId}|${task.status}|${task.finalMessage.length}|${task.finalMessage.slice(-80)}`)}">${renderSimpleMarkdown(task.finalMessage)}${caret}</div>
             </section>`
           : ''
       }</div>`
@@ -1995,6 +2006,22 @@ function renderTasksTab(container: HTMLElement): void {
   renderedHeroSig = computeTaskHeroSig(exec, task);
 }
 
+function contextMeterSig(task: DispatchRecord): string {
+  const c = task.contextUsage;
+  return [
+    task.dispatchId,
+    task.status,
+    task.nativeSessionId,
+    task.compactingState,
+    task.compactingError || '',
+    c?.usedTokens || 0,
+    c?.limitTokens || 0,
+    c?.percent ?? '',
+    c?.cacheRead || 0,
+    c?.compactions || 0,
+  ].join('|');
+}
+
 function computeTaskHeroSig(exec: Executor, task: DispatchRecord): string {
   const pendingIds = (state?.tasks || [])
     .filter((t) => t.status === 'pending')
@@ -2007,12 +2034,8 @@ function computeTaskHeroSig(exec: Executor, task: DispatchRecord): string {
     pendingIds,
     groupSig,
     task.diffs.length,
-    task.compactingState,
-    task.compactingError || '',
     task.error || '',
     task.workspaceKind,
-    task.contextUsage?.usedTokens || 0,
-    task.contextUsage?.percent ?? '',
     armedWorktreeKey,
   ].join('|');
 }
@@ -2038,8 +2061,16 @@ function patchLiveTaskDom(task: DispatchRecord): boolean {
   const scroller = $('#pane-main');
   const wasNearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 90;
 
-  // 0. In-place Progress Bar & Real Plan Checklist update (zero flicker)
+  // 0. In-place Progress Bar, Real Plan Checklist & Context Meter update (zero flicker)
   patchLiveProgressDom(task);
+  const ctxHost = document.getElementById('live-ctx-host');
+  if (ctxHost) {
+    const nextCtxSig = contextMeterSig(task);
+    if (ctxHost.dataset.ctxSig !== nextCtxSig) {
+      ctxHost.dataset.ctxSig = nextCtxSig;
+      ctxHost.innerHTML = renderContextMeter(task);
+    }
+  }
 
   // 1. In-place Activity Fold & Steps update
   if (task.events.length > 0) {
@@ -2100,19 +2131,23 @@ function patchLiveTaskDom(task: DispatchRecord): boolean {
     }
   }
 
-  // 2. In-place Streaming Reply update
+  // 2. In-place Streaming Reply update (only rewrite DOM when reply text or running status actually changed)
   if (task.finalMessage) {
     const caret = task.status === 'running' ? '<span class="stream-caret"></span>' : '';
+    const replySig = `${task.dispatchId}|${task.status}|${task.finalMessage.length}|${task.finalMessage.slice(-80)}`;
     const contentEl = document.getElementById('live-reply-content');
     if (contentEl) {
-      contentEl.innerHTML = renderSimpleMarkdown(task.finalMessage) + caret;
+      if (contentEl.dataset.replySig !== replySig) {
+        contentEl.dataset.replySig = replySig;
+        contentEl.innerHTML = renderSimpleMarkdown(task.finalMessage) + caret;
+      }
     } else {
       replyHost.innerHTML = `<section class="reply-box ${task.executor === 'opencode' ? 'opencode' : ''}">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
           <strong style="font-size:11.5px;color:var(--ink-2)">${task.executor === 'opencode' ? 'OpenCode 回复' : 'Codex 回复'}</strong>
           <button type="button" class="btn sm subtle" data-copy-reply="1">复制</button>
         </div>
-        <div class="reply-content" id="live-reply-content">${renderSimpleMarkdown(task.finalMessage)}${caret}</div>
+        <div class="reply-content" id="live-reply-content" data-reply-sig="${esc(replySig)}">${renderSimpleMarkdown(task.finalMessage)}${caret}</div>
       </section>`;
     }
   }

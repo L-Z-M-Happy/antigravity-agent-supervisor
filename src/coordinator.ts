@@ -1937,6 +1937,11 @@ export class SupervisorCoordinator {
                 d.endedMs = Date.now();
                 if (finalMessage) d.finalMessage = finalMessage;
                 if (errMsg) d.error = errMsg;
+                if (status === 'completed' && !errMsg && d.planSteps && d.planSteps.length > 0) {
+                  d.planSteps = d.planSteps.map((s) =>
+                    s.status === 'cancelled' ? s : { ...s, status: 'completed' },
+                  );
+                }
                 d.diffs = mergeDiffLists(d.diffs, gitDiffs);
               },
               true,
@@ -2070,6 +2075,11 @@ export class SupervisorCoordinator {
                 d.endedMs = Date.now();
                 if (finalMessage) d.finalMessage = finalMessage;
                 if (errMsg) d.error = errMsg;
+                if (status === 'completed' && !errMsg && d.planSteps && d.planSteps.length > 0) {
+                  d.planSteps = d.planSteps.map((s) =>
+                    s.status === 'cancelled' ? s : { ...s, status: 'completed' },
+                  );
+                }
                 d.diffs = mergeDiffLists(d.diffs, gitDiffs);
               },
               true,
