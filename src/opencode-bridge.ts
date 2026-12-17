@@ -6,8 +6,8 @@ import { execFile, execFileSync, spawn, type ChildProcessWithoutNullStreams } fr
 import { DatabaseSync } from 'node:sqlite';
 import { countPatchStats, resolveExecutable } from './workspace.js';
 import {
-  extractMarkdownPlanSteps,
   extractPlanFromToolInput,
+  extractPlanUpdateFromText,
   stripSupervisorPromptPrefix,
 } from './plan-utils.js';
 import type {
@@ -1053,6 +1053,7 @@ export class OpenCodeBridge {
     let sawBusySincePrompt = false;
     let hasNativePlan = false;
     let lastPlanSig = '';
+    let currentPlanSteps: PlanStep[] = [];
 
     const emitPlan = (steps: PlanStep[], isNative: boolean, explanation?: string) => {
       if (!steps.length) return;
@@ -1061,6 +1062,7 @@ export class OpenCodeBridge {
       const sig = JSON.stringify({ steps, explanation: explanation || '' });
       if (sig === lastPlanSig) return;
       lastPlanSig = sig;
+      currentPlanSteps = steps;
       callbacks.onPlanUpdate?.(steps, explanation);
     };
 
@@ -1120,8 +1122,8 @@ export class OpenCodeBridge {
                 .map((p) => String(p.text));
               if (parts.length > 0) {
                 textBuf = parts.join('\n');
-                if (!hasNativePlan && textBuf.includes(']')) {
-                  const steps = extractMarkdownPlanSteps(textBuf);
+                if (!hasNativePlan && textBuf) {
+                  const steps = extractPlanUpdateFromText(textBuf, currentPlanSteps);
                   if (steps && steps.length >= 2) emitPlan(steps, false);
                 }
               }
@@ -1149,8 +1151,8 @@ export class OpenCodeBridge {
           needsTextBreak = false;
           textBuf += delta;
           callbacks.onTextDelta(textBuf);
-          if (!hasNativePlan && textBuf.includes(']')) {
-            const steps = extractMarkdownPlanSteps(textBuf);
+          if (!hasNativePlan && textBuf) {
+            const steps = extractPlanUpdateFromText(textBuf, currentPlanSteps);
             if (steps && steps.length >= 2) emitPlan(steps, false);
           }
         }

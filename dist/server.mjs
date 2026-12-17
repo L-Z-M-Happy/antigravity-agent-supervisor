@@ -37242,13 +37242,13 @@ var SUPERVISOR_PLAN_HINT_PREFIX = "\u3010Agent\u76D1\u7BA1\u5668\u8FDB\u5EA6\u63
 function normalizePlanStatus(raw) {
   if (raw === true) return "completed";
   const s = String(raw ?? "").trim().toLowerCase();
-  if (s === "completed" || s === "complete" || s === "done" || s === "finished" || s === "ok" || s === "x") {
+  if (s === "completed" || s === "complete" || s === "done" || s === "finished" || s === "ok" || s === "x" || s === "\u5DF2\u5B8C\u6210" || s === "\u5B8C\u6210") {
     return "completed";
   }
-  if (s === "in_progress" || s === "inprogress" || s === "in-progress" || s === "running" || s === "active" || s === "doing" || s === "working" || s === "~" || s === ">" || s === "/") {
+  if (s === "in_progress" || s === "inprogress" || s === "in-progress" || s === "running" || s === "active" || s === "doing" || s === "working" || s === "~" || s === ">" || s === "/" || s === "\u8FDB\u884C\u4E2D" || s === "\u6267\u884C\u4E2D") {
     return "in_progress";
   }
-  if (s === "cancelled" || s === "canceled" || s === "skipped" || s === "-") {
+  if (s === "cancelled" || s === "canceled" || s === "skipped" || s === "-" || s === "\u5DF2\u53D6\u6D88" || s === "\u5DF2\u8DF3\u8FC7") {
     return "cancelled";
   }
   return "pending";
@@ -37322,10 +37322,41 @@ function extractPlanFromToolInput(toolName, input2) {
   return null;
 }
 var CHECKBOX_LINE_RE = /^\s*(?:[-*+]|\d+[.)])\s+\[([ xX~>\-\/])\]\s+(.+)$/;
+var STATUS_TOKEN_SRC = "completed|complete|done|in_progress|inProgress|in-progress|pending|cancelled|canceled|\u5DF2\u5B8C\u6210|\u8FDB\u884C\u4E2D|\u6267\u884C\u4E2D|\u5F85\u6267\u884C|\u672A\u5F00\u59CB|\u5F85\u5904\u7406|\u5DF2\u53D6\u6D88";
+var PREFIX_STATUS_LINE_RE = new RegExp(
+  `^\\s*(?:[-*+]|\\d+[.)\u3001])\\s+[\\\`\\[\uFF08(]?(${STATUS_TOKEN_SRC})[\\\`\\]\uFF09)]?\\s*[:\uFF1A\\-\u2014]?\\s+(.+)$`,
+  "i"
+);
+var SUFFIX_STATUS_LINE_RE = new RegExp(
+  `^\\s*(?:[-*+]|\\d+[.)\u3001])\\s+(.+?)\\s*(?:[\\\`\\[\uFF08(](${STATUS_TOKEN_SRC})[\\\`\\]\uFF09)]|[\u2014\\-:]\\s*[\\\`]?(${STATUS_TOKEN_SRC})[\\\`]?)\\s*$`,
+  "i"
+);
 var HEADING_LINE_RE = /^\s*#{1,4}\s+\S/;
 var FENCE_LINE_RE = /^\s*(?:```|~~~)/;
+function parsePlanLine(line) {
+  const mBox = CHECKBOX_LINE_RE.exec(line);
+  if (mBox) {
+    const step = cleanStepText(mBox[2]);
+    if (!step) return null;
+    return { step, status: normalizePlanStatus(mBox[1] === " " ? "pending" : mBox[1]) };
+  }
+  const mPre = PREFIX_STATUS_LINE_RE.exec(line);
+  if (mPre) {
+    const step = cleanStepText(mPre[2]);
+    if (!step) return null;
+    return { step, status: normalizePlanStatus(mPre[1]) };
+  }
+  const mSuf = SUFFIX_STATUS_LINE_RE.exec(line);
+  if (mSuf) {
+    const step = cleanStepText(mSuf[1]);
+    const st = mSuf[2] || mSuf[3];
+    if (!step || !st) return null;
+    return { step, status: normalizePlanStatus(st) };
+  }
+  return null;
+}
 function extractMarkdownPlanSteps(text) {
-  if (!text || !text.includes("[")) return null;
+  if (!text) return null;
   const lines = text.split(/\r?\n/);
   let inFence = false;
   let current = [];
@@ -37343,16 +37374,9 @@ function extractMarkdownPlanSteps(text) {
       continue;
     }
     if (inFence) continue;
-    const m = CHECKBOX_LINE_RE.exec(line);
-    if (m) {
-      const mark = m[1];
-      const step = cleanStepText(m[2]);
-      if (step) {
-        current.push({
-          step,
-          status: normalizePlanStatus(mark === " " ? "pending" : mark)
-        });
-      }
+    const parsed = parsePlanLine(line);
+    if (parsed) {
+      current.push(parsed);
       continue;
     }
     const trimmed = line.trim();
@@ -37366,6 +37390,62 @@ function extractMarkdownPlanSteps(text) {
   }
   flush();
   return latestValid;
+}
+var STEP_UPDATE_CN_RE = new RegExp(
+  `\u7B2C\\s*(\\d{1,2})\\s*\u6B65\\s*(?:\u5DF2|\u5DF2\u7ECF|\u72B6\u6001\u4E3A|\u6539\u4E3A|\u66F4\u65B0\u4E3A|\u6807\u8BB0\u4E3A|\u4E3A|\uFF1A|:|\\s)*[\\\`\\[\uFF08(]?\\s*(${STATUS_TOKEN_SRC}|\u5B8C\u6210)\\s*[\\\`\\]\uFF09)]?`,
+  "gi"
+);
+var STEP_UPDATE_EN_RE = new RegExp(
+  `\\bstep\\s*#?(\\d{1,2})\\s*(?:is|->|=>|status\\s*[:=]?|:|\\s)+[\\\`\\[(]?\\s*(${STATUS_TOKEN_SRC})\\s*[\\\`\\])]?`,
+  "gi"
+);
+var ALL_DONE_RE = /(?:全部|所有|[二两三四五六七八九十\d]+)\s*步(?:均|都)?已完成|all\s+(?:\d+\s+)?steps?\s+(?:are\s+)?(?:completed|done)/i;
+function stripCodeFences(text) {
+  const lines = text.split(/\r?\n/);
+  let inFence = false;
+  const out = [];
+  for (const line of lines) {
+    if (FENCE_LINE_RE.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence) out.push(line);
+  }
+  return out.join("\n");
+}
+function extractPlanUpdateFromText(text, currentSteps = []) {
+  if (!text) return null;
+  const full = extractMarkdownPlanSteps(text);
+  if (full && full.length >= 2) return full;
+  if (currentSteps.length < 2) return null;
+  const plain = stripCodeFences(text);
+  const next = currentSteps.map((s) => ({ ...s }));
+  let changed = false;
+  const applyMatches = (re) => {
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(plain)) !== null) {
+      const idx = Number(m[1]) - 1;
+      if (idx >= 0 && idx < next.length) {
+        const st = normalizePlanStatus(m[2]);
+        if (next[idx].status !== st) {
+          next[idx].status = st;
+          changed = true;
+        }
+      }
+    }
+  };
+  applyMatches(STEP_UPDATE_CN_RE);
+  applyMatches(STEP_UPDATE_EN_RE);
+  if (ALL_DONE_RE.test(plain)) {
+    for (const s of next) {
+      if (s.status !== "cancelled" && s.status !== "completed") {
+        s.status = "completed";
+        changed = true;
+      }
+    }
+  }
+  return changed ? next : null;
 }
 var TRIVIAL_CHAT_RE = /^(?:你好|您好|嗨|哈喽|早上好|下午好|晚上好|谢谢|多谢|感谢|好的|好哒|收到|明白|了解|知道了|ok|okay|hi|hello|hey|thanks|thank you|ping|继续|嗯|哦|哈哈)[！!。.?？\s]*$/i;
 var IDENTITY_OR_ENV_RE = /^(?:请问|告诉我)?你(?:是|叫|用|用的是|在|再|知道你|目前在|现在在|当前在).{0,26}[吗嘛呢？?]?$/;
@@ -37400,11 +37480,11 @@ function shouldEncouragePlan(opts) {
 function buildDispatchedPrompt(opts) {
   if (!shouldEncouragePlan(opts)) return opts.prompt;
   if (opts.executor === "codex") {
-    return `${SUPERVISOR_PLAN_HINT_PREFIX}\u672C\u4EFB\u52A1\u6D89\u53CA\u4EE3\u7801\u5B9E\u73B0\u6216\u6DF1\u5EA6\u5206\u6790\u3002\u8BF7\u5148\u8C03\u7528 update_plan \u5DE5\u5177\u5EFA\u7ACB 3\u20136 \u6761\u7B80\u6D01\u7684\u6267\u884C\u6B65\u9AA4\u8BA1\u5212\uFF0C\u63A8\u8FDB\u8FC7\u7A0B\u4E2D\u5B9E\u65F6\u66F4\u65B0\u5BF9\u5E94\u6B65\u9AA4\u72B6\u6001\uFF08in_progress / completed\uFF09\uFF0C\u5B8C\u6210\u6700\u540E\u4E00\u6B65\u524D\u5C06\u6240\u6709\u5DF2\u5B8C\u6210\u6B65\u9AA4\u6807\u8BB0\u4E3A completed\uFF1B\u5982\u4EFB\u52A1\u975E\u5E38\u7B80\u5355\u65E0\u9700\u62C6\u5206\u5219\u53EF\u8DF3\u8FC7\u3002\u3011
+    return `${SUPERVISOR_PLAN_HINT_PREFIX}\u672C\u4EFB\u52A1\u6D89\u53CA\u4EE3\u7801\u5B9E\u73B0\u6216\u6DF1\u5EA6\u5206\u6790\u3002\u82E5\u5F53\u524D\u5DE5\u5177\u5217\u8868\u6709 update_plan \u8BF7\u8C03\u7528\u5B83\u7EF4\u62A4 3\u20136 \u6761\u7B80\u6D01\u6B65\u9AA4\u8BA1\u5212\uFF1B\u82E5\u6CA1\u6709 update_plan\uFF0C\u8BF7\u5728\u5F00\u59CB\u4E0E\u6BCF\u6B65\u5B8C\u6210\u65F6\u76F4\u63A5\u5728\u7B80\u77ED\u8FC7\u7A0B\u8BF4\u660E\u4E2D\u8F93\u51FA\u89C4\u8303 Markdown \u8FDB\u5EA6\u6E05\u5355\uFF08\u4F7F\u7528 - [x] / - [~] / - [ ] \u6807\u660E 3\u20136 \u4E2A\u6838\u5FC3\u6B65\u9AA4\uFF0C\u6BCF\u6B65\u5B8C\u6210\u540E\u66F4\u65B0\u5BF9\u5E94\u9879\u4E3A - [x]\u3001\u4E0B\u4E00\u6B65\u4E3A - [~]\uFF0C\u5B8C\u6210\u524D\u5168\u90E8\u66F4\u65B0\u4E3A - [x]\uFF09\u3002\u3011
 
 ` + opts.prompt;
   }
-  return `${SUPERVISOR_PLAN_HINT_PREFIX}\u672C\u4EFB\u52A1\u6D89\u53CA\u4EE3\u7801\u5B9E\u73B0\u6216\u6DF1\u5EA6\u5206\u6790\u3002\u82E5\u5F53\u524D\u73AF\u5883\u63D0\u4F9B todowrite / Todo \u5DE5\u5177\uFF0C\u8BF7\u5148\u5EFA\u7ACB 3\u20136 \u6761\u7B80\u6D01 Todo \u6E05\u5355\u5E76\u5728\u6BCF\u6B65\u63A8\u8FDB\u65F6\u5B9E\u65F6\u66F4\u65B0\u72B6\u6001\uFF1B\u82E5\u65E0 Todo \u5DE5\u5177\uFF0C\u8BF7\u5728\u5F00\u59CB\u4E0E\u6BCF\u6B65\u5B8C\u6210\u65F6\u8F93\u51FA\u7B80\u6D01 Markdown \u8FDB\u5EA6\u6E05\u5355\uFF08\u4F7F\u7528 - [x] / - [~] / - [ ] \u6807\u660E 3\u20136 \u4E2A\u6838\u5FC3\u6B65\u9AA4\uFF09\uFF0C\u5B8C\u6210\u524D\u5C06\u5DF2\u5B8C\u6210\u9879\u6807\u8BB0\u4E3A - [x]\u3002\u3011
+  return `${SUPERVISOR_PLAN_HINT_PREFIX}\u672C\u4EFB\u52A1\u6D89\u53CA\u4EE3\u7801\u5B9E\u73B0\u6216\u6DF1\u5EA6\u5206\u6790\u3002\u82E5\u5F53\u524D\u73AF\u5883\u63D0\u4F9B todowrite / Todo \u5DE5\u5177\uFF0C\u8BF7\u5148\u5EFA\u7ACB 3\u20136 \u6761\u7B80\u6D01 Todo \u6E05\u5355\u5E76\u5728\u6BCF\u6B65\u63A8\u8FDB\u65F6\u5B9E\u65F6\u66F4\u65B0\u72B6\u6001\uFF1B\u82E5\u65E0 Todo \u5DE5\u5177\uFF0C\u8BF7\u5728\u5F00\u59CB\u4E0E\u6BCF\u6B65\u5B8C\u6210\u65F6\u8F93\u51FA\u89C4\u8303 Markdown \u8FDB\u5EA6\u6E05\u5355\uFF08\u4F7F\u7528 - [x] / - [~] / - [ ] \u6807\u660E 3\u20136 \u4E2A\u6838\u5FC3\u6B65\u9AA4\uFF0C\u6BCF\u6B65\u5B8C\u6210\u540E\u66F4\u65B0\u5BF9\u5E94\u9879\u4E3A - [x]\u3001\u4E0B\u4E00\u6B65\u4E3A - [~]\uFF0C\u5B8C\u6210\u524D\u5168\u90E8\u66F4\u65B0\u4E3A - [x]\uFF09\u3002\u3011
 
 ` + opts.prompt;
 }
@@ -37776,6 +37856,7 @@ var CodexBridge = class {
     let interruptTimer = null;
     let hasNativePlan = false;
     let lastPlanSig = "";
+    let currentPlanSteps = [];
     const emitPlan = (steps, isNative, explanation) => {
       if (!steps.length) return;
       if (!isNative && hasNativePlan) return;
@@ -37783,6 +37864,7 @@ var CodexBridge = class {
       const sig = JSON.stringify({ steps, explanation: explanation || "" });
       if (sig === lastPlanSig) return;
       lastPlanSig = sig;
+      currentPlanSteps = steps;
       callbacks.onPlanUpdate?.(steps, explanation);
     };
     child.stdin.on("error", () => {
@@ -37946,16 +38028,16 @@ var CodexBridge = class {
       }
       if (kind === "plan") {
         const text = String(merged.text || "");
-        if (!hasNativePlan && text.includes("]")) {
-          const steps = extractMarkdownPlanSteps(text);
+        if (!hasNativePlan && text) {
+          const steps = extractPlanUpdateFromText(text, currentPlanSteps);
           if (steps && steps.length >= 2) emitPlan(steps, false);
         }
         return;
       }
       if (kind === "agentMessage") {
         const text = String(merged.text || "");
-        if (!hasNativePlan && text.includes("]")) {
-          const steps = extractMarkdownPlanSteps(text);
+        if (!hasNativePlan && text) {
+          const steps = extractPlanUpdateFromText(text, currentPlanSteps);
           if (steps && steps.length >= 2) emitPlan(steps, false);
         }
         if (merged.phase === "commentary") {
@@ -39639,6 +39721,7 @@ var OpenCodeBridge = class {
     let sawBusySincePrompt = false;
     let hasNativePlan = false;
     let lastPlanSig = "";
+    let currentPlanSteps = [];
     const emitPlan = (steps, isNative, explanation) => {
       if (!steps.length) return;
       if (!isNative && hasNativePlan) return;
@@ -39646,6 +39729,7 @@ var OpenCodeBridge = class {
       const sig = JSON.stringify({ steps, explanation: explanation || "" });
       if (sig === lastPlanSig) return;
       lastPlanSig = sig;
+      currentPlanSteps = steps;
       callbacks.onPlanUpdate?.(steps, explanation);
     };
     const detach = () => {
@@ -39698,8 +39782,8 @@ var OpenCodeBridge = class {
               const parts = lastAssistant.content.filter((p) => p.type === "text" && typeof p.text === "string").map((p) => String(p.text));
               if (parts.length > 0) {
                 textBuf = parts.join("\n");
-                if (!hasNativePlan && textBuf.includes("]")) {
-                  const steps = extractMarkdownPlanSteps(textBuf);
+                if (!hasNativePlan && textBuf) {
+                  const steps = extractPlanUpdateFromText(textBuf, currentPlanSteps);
                   if (steps && steps.length >= 2) emitPlan(steps, false);
                 }
               }
@@ -39724,8 +39808,8 @@ var OpenCodeBridge = class {
           needsTextBreak = false;
           textBuf += delta;
           callbacks.onTextDelta(textBuf);
-          if (!hasNativePlan && textBuf.includes("]")) {
-            const steps = extractMarkdownPlanSteps(textBuf);
+          if (!hasNativePlan && textBuf) {
+            const steps = extractPlanUpdateFromText(textBuf, currentPlanSteps);
             if (steps && steps.length >= 2) emitPlan(steps, false);
           }
         }

@@ -110,6 +110,7 @@ const historyLoadingIds = new Set<string>();
 const multiFieldSelections = new Map<string, Record<string, string>>();
 const userOpenKeys = new Set<string>();
 const userClosedDiffKeys = new Set<string>();
+const userClosedPlanKeys = new Set<string>();
 const selectedExtTurnById = new Map<string, number>();
 let turnJumpOpen = false;
 let lastTurnJumpHtml = '';
@@ -1149,6 +1150,7 @@ function describeEventRow(ev: DispatchRecord['events'][number]): {
 } {
   const isCmd = ev.kind === 'command' || ev.kind === 'tool';
   const isThink = ev.kind === 'reasoning';
+  const isCommentary = ev.kind === 'commentary';
   const isFile = ev.kind === 'file_change';
   const isErr = ev.kind === 'error' || ev.status === 'error';
   const ico = isCmd ? ICO_SHELL : isFile ? ICO_FILE : isErr ? ICO_WARN : ICO_THINK;
@@ -1159,23 +1161,25 @@ function describeEventRow(ev: DispatchRecord['events'][number]): {
         ? 'Tool'
         : isThink
           ? '思考'
-          : isFile
-            ? '文件'
-            : ev.kind === 'steer'
-              ? '插队'
-              : ev.kind === 'compaction'
-                ? '压缩'
-                : isErr
-                  ? '错误'
-                  : '步骤';
+          : isCommentary
+            ? '说明'
+            : isFile
+              ? '文件'
+              : ev.kind === 'steer'
+                ? '插队'
+                : ev.kind === 'compaction'
+                  ? '压缩'
+                  : isErr
+                    ? '错误'
+                    : '步骤';
 
-  // For reasoning events, show actual thinking excerpt rather than generic "思考过程"
-  const rawPreview = isThink ? ev.text || ev.title || '' : ev.command || ev.title || ev.text || '';
+  // For reasoning & commentary events, show actual text excerpt rather than generic "思考过程"/"过程说明"
+  const rawPreview = isThink || isCommentary ? ev.text || ev.title || '' : ev.command || ev.title || ev.text || '';
   const oneLine = rawPreview.replace(/\s+/g, ' ').trim();
   const dur = fmtStepDur(ev.durationMs);
   const body =
     ev.output ||
-    (isThink && ev.text ? ev.text : ev.text && ev.text.length > 90 ? ev.text : '') ||
+    ((isThink || isCommentary) && ev.text ? ev.text : ev.text && ev.text.length > 90 ? ev.text : '') ||
     (ev.changes ? ev.changes.map((c) => `[${c.kind}] ${c.path} (+${c.additions}/-${c.deletions})`).join('\n') : '');
   const rowCls = `${isCmd ? 'is-cmd' : ''} ${isFile ? 'is-file' : ''} ${isErr ? 'is-err' : ''} ${body ? '' : 'no-detail'}`.trim();
   return { ico, kindLbl, oneLine, dur, body, rowCls, isErr };
@@ -1507,8 +1511,9 @@ function renderPlanFoldInner(task: DispatchRecord, info: TaskProgressInfo): stri
   const allSteps = Array.isArray(task.planSteps) ? task.planSteps : [];
   if (!info.activeSteps.length) return '';
   const planKey = `plan-${task.dispatchId}`;
-  const isOpen = userOpenKeys.has(planKey) ? 'open' : '';
-  return `<details class="plan-fold" data-step-key="${esc(planKey)}" ${isOpen}>
+  // Show real plan checklist expanded by default (matching screenshot UX); remember if user manually collapses it
+  const isOpen = !userClosedPlanKeys.has(planKey) ? 'open' : '';
+  return `<details class="plan-fold" data-plan-key="${esc(planKey)}" ${isOpen}>
     <summary>
       <svg class="plan-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 4 4 4-4 4"/></svg>
       <span id="live-plan-summary">执行计划清单（${info.completedSteps}/${info.totalSteps}）</span>
@@ -2902,6 +2907,10 @@ function wireEvents(): void {
       if (el.dataset.stepKey) {
         if (isOpen) userOpenKeys.add(el.dataset.stepKey);
         else userOpenKeys.delete(el.dataset.stepKey);
+      }
+      if (el.dataset.planKey) {
+        if (isOpen) userClosedPlanKeys.delete(el.dataset.planKey);
+        else userClosedPlanKeys.add(el.dataset.planKey);
       } else if (el.dataset.diffKey) {
         const dk = el.dataset.diffKey;
         if (diffExpandAll) {

@@ -7,7 +7,16 @@ export function normalizePlanStatus(raw: unknown): PlanStep['status'] {
   const s = String(raw ?? '')
     .trim()
     .toLowerCase();
-  if (s === 'completed' || s === 'complete' || s === 'done' || s === 'finished' || s === 'ok' || s === 'x') {
+  if (
+    s === 'completed' ||
+    s === 'complete' ||
+    s === 'done' ||
+    s === 'finished' ||
+    s === 'ok' ||
+    s === 'x' ||
+    s === '已完成' ||
+    s === '完成'
+  ) {
     return 'completed';
   }
   if (
@@ -20,11 +29,13 @@ export function normalizePlanStatus(raw: unknown): PlanStep['status'] {
     s === 'working' ||
     s === '~' ||
     s === '>' ||
-    s === '/'
+    s === '/' ||
+    s === '进行中' ||
+    s === '执行中'
   ) {
     return 'in_progress';
   }
-  if (s === 'cancelled' || s === 'canceled' || s === 'skipped' || s === '-') {
+  if (s === 'cancelled' || s === 'canceled' || s === 'skipped' || s === '-' || s === '已取消' || s === '已跳过') {
     return 'cancelled';
   }
   return 'pending';
@@ -125,15 +136,48 @@ export function extractPlanFromToolInput(
 }
 
 const CHECKBOX_LINE_RE = /^\s*(?:[-*+]|\d+[.)])\s+\[([ xX~>\-\/])\]\s+(.+)$/;
+const STATUS_TOKEN_SRC =
+  'completed|complete|done|in_progress|inProgress|in-progress|pending|cancelled|canceled|已完成|进行中|执行中|待执行|未开始|待处理|已取消';
+const PREFIX_STATUS_LINE_RE = new RegExp(
+  `^\\s*(?:[-*+]|\\d+[.)、])\\s+[\\\`\\[（(]?(${STATUS_TOKEN_SRC})[\\\`\\]）)]?\\s*[:：\\-—]?\\s+(.+)$`,
+  'i',
+);
+const SUFFIX_STATUS_LINE_RE = new RegExp(
+  `^\\s*(?:[-*+]|\\d+[.)、])\\s+(.+?)\\s*(?:[\\\`\\[（(](${STATUS_TOKEN_SRC})[\\\`\\]）)]|[—\\-:]\\s*[\\\`]?(${STATUS_TOKEN_SRC})[\\\`]?)\\s*$`,
+  'i',
+);
 const HEADING_LINE_RE = /^\s*#{1,4}\s+\S/;
 const FENCE_LINE_RE = /^\s*(?:```|~~~)/;
 
+function parsePlanLine(line: string): PlanStep | null {
+  const mBox = CHECKBOX_LINE_RE.exec(line);
+  if (mBox) {
+    const step = cleanStepText(mBox[2]);
+    if (!step) return null;
+    return { step, status: normalizePlanStatus(mBox[1] === ' ' ? 'pending' : mBox[1]) };
+  }
+  const mPre = PREFIX_STATUS_LINE_RE.exec(line);
+  if (mPre) {
+    const step = cleanStepText(mPre[2]);
+    if (!step) return null;
+    return { step, status: normalizePlanStatus(mPre[1]) };
+  }
+  const mSuf = SUFFIX_STATUS_LINE_RE.exec(line);
+  if (mSuf) {
+    const step = cleanStepText(mSuf[1]);
+    const st = mSuf[2] || mSuf[3];
+    if (!step || !st) return null;
+    return { step, status: normalizePlanStatus(st) };
+  }
+  return null;
+}
+
 /**
- * Extracts the latest contiguous Markdown task checklist (>= 2 items) outside fenced code blocks.
- * If the model emits updated checklists over the course of a turn, returns the newest block.
+ * Extracts the latest contiguous Markdown task checklist or status-tagged step list (>= 2 items)
+ * outside fenced code blocks. If the model emits updated lists over the course of a turn, returns the newest block.
  */
 export function extractMarkdownPlanSteps(text: string): PlanStep[] | null {
-  if (!text || !text.includes('[')) return null;
+  if (!text) return null;
   const lines = text.split(/\r?\n/);
   let inFence = false;
   let current: PlanStep[] = [];
@@ -154,26 +198,17 @@ export function extractMarkdownPlanSteps(text: string): PlanStep[] | null {
     }
     if (inFence) continue;
 
-    const m = CHECKBOX_LINE_RE.exec(line);
-    if (m) {
-      const mark = m[1];
-      const step = cleanStepText(m[2]);
-      if (step) {
-        current.push({
-          step,
-          status: normalizePlanStatus(mark === ' ' ? 'pending' : mark),
-        });
-      }
+    const parsed = parsePlanLine(line);
+    if (parsed) {
+      current.push(parsed);
       continue;
     }
 
     const trimmed = line.trim();
     if (!trimmed) {
-      // Allow blank lines inside a checklist block without prematurely splitting it
       continue;
     }
     if (HEADING_LINE_RE.test(line) && current.length > 0) {
-      // Allow phase sub-headings inside multi-phase checklists (e.g. task_plan.md)
       continue;
     }
     flush();
@@ -181,6 +216,75 @@ export function extractMarkdownPlanSteps(text: string): PlanStep[] | null {
   flush();
 
   return latestValid;
+}
+
+const STEP_UPDATE_CN_RE = new RegExp(
+  `第\\s*(\\d{1,2})\\s*步\\s*(?:已|已经|状态为|改为|更新为|标记为|为|：|:|\\s)*[\\\`\\[（(]?\\s*(${STATUS_TOKEN_SRC}|完成)\\s*[\\\`\\]）)]?`,
+  'gi',
+);
+const STEP_UPDATE_EN_RE = new RegExp(
+  `\\bstep\\s*#?(\\d{1,2})\\s*(?:is|->|=>|status\\s*[:=]?|:|\\s)+[\\\`\\[(]?\\s*(${STATUS_TOKEN_SRC})\\s*[\\\`\\])]?`,
+  'gi',
+);
+const ALL_DONE_RE =
+  /(?:全部|所有|[二两三四五六七八九十\d]+)\s*步(?:均|都)?已完成|all\s+(?:\d+\s+)?steps?\s+(?:are\s+)?(?:completed|done)/i;
+
+function stripCodeFences(text: string): string {
+  const lines = text.split(/\r?\n/);
+  let inFence = false;
+  const out: string[] = [];
+  for (const line of lines) {
+    if (FENCE_LINE_RE.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence) out.push(line);
+  }
+  return out.join('\n');
+}
+
+/**
+ * Extracts either a full plan/checklist block from text, or applies incremental step status updates
+ * (e.g., "第 1 步已 `completed`，第 2 步 `in_progress`") onto `currentSteps`.
+ */
+export function extractPlanUpdateFromText(text: string, currentSteps: PlanStep[] = []): PlanStep[] | null {
+  if (!text) return null;
+  const full = extractMarkdownPlanSteps(text);
+  if (full && full.length >= 2) return full;
+
+  if (currentSteps.length < 2) return null;
+  const plain = stripCodeFences(text);
+  const next = currentSteps.map((s) => ({ ...s }));
+  let changed = false;
+
+  const applyMatches = (re: RegExp) => {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(plain)) !== null) {
+      const idx = Number(m[1]) - 1;
+      if (idx >= 0 && idx < next.length) {
+        const st = normalizePlanStatus(m[2]);
+        if (next[idx].status !== st) {
+          next[idx].status = st;
+          changed = true;
+        }
+      }
+    }
+  };
+
+  applyMatches(STEP_UPDATE_CN_RE);
+  applyMatches(STEP_UPDATE_EN_RE);
+
+  if (ALL_DONE_RE.test(plain)) {
+    for (const s of next) {
+      if (s.status !== 'cancelled' && s.status !== 'completed') {
+        s.status = 'completed';
+        changed = true;
+      }
+    }
+  }
+
+  return changed ? next : null;
 }
 
 const TRIVIAL_CHAT_RE =
@@ -254,12 +358,12 @@ export function buildDispatchedPrompt(opts: {
   if (!shouldEncouragePlan(opts)) return opts.prompt;
   if (opts.executor === 'codex') {
     return (
-      `${SUPERVISOR_PLAN_HINT_PREFIX}本任务涉及代码实现或深度分析。请先调用 update_plan 工具建立 3–6 条简洁的执行步骤计划，推进过程中实时更新对应步骤状态（in_progress / completed），完成最后一步前将所有已完成步骤标记为 completed；如任务非常简单无需拆分则可跳过。】\n\n` +
+      `${SUPERVISOR_PLAN_HINT_PREFIX}本任务涉及代码实现或深度分析。若当前工具列表有 update_plan 请调用它维护 3–6 条简洁步骤计划；若没有 update_plan，请在开始与每步完成时直接在简短过程说明中输出规范 Markdown 进度清单（使用 - [x] / - [~] / - [ ] 标明 3–6 个核心步骤，每步完成后更新对应项为 - [x]、下一步为 - [~]，完成前全部更新为 - [x]）。】\n\n` +
       opts.prompt
     );
   }
   return (
-    `${SUPERVISOR_PLAN_HINT_PREFIX}本任务涉及代码实现或深度分析。若当前环境提供 todowrite / Todo 工具，请先建立 3–6 条简洁 Todo 清单并在每步推进时实时更新状态；若无 Todo 工具，请在开始与每步完成时输出简洁 Markdown 进度清单（使用 - [x] / - [~] / - [ ] 标明 3–6 个核心步骤），完成前将已完成项标记为 - [x]。】\n\n` +
+    `${SUPERVISOR_PLAN_HINT_PREFIX}本任务涉及代码实现或深度分析。若当前环境提供 todowrite / Todo 工具，请先建立 3–6 条简洁 Todo 清单并在每步推进时实时更新状态；若无 Todo 工具，请在开始与每步完成时输出规范 Markdown 进度清单（使用 - [x] / - [~] / - [ ] 标明 3–6 个核心步骤，每步完成后更新对应项为 - [x]、下一步为 - [~]，完成前全部更新为 - [x]）。】\n\n` +
     opts.prompt
   );
 }

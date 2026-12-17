@@ -6,7 +6,7 @@ import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:c
 import { DatabaseSync } from 'node:sqlite';
 import { countPatchStats, resolveExecutable } from './workspace.js';
 import {
-  extractMarkdownPlanSteps,
+  extractPlanUpdateFromText,
   normalizePlanSteps,
   stripSupervisorPromptPrefix,
 } from './plan-utils.js';
@@ -500,6 +500,7 @@ export class CodexBridge {
     let interruptTimer: NodeJS.Timeout | null = null;
     let hasNativePlan = false;
     let lastPlanSig = '';
+    let currentPlanSteps: PlanStep[] = [];
 
     const emitPlan = (steps: PlanStep[], isNative: boolean, explanation?: string) => {
       if (!steps.length) return;
@@ -508,6 +509,7 @@ export class CodexBridge {
       const sig = JSON.stringify({ steps, explanation: explanation || '' });
       if (sig === lastPlanSig) return;
       lastPlanSig = sig;
+      currentPlanSteps = steps;
       callbacks.onPlanUpdate?.(steps, explanation);
     };
 
@@ -695,8 +697,8 @@ export class CodexBridge {
 
       if (kind === 'plan') {
         const text = String(merged.text || '');
-        if (!hasNativePlan && text.includes(']')) {
-          const steps = extractMarkdownPlanSteps(text);
+        if (!hasNativePlan && text) {
+          const steps = extractPlanUpdateFromText(text, currentPlanSteps);
           if (steps && steps.length >= 2) emitPlan(steps, false);
         }
         return;
@@ -704,8 +706,8 @@ export class CodexBridge {
 
       if (kind === 'agentMessage') {
         const text = String(merged.text || '');
-        if (!hasNativePlan && text.includes(']')) {
-          const steps = extractMarkdownPlanSteps(text);
+        if (!hasNativePlan && text) {
+          const steps = extractPlanUpdateFromText(text, currentPlanSteps);
           if (steps && steps.length >= 2) emitPlan(steps, false);
         }
         if (merged.phase === 'commentary') {
