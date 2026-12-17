@@ -888,6 +888,8 @@ async function syncMcpRoots(): Promise<void> {
 }
 
 server.server.oninitialized = () => {
+  // Warm the bridges only after the handshake is complete so MCP startup stays snappy.
+  coordinator.warmUp();
   void syncMcpRoots();
 };
 

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFile, execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { countPatchStats, resolveExecutable } from './workspace.js';
 import { appendFileReferences, type StoredAttachment } from './attachments.js';
@@ -377,7 +377,51 @@ function coerceElicitationValue(fieldType: string | undefined, raw: unknown): un
 export class CodexBridge {
   private cachedInspect: CodexInspectResult | null = null;
   private inspectInFlight: Promise<CodexInspectResult> | null = null;
+  private cachedQuota: CodexQuota | null = null;
+  private quotaInFlight: Promise<void> | null = null;
+  private quotaLastAttemptMs = 0;
+  private quotaCwd = '';
+  private lastAccountInfo: { planType?: string | null; accountType?: string | null; email?: string | null } = {};
+  private cacheDir = '';
+  private hydratedFromDisk = false;
   private cliPathCache: { path: string | null; version: string | null; checkedMs: number } | null = null;
+
+  constructor(cacheDir = '') {
+    this.cacheDir = cacheDir;
+    this.hydrateCache();
+  }
+
+  private cacheFile(): string {
+    return this.cacheDir ? path.join(this.cacheDir, 'codex-inspect-cache.json') : '';
+  }
+
+  private hydrateCache(): void {
+    const file = this.cacheFile();
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as CodexInspectResult;
+      if (!parsed || typeof parsed !== 'object' || !parsed.status || !Array.isArray(parsed.models)) return;
+      if (typeof parsed.fetchedAtMs !== 'number') parsed.fetchedAtMs = 0;
+      this.cachedInspect = parsed;
+      this.cachedQuota = parsed.quota || null;
+      this.hydratedFromDisk = true;
+    } catch {
+      // no usable cache yet
+    }
+  }
+
+  private persistCache(): void {
+    const file = this.cacheFile();
+    if (!file || !this.cachedInspect) return;
+    try {
+      fs.mkdirSync(this.cacheDir, { recursive: true });
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.cachedInspect), 'utf8');
+      fs.renameSync(tmp, file);
+    } catch {
+      // cache is best-effort only
+    }
+  }
 
   detectCli(force = false): { path: string | null; version: string | null } {
     if (!force && this.cliPathCache && Date.now() - this.cliPathCache.checkedMs < 30_000) {
@@ -398,6 +442,36 @@ export class CodexBridge {
       } catch {
         version = null;
       }
+    }
+    this.cliPathCache = { path: cliPath, version, checkedMs: Date.now() };
+    return { path: cliPath, version };
+  }
+
+  /** Non-blocking CLI version probe for startup/snapshot hot paths. */
+  async detectCliAsync(force = false): Promise<{ path: string | null; version: string | null }> {
+    const now = Date.now();
+    const cached = this.cliPathCache;
+    if (!force && cached && now - cached.checkedMs < 30_000 && (cached.version || !cached.path)) {
+      return { path: cached.path, version: cached.version };
+    }
+    const cliPath = resolveExecutable('codex', process.env.AGENT_SUPERVISOR_CODEX_PATH);
+    if (!cliPath) {
+      this.cliPathCache = { path: null, version: null, checkedMs: now };
+      return { path: null, version: null };
+    }
+    let version = cached && cached.path === cliPath && !force ? cached.version : null;
+    if (!version) {
+      version = await new Promise<string | null>((resolve) => {
+        execFile(
+          cliPath,
+          ['--version'],
+          { encoding: 'utf8', timeout: 4000, windowsHide: true },
+          (err, stdout) => {
+            if (err || !stdout) return resolve(null);
+            resolve(stdout.trim().split(/\r?\n/)[0] || null);
+          },
+        );
+      });
     }
     this.cliPathCache = { path: cliPath, version, checkedMs: Date.now() };
     return { path: cliPath, version };
@@ -515,15 +589,20 @@ export class CodexBridge {
   async inspect(cwd = '', force = false): Promise<CodexInspectResult> {
     const age = this.cachedInspect ? Date.now() - this.cachedInspect.fetchedAtMs : Infinity;
     if (!force && this.cachedInspect) {
-      // Stale-while-revalidate: never block UI polls once warm
-      if (age >= 120_000 && !this.inspectInFlight) {
+      // Stale-while-revalidate: return disk/memory cache immediately and refresh in the background.
+      if ((this.hydratedFromDisk || age >= 120_000) && !this.inspectInFlight) {
         const bg = this.runInspect(cwd, false).then((res) => {
           this.cachedInspect = res;
+          this.hydratedFromDisk = false;
+          this.persistCache();
           return res;
         }).finally(() => {
           if (this.inspectInFlight === bg) this.inspectInFlight = null;
         });
         this.inspectInFlight = bg;
+      } else if (!this.cachedQuota || Date.now() - this.cachedQuota.updatedMs >= 120_000) {
+        // Retry failed/expired quota refresh in the background (throttled internally).
+        this.scheduleQuotaRefresh(false, cwd);
       }
       return this.cachedInspect;
     }
@@ -534,14 +613,108 @@ export class CodexBridge {
     try {
       const res = await job;
       this.cachedInspect = res;
+      this.hydratedFromDisk = false;
+      this.persistCache();
       return res;
     } finally {
       if (this.inspectInFlight === job) this.inspectInFlight = null;
     }
   }
 
+  private applyQuota(quota: CodexQuota): void {
+    this.cachedQuota = quota;
+    if (this.cachedInspect) {
+      this.cachedInspect = { ...this.cachedInspect, quota };
+      this.persistCache();
+    }
+  }
+
+  /**
+   * Quota/account RPCs can take 10-20s on slow networks. Keep them completely off the
+   * inspect/snapshot startup path and refresh them in a throttled background session.
+   */
+  private scheduleQuotaRefresh(force: boolean, cwd: string): void {
+    if (cwd) this.quotaCwd = cwd;
+    if (this.quotaInFlight) return;
+    const now = Date.now();
+    if (!force) {
+      if (this.cachedQuota && now - this.cachedQuota.updatedMs < 120_000) return;
+      if (now - this.quotaLastAttemptMs < 60_000) return;
+    }
+    this.quotaLastAttemptMs = now;
+    const job = this.fetchQuota(this.quotaCwd)
+      .catch(() => {})
+      .finally(() => {
+        if (this.quotaInFlight === job) this.quotaInFlight = null;
+      });
+    this.quotaInFlight = job;
+  }
+
+  private async fetchQuota(cwd: string): Promise<void> {
+    const cli = this.detectCli();
+    if (!cli.path) return;
+    const safeCwd = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
+    try {
+      const quota = await this.withRpcSession(safeCwd, async (call) => {
+        // Never wait on slow account/read: rateLimits is what drives the quota UI.
+        let accountRes: { account?: { type?: string; email?: string; planType?: string } } | null = null;
+        let accountSettled = false;
+        void (call('account/read', {}) as Promise<{ account?: { type?: string; email?: string; planType?: string } }>)
+          .then((acc) => {
+            accountRes = acc;
+            accountSettled = true;
+          })
+          .catch(() => {
+            accountSettled = true;
+          });
+        let rl: { ordinaryUsageAllowed?: boolean; rateLimits?: Record<string, unknown> } | null = null;
+        try {
+          rl = (await call('account/rateLimits/read', {})) as {
+            ordinaryUsageAllowed?: boolean;
+            rateLimits?: Record<string, unknown>;
+          };
+        } catch {
+          rl = null;
+        }
+        if (!rl) return null;
+        if (!accountSettled) await new Promise((resolve) => setTimeout(resolve, 120));
+        const acc = accountRes as { account?: { type?: string; email?: string; planType?: string } } | null;
+        if (acc?.account) {
+          this.lastAccountInfo = {
+            planType: acc.account.planType || null,
+            accountType: acc.account.type || null,
+            email: acc.account.email || null,
+          };
+        }
+        const accountInfo = this.lastAccountInfo;
+        const limits = rl.rateLimits;
+        if (!limits || typeof limits !== 'object') return null;
+        const primary = parseRpcWindow(limits.primary as Record<string, unknown>, 'primary', '5h');
+        const secondary = parseRpcWindow(limits.secondary as Record<string, unknown>, 'secondary', '7d');
+        if (!primary && !secondary) return null;
+        return {
+          planType: (typeof limits.planType === 'string' ? limits.planType : accountInfo.planType) || null,
+          accountType: accountInfo.accountType || null,
+          email: accountInfo.email || null,
+          ordinaryUsageAllowed: typeof rl.ordinaryUsageAllowed === 'boolean' ? rl.ordinaryUsageAllowed : true,
+          credits:
+            limits.credits && typeof limits.credits === 'object'
+              ? (limits.credits as CodexQuota['credits'])
+              : null,
+          primary,
+          secondary,
+          updatedMs: Date.now(),
+          source: 'rpc' as const,
+        } satisfies CodexQuota;
+      });
+      if (quota) this.applyQuota(quota);
+    } catch {
+      // keep last known quota; next inspect/refresh retries in background
+    }
+  }
+
   private async runInspect(cwd: string, force: boolean): Promise<CodexInspectResult> {
-    const cli = this.detectCli(force);
+    const cli = await this.detectCliAsync(force);
     if (!cli.path) {
       return {
         status: { available: false, path: null, version: null, error: '未在 PATH 中找到 codex CLI' },
@@ -550,98 +723,54 @@ export class CodexBridge {
         fetchedAtMs: Date.now(),
       };
     }
+    // Start quota refresh immediately in parallel with model/config introspection.
+    this.scheduleQuotaRefresh(force, cwd);
 
     const ctxWindows = readModelsCacheContextWindows();
     try {
       const result = await this.withRpcSession(cwd || os.homedir(), async (call) => {
-        let config: Record<string, unknown> = {};
-        try {
-          const cfgRes = (await call('config/read', {
+        const modelListPromise = (async () => {
+          const models: ModelDescriptor[] = [];
+          let cursor: string | null = null;
+          for (let pageIdx = 0; pageIdx < 16; pageIdx++) {
+            const page = (await call('model/list', {
+              cursor,
+              limit: 100,
+              includeHidden: false,
+            })) as { data?: Array<Record<string, unknown>>; nextCursor?: string | null };
+            for (const item of page?.data || []) {
+              if (item.hidden) continue;
+              const modelId = String(item.model || item.id || '').trim();
+              if (!modelId) continue;
+              const effortsRaw = Array.isArray(item.supportedReasoningEfforts) ? item.supportedReasoningEfforts : [];
+              const efforts = effortsRaw
+                .map((e) => (e && typeof e === 'object' ? String((e as Record<string, unknown>).reasoningEffort || '') : ''))
+                .filter(Boolean);
+              models.push({
+                id: modelId,
+                modelId,
+                displayName: String(item.displayName || modelId),
+                description: typeof item.description === 'string' ? item.description : undefined,
+                efforts: efforts.length ? efforts : ['low', 'medium', 'high'],
+                defaultEffort: typeof item.defaultReasoningEffort === 'string' ? item.defaultReasoningEffort : undefined,
+                contextWindow: ctxWindows.get(modelId) || (typeof item.contextWindow === 'number' ? item.contextWindow : undefined),
+                isDefault: Boolean(item.isDefault),
+              });
+            }
+            cursor = page?.nextCursor || null;
+            if (!cursor) break;
+          }
+          return models;
+        })();
+        const configPromise = (
+          call('config/read', {
             cwd: cwd && fs.existsSync(cwd) ? cwd : os.homedir(),
             includeLayers: false,
-          })) as { config?: Record<string, unknown> };
-          config = cfgRes?.config || {};
-        } catch {
-          // older CLI fallback
-        }
+          }) as Promise<{ config?: Record<string, unknown> }>
+        ).catch(() => ({ config: {} as Record<string, unknown> }));
 
-        const models: ModelDescriptor[] = [];
-        let cursor: string | null = null;
-        for (let pageIdx = 0; pageIdx < 16; pageIdx++) {
-          const page = (await call('model/list', {
-            cursor,
-            limit: 100,
-            includeHidden: false,
-          })) as { data?: Array<Record<string, unknown>>; nextCursor?: string | null };
-          for (const item of page?.data || []) {
-            if (item.hidden) continue;
-            const modelId = String(item.model || item.id || '').trim();
-            if (!modelId) continue;
-            const effortsRaw = Array.isArray(item.supportedReasoningEfforts) ? item.supportedReasoningEfforts : [];
-            const efforts = effortsRaw
-              .map((e) => (e && typeof e === 'object' ? String((e as Record<string, unknown>).reasoningEffort || '') : ''))
-              .filter(Boolean);
-            models.push({
-              id: modelId,
-              modelId,
-              displayName: String(item.displayName || modelId),
-              description: typeof item.description === 'string' ? item.description : undefined,
-              efforts: efforts.length ? efforts : ['low', 'medium', 'high'],
-              defaultEffort: typeof item.defaultReasoningEffort === 'string' ? item.defaultReasoningEffort : undefined,
-              contextWindow: ctxWindows.get(modelId) || (typeof item.contextWindow === 'number' ? item.contextWindow : undefined),
-              isDefault: Boolean(item.isDefault),
-            });
-          }
-          cursor = page?.nextCursor || null;
-          if (!cursor) break;
-        }
-
-        let accountInfo: { planType?: string | null; accountType?: string | null; email?: string | null } = {};
-        try {
-          const acc = (await call('account/read', {})) as {
-            account?: { type?: string; email?: string; planType?: string };
-          };
-          if (acc?.account) {
-            accountInfo = {
-              planType: acc.account.planType || null,
-              accountType: acc.account.type || null,
-              email: acc.account.email || null,
-            };
-          }
-        } catch {
-          // ignore
-        }
-
-        let quota: CodexQuota | null = null;
-        try {
-          const rl = (await call('account/rateLimits/read', {})) as {
-            ordinaryUsageAllowed?: boolean;
-            rateLimits?: Record<string, unknown>;
-          };
-          const limits = rl?.rateLimits;
-          if (limits && typeof limits === 'object') {
-            const primary = parseRpcWindow(limits.primary as Record<string, unknown>, 'primary', '5h');
-            const secondary = parseRpcWindow(limits.secondary as Record<string, unknown>, 'secondary', '7d');
-            if (primary || secondary) {
-              quota = {
-                planType: (typeof limits.planType === 'string' ? limits.planType : accountInfo.planType) || null,
-                accountType: accountInfo.accountType || null,
-                email: accountInfo.email || null,
-                ordinaryUsageAllowed: typeof rl.ordinaryUsageAllowed === 'boolean' ? rl.ordinaryUsageAllowed : true,
-                credits:
-                  limits.credits && typeof limits.credits === 'object'
-                    ? (limits.credits as CodexQuota['credits'])
-                    : null,
-                primary,
-                secondary,
-                updatedMs: Date.now(),
-                source: 'rpc',
-              };
-            }
-          }
-        } catch {
-          // fallback below
-        }
+        const [models, cfgRes] = await Promise.all([modelListPromise, configPromise]);
+        const config: Record<string, unknown> = cfgRes?.config || {};
 
         const defaultModel =
           effectiveConfigSetting(config, 'model') || models.find((m) => m.isDefault)?.id || models[0]?.id || null;
@@ -663,7 +792,8 @@ export class CodexBridge {
             defaultApproval,
           } satisfies ExecutorStatus,
           models,
-          quota,
+          // Show last known quota immediately; background refresh updates it when ready.
+          quota: this.cachedQuota,
           fetchedAtMs: Date.now(),
         };
       });
@@ -677,7 +807,7 @@ export class CodexBridge {
           error: err instanceof Error ? err.message : String(err),
         },
         models: [],
-        quota: null,
+        quota: this.cachedQuota,
         fetchedAtMs: Date.now(),
       };
     }

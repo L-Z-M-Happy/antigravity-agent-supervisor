@@ -36795,7 +36795,7 @@ import fs3 from "node:fs";
 import os2 from "node:os";
 import path3 from "node:path";
 import readline from "node:readline";
-import { execFileSync as execFileSync2, spawn } from "node:child_process";
+import { execFile, execFileSync as execFileSync2, spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 
 // src/workspace.ts
@@ -37882,7 +37882,45 @@ function coerceElicitationValue(fieldType, raw) {
 var CodexBridge = class {
   cachedInspect = null;
   inspectInFlight = null;
+  cachedQuota = null;
+  quotaInFlight = null;
+  quotaLastAttemptMs = 0;
+  quotaCwd = "";
+  lastAccountInfo = {};
+  cacheDir = "";
+  hydratedFromDisk = false;
   cliPathCache = null;
+  constructor(cacheDir = "") {
+    this.cacheDir = cacheDir;
+    this.hydrateCache();
+  }
+  cacheFile() {
+    return this.cacheDir ? path3.join(this.cacheDir, "codex-inspect-cache.json") : "";
+  }
+  hydrateCache() {
+    const file2 = this.cacheFile();
+    if (!file2) return;
+    try {
+      const parsed = JSON.parse(fs3.readFileSync(file2, "utf8"));
+      if (!parsed || typeof parsed !== "object" || !parsed.status || !Array.isArray(parsed.models)) return;
+      if (typeof parsed.fetchedAtMs !== "number") parsed.fetchedAtMs = 0;
+      this.cachedInspect = parsed;
+      this.cachedQuota = parsed.quota || null;
+      this.hydratedFromDisk = true;
+    } catch {
+    }
+  }
+  persistCache() {
+    const file2 = this.cacheFile();
+    if (!file2 || !this.cachedInspect) return;
+    try {
+      fs3.mkdirSync(this.cacheDir, { recursive: true });
+      const tmp = `${file2}.${process.pid}.tmp`;
+      fs3.writeFileSync(tmp, JSON.stringify(this.cachedInspect), "utf8");
+      fs3.renameSync(tmp, file2);
+    } catch {
+    }
+  }
   detectCli(force = false) {
     if (!force && this.cliPathCache && Date.now() - this.cliPathCache.checkedMs < 3e4) {
       return { path: this.cliPathCache.path, version: this.cliPathCache.version };
@@ -37900,6 +37938,35 @@ var CodexBridge = class {
       } catch {
         version2 = null;
       }
+    }
+    this.cliPathCache = { path: cliPath, version: version2, checkedMs: Date.now() };
+    return { path: cliPath, version: version2 };
+  }
+  /** Non-blocking CLI version probe for startup/snapshot hot paths. */
+  async detectCliAsync(force = false) {
+    const now = Date.now();
+    const cached2 = this.cliPathCache;
+    if (!force && cached2 && now - cached2.checkedMs < 3e4 && (cached2.version || !cached2.path)) {
+      return { path: cached2.path, version: cached2.version };
+    }
+    const cliPath = resolveExecutable("codex", process.env.AGENT_SUPERVISOR_CODEX_PATH);
+    if (!cliPath) {
+      this.cliPathCache = { path: null, version: null, checkedMs: now };
+      return { path: null, version: null };
+    }
+    let version2 = cached2 && cached2.path === cliPath && !force ? cached2.version : null;
+    if (!version2) {
+      version2 = await new Promise((resolve) => {
+        execFile(
+          cliPath,
+          ["--version"],
+          { encoding: "utf8", timeout: 4e3, windowsHide: true },
+          (err, stdout) => {
+            if (err || !stdout) return resolve(null);
+            resolve(stdout.trim().split(/\r?\n/)[0] || null);
+          }
+        );
+      });
     }
     this.cliPathCache = { path: cliPath, version: version2, checkedMs: Date.now() };
     return { path: cliPath, version: version2 };
@@ -38000,14 +38067,18 @@ var CodexBridge = class {
   async inspect(cwd = "", force = false) {
     const age = this.cachedInspect ? Date.now() - this.cachedInspect.fetchedAtMs : Infinity;
     if (!force && this.cachedInspect) {
-      if (age >= 12e4 && !this.inspectInFlight) {
+      if ((this.hydratedFromDisk || age >= 12e4) && !this.inspectInFlight) {
         const bg = this.runInspect(cwd, false).then((res) => {
           this.cachedInspect = res;
+          this.hydratedFromDisk = false;
+          this.persistCache();
           return res;
         }).finally(() => {
           if (this.inspectInFlight === bg) this.inspectInFlight = null;
         });
         this.inspectInFlight = bg;
+      } else if (!this.cachedQuota || Date.now() - this.cachedQuota.updatedMs >= 12e4) {
+        this.scheduleQuotaRefresh(false, cwd);
       }
       return this.cachedInspect;
     }
@@ -38017,13 +38088,93 @@ var CodexBridge = class {
     try {
       const res = await job;
       this.cachedInspect = res;
+      this.hydratedFromDisk = false;
+      this.persistCache();
       return res;
     } finally {
       if (this.inspectInFlight === job) this.inspectInFlight = null;
     }
   }
+  applyQuota(quota) {
+    this.cachedQuota = quota;
+    if (this.cachedInspect) {
+      this.cachedInspect = { ...this.cachedInspect, quota };
+      this.persistCache();
+    }
+  }
+  /**
+   * Quota/account RPCs can take 10-20s on slow networks. Keep them completely off the
+   * inspect/snapshot startup path and refresh them in a throttled background session.
+   */
+  scheduleQuotaRefresh(force, cwd) {
+    if (cwd) this.quotaCwd = cwd;
+    if (this.quotaInFlight) return;
+    const now = Date.now();
+    if (!force) {
+      if (this.cachedQuota && now - this.cachedQuota.updatedMs < 12e4) return;
+      if (now - this.quotaLastAttemptMs < 6e4) return;
+    }
+    this.quotaLastAttemptMs = now;
+    const job = this.fetchQuota(this.quotaCwd).catch(() => {
+    }).finally(() => {
+      if (this.quotaInFlight === job) this.quotaInFlight = null;
+    });
+    this.quotaInFlight = job;
+  }
+  async fetchQuota(cwd) {
+    const cli = this.detectCli();
+    if (!cli.path) return;
+    const safeCwd = cwd && fs3.existsSync(cwd) ? cwd : os2.homedir();
+    try {
+      const quota = await this.withRpcSession(safeCwd, async (call) => {
+        let accountRes = null;
+        let accountSettled = false;
+        void call("account/read", {}).then((acc2) => {
+          accountRes = acc2;
+          accountSettled = true;
+        }).catch(() => {
+          accountSettled = true;
+        });
+        let rl = null;
+        try {
+          rl = await call("account/rateLimits/read", {});
+        } catch {
+          rl = null;
+        }
+        if (!rl) return null;
+        if (!accountSettled) await new Promise((resolve) => setTimeout(resolve, 120));
+        const acc = accountRes;
+        if (acc?.account) {
+          this.lastAccountInfo = {
+            planType: acc.account.planType || null,
+            accountType: acc.account.type || null,
+            email: acc.account.email || null
+          };
+        }
+        const accountInfo = this.lastAccountInfo;
+        const limits = rl.rateLimits;
+        if (!limits || typeof limits !== "object") return null;
+        const primary = parseRpcWindow(limits.primary, "primary", "5h");
+        const secondary = parseRpcWindow(limits.secondary, "secondary", "7d");
+        if (!primary && !secondary) return null;
+        return {
+          planType: (typeof limits.planType === "string" ? limits.planType : accountInfo.planType) || null,
+          accountType: accountInfo.accountType || null,
+          email: accountInfo.email || null,
+          ordinaryUsageAllowed: typeof rl.ordinaryUsageAllowed === "boolean" ? rl.ordinaryUsageAllowed : true,
+          credits: limits.credits && typeof limits.credits === "object" ? limits.credits : null,
+          primary,
+          secondary,
+          updatedMs: Date.now(),
+          source: "rpc"
+        };
+      });
+      if (quota) this.applyQuota(quota);
+    } catch {
+    }
+  }
   async runInspect(cwd, force) {
-    const cli = this.detectCli(force);
+    const cli = await this.detectCliAsync(force);
     if (!cli.path) {
       return {
         status: { available: false, path: null, version: null, error: "\u672A\u5728 PATH \u4E2D\u627E\u5230 codex CLI" },
@@ -38032,81 +38183,47 @@ var CodexBridge = class {
         fetchedAtMs: Date.now()
       };
     }
+    this.scheduleQuotaRefresh(force, cwd);
     const ctxWindows = readModelsCacheContextWindows();
     try {
       const result = await this.withRpcSession(cwd || os2.homedir(), async (call) => {
-        let config2 = {};
-        try {
-          const cfgRes = await call("config/read", {
-            cwd: cwd && fs3.existsSync(cwd) ? cwd : os2.homedir(),
-            includeLayers: false
-          });
-          config2 = cfgRes?.config || {};
-        } catch {
-        }
-        const models = [];
-        let cursor = null;
-        for (let pageIdx = 0; pageIdx < 16; pageIdx++) {
-          const page = await call("model/list", {
-            cursor,
-            limit: 100,
-            includeHidden: false
-          });
-          for (const item of page?.data || []) {
-            if (item.hidden) continue;
-            const modelId = String(item.model || item.id || "").trim();
-            if (!modelId) continue;
-            const effortsRaw = Array.isArray(item.supportedReasoningEfforts) ? item.supportedReasoningEfforts : [];
-            const efforts = effortsRaw.map((e) => e && typeof e === "object" ? String(e.reasoningEffort || "") : "").filter(Boolean);
-            models.push({
-              id: modelId,
-              modelId,
-              displayName: String(item.displayName || modelId),
-              description: typeof item.description === "string" ? item.description : void 0,
-              efforts: efforts.length ? efforts : ["low", "medium", "high"],
-              defaultEffort: typeof item.defaultReasoningEffort === "string" ? item.defaultReasoningEffort : void 0,
-              contextWindow: ctxWindows.get(modelId) || (typeof item.contextWindow === "number" ? item.contextWindow : void 0),
-              isDefault: Boolean(item.isDefault)
+        const modelListPromise = (async () => {
+          const models2 = [];
+          let cursor = null;
+          for (let pageIdx = 0; pageIdx < 16; pageIdx++) {
+            const page = await call("model/list", {
+              cursor,
+              limit: 100,
+              includeHidden: false
             });
-          }
-          cursor = page?.nextCursor || null;
-          if (!cursor) break;
-        }
-        let accountInfo = {};
-        try {
-          const acc = await call("account/read", {});
-          if (acc?.account) {
-            accountInfo = {
-              planType: acc.account.planType || null,
-              accountType: acc.account.type || null,
-              email: acc.account.email || null
-            };
-          }
-        } catch {
-        }
-        let quota = null;
-        try {
-          const rl = await call("account/rateLimits/read", {});
-          const limits = rl?.rateLimits;
-          if (limits && typeof limits === "object") {
-            const primary = parseRpcWindow(limits.primary, "primary", "5h");
-            const secondary = parseRpcWindow(limits.secondary, "secondary", "7d");
-            if (primary || secondary) {
-              quota = {
-                planType: (typeof limits.planType === "string" ? limits.planType : accountInfo.planType) || null,
-                accountType: accountInfo.accountType || null,
-                email: accountInfo.email || null,
-                ordinaryUsageAllowed: typeof rl.ordinaryUsageAllowed === "boolean" ? rl.ordinaryUsageAllowed : true,
-                credits: limits.credits && typeof limits.credits === "object" ? limits.credits : null,
-                primary,
-                secondary,
-                updatedMs: Date.now(),
-                source: "rpc"
-              };
+            for (const item of page?.data || []) {
+              if (item.hidden) continue;
+              const modelId = String(item.model || item.id || "").trim();
+              if (!modelId) continue;
+              const effortsRaw = Array.isArray(item.supportedReasoningEfforts) ? item.supportedReasoningEfforts : [];
+              const efforts = effortsRaw.map((e) => e && typeof e === "object" ? String(e.reasoningEffort || "") : "").filter(Boolean);
+              models2.push({
+                id: modelId,
+                modelId,
+                displayName: String(item.displayName || modelId),
+                description: typeof item.description === "string" ? item.description : void 0,
+                efforts: efforts.length ? efforts : ["low", "medium", "high"],
+                defaultEffort: typeof item.defaultReasoningEffort === "string" ? item.defaultReasoningEffort : void 0,
+                contextWindow: ctxWindows.get(modelId) || (typeof item.contextWindow === "number" ? item.contextWindow : void 0),
+                isDefault: Boolean(item.isDefault)
+              });
             }
+            cursor = page?.nextCursor || null;
+            if (!cursor) break;
           }
-        } catch {
-        }
+          return models2;
+        })();
+        const configPromise = call("config/read", {
+          cwd: cwd && fs3.existsSync(cwd) ? cwd : os2.homedir(),
+          includeLayers: false
+        }).catch(() => ({ config: {} }));
+        const [models, cfgRes] = await Promise.all([modelListPromise, configPromise]);
+        const config2 = cfgRes?.config || {};
         const defaultModel = effectiveConfigSetting(config2, "model") || models.find((m) => m.isDefault)?.id || models[0]?.id || null;
         const defaultEffort = effectiveConfigSetting(config2, "model_reasoning_effort") || "medium";
         const rawTier = effectiveConfigSetting(config2, "service_tier");
@@ -38125,7 +38242,8 @@ var CodexBridge = class {
             defaultApproval
           },
           models,
-          quota,
+          // Show last known quota immediately; background refresh updates it when ready.
+          quota: this.cachedQuota,
           fetchedAtMs: Date.now()
         };
       });
@@ -38139,7 +38257,7 @@ var CodexBridge = class {
           error: err instanceof Error ? err.message : String(err)
         },
         models: [],
-        quota: null,
+        quota: this.cachedQuota,
         fetchedAtMs: Date.now()
       };
     }
@@ -39115,7 +39233,7 @@ import http from "node:http";
 import os3 from "node:os";
 import path4 from "node:path";
 import { pathToFileURL } from "node:url";
-import { execFile, execFileSync as execFileSync3, spawn as spawn2 } from "node:child_process";
+import { execFile as execFile2, execFileSync as execFileSync3, spawn as spawn2 } from "node:child_process";
 import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
 function parseModelString(raw) {
   const s = raw.trim();
@@ -39347,8 +39465,49 @@ var OpenCodeBridge = class {
   statsCache = null;
   warmedDirs = /* @__PURE__ */ new Set();
   modelContextMap = /* @__PURE__ */ new Map();
-  constructor() {
+  cacheDir = "";
+  hydratedFromDisk = false;
+  constructor(cacheDir = "") {
+    this.cacheDir = cacheDir;
+    this.hydrateCache();
     process.once("exit", () => this.shutdown());
+  }
+  cacheFile() {
+    return this.cacheDir ? path4.join(this.cacheDir, "opencode-inspect-cache.json") : "";
+  }
+  hydrateCache() {
+    const file2 = this.cacheFile();
+    if (!file2) return;
+    try {
+      const parsed = JSON.parse(fs4.readFileSync(file2, "utf8"));
+      if (!parsed || typeof parsed !== "object" || !parsed.status || !Array.isArray(parsed.models)) return;
+      const caps = parsed.capabilities || {};
+      parsed.capabilities = {
+        agents: Array.isArray(caps.agents) ? caps.agents : [],
+        commands: Array.isArray(caps.commands) ? caps.commands : [],
+        skills: Array.isArray(caps.skills) ? caps.skills : [],
+        mcps: Array.isArray(caps.mcps) ? caps.mcps : [],
+        plugins: Array.isArray(caps.plugins) ? caps.plugins : []
+      };
+      if (typeof parsed.fetchedAtMs !== "number") parsed.fetchedAtMs = 0;
+      this.cachedInspect = parsed;
+      for (const model of parsed.models) {
+        if (model.contextWindow) this.modelContextMap.set(model.id, model.contextWindow);
+      }
+      this.hydratedFromDisk = true;
+    } catch {
+    }
+  }
+  persistCache() {
+    const file2 = this.cacheFile();
+    if (!file2 || !this.cachedInspect) return;
+    try {
+      fs4.mkdirSync(this.cacheDir, { recursive: true });
+      const tmp = `${file2}.${process.pid}.tmp`;
+      fs4.writeFileSync(tmp, JSON.stringify(this.cachedInspect), "utf8");
+      fs4.renameSync(tmp, file2);
+    } catch {
+    }
   }
   detectCli(force = false) {
     if (!force && this.cliPathCache && Date.now() - this.cliPathCache.checkedMs < 3e4) {
@@ -39369,6 +39528,37 @@ var OpenCodeBridge = class {
       } catch {
         version2 = null;
       }
+    }
+    this.cliPathCache = { path: cliPath, version: version2, checkedMs: Date.now() };
+    return { path: cliPath, version: version2 };
+  }
+  /** Non-blocking CLI version probe for startup/snapshot hot paths. */
+  async detectCliAsync(force = false) {
+    const now = Date.now();
+    const cached2 = this.cliPathCache;
+    if (!force && cached2 && now - cached2.checkedMs < 3e4 && (cached2.version || !cached2.path)) {
+      return { path: cached2.path, version: cached2.version };
+    }
+    const cliPath = resolveExecutable("opencode", process.env.AGENT_SUPERVISOR_OPENCODE_PATH, [
+      path4.join(os3.homedir(), ".opencode", "bin", "opencode")
+    ]);
+    if (!cliPath) {
+      this.cliPathCache = { path: null, version: null, checkedMs: now };
+      return { path: null, version: null };
+    }
+    let version2 = cached2 && cached2.path === cliPath && !force ? cached2.version : null;
+    if (!version2) {
+      version2 = await new Promise((resolve) => {
+        execFile2(
+          cliPath,
+          ["--version"],
+          { encoding: "utf8", timeout: 4e3, windowsHide: true },
+          (err, stdout) => {
+            if (err || !stdout) return resolve(null);
+            resolve(stdout.trim().split(/\r?\n/)[0] || null);
+          }
+        );
+      });
     }
     this.cliPathCache = { path: cliPath, version: version2, checkedMs: Date.now() };
     return { path: cliPath, version: version2 };
@@ -39702,7 +39892,7 @@ var OpenCodeBridge = class {
     return new Promise((resolve) => {
       const args = ["stats", "--days", String(days), "--cost", "--json"];
       if (full) args.push("--models", "--tools");
-      execFile(cli.path, args, { encoding: "utf8", timeout: 1e4, windowsHide: true }, (err, stdout) => {
+      execFile2(cli.path, args, { encoding: "utf8", timeout: 1e4, windowsHide: true }, (err, stdout) => {
         if (err || !stdout) return resolve(null);
         try {
           resolve(parseStatsPayload(JSON.parse(stdout)));
@@ -39721,6 +39911,7 @@ var OpenCodeBridge = class {
       this.statsCache = { stats7d, statsToday, fetchedAtMs: Date.now() };
       if (this.cachedInspect) {
         this.cachedInspect = { ...this.cachedInspect, stats7d, statsToday };
+        this.persistCache();
       }
     }).finally(() => {
       this.statsInFlight = false;
@@ -39729,9 +39920,11 @@ var OpenCodeBridge = class {
   async inspect(cwd = "", force = false) {
     const age = this.cachedInspect ? Date.now() - this.cachedInspect.fetchedAtMs : Infinity;
     if (!force && this.cachedInspect) {
-      if (age >= 12e4 && !this.inspectInFlight) {
+      if ((this.hydratedFromDisk || age >= 12e4) && !this.inspectInFlight) {
         const bg = this.runInspect(cwd, false).then((res) => {
           this.cachedInspect = res;
+          this.hydratedFromDisk = false;
+          this.persistCache();
           return res;
         }).finally(() => {
           if (this.inspectInFlight === bg) this.inspectInFlight = null;
@@ -39746,13 +39939,15 @@ var OpenCodeBridge = class {
     try {
       const res = await job;
       this.cachedInspect = res;
+      this.hydratedFromDisk = false;
+      this.persistCache();
       return res;
     } finally {
       if (this.inspectInFlight === job) this.inspectInFlight = null;
     }
   }
   async runInspect(cwd, force) {
-    const cli = this.detectCli(force);
+    const cli = await this.detectCliAsync(force);
     const emptyCaps = { agents: [], commands: [], skills: [], mcps: [], plugins: [] };
     if (!cli.path) {
       return {
@@ -41784,13 +41979,23 @@ var SupervisorCoordinator = class {
   stateVersion = 1;
   constructor(store) {
     this.store = store || new SupervisorStore();
-    this.codex = new CodexBridge();
-    this.opencode = new OpenCodeBridge();
+    this.codex = new CodexBridge(this.store.dataDir);
+    this.opencode = new OpenCodeBridge(this.store.dataDir);
     this.store.markOrphanedRunningAsAborted(/* @__PURE__ */ new Set());
-    const cwd = process.cwd();
-    void this.codex.inspect(cwd, false).catch(() => {
+  }
+  warmUp(cwd) {
+    let target = cwd || "";
+    if (!target) {
+      try {
+        target = this.readActiveHookContext()?.cwd || "";
+      } catch {
+        target = "";
+      }
+    }
+    if (!target) target = process.cwd();
+    void this.codex.inspect(target, false).catch(() => {
     });
-    void this.opencode.inspect(cwd, false).catch(() => {
+    void this.opencode.inspect(target, false).catch(() => {
     });
   }
   bumpVersion() {
@@ -42141,15 +42346,28 @@ var SupervisorCoordinator = class {
     const prompt = input2.prompt.trim() ? input2.prompt : "\u8BF7\u67E5\u770B\u672C\u6761\u6D88\u606F\u4E2D\u7684\u9644\u4EF6\u3002";
     const activeCwd = this.resolveActiveCwd(conversationId, input2.cwd);
     const settings = this.store.getChatSettings(conversationId);
-    const [cxInfo, ocInfo] = await Promise.all([
-      this.codex.inspect(activeCwd),
-      this.opencode.inspect(activeCwd)
-    ]);
     let executor = input2.executor || "";
-    if (!executor) {
-      if (settings.executor === "codex" || settings.executor === "opencode") {
-        executor = settings.executor;
-      } else if (cxInfo.status.available && !ocInfo.status.available) {
+    if (executor) {
+      const info = executor === "codex" ? await this.codex.inspect(activeCwd) : await this.opencode.inspect(activeCwd);
+      if (!info.status.available) {
+        throw new Error(
+          executor === "codex" ? "Codex CLI \u4E0D\u53EF\u7528\uFF0C\u8BF7\u68C0\u67E5\u5B89\u88C5\u72B6\u6001\u6216\u6539\u7528 OpenCode\u3002" : "OpenCode CLI \u4E0D\u53EF\u7528\uFF0C\u8BF7\u68C0\u67E5\u5B89\u88C5\u72B6\u6001\u6216\u6539\u7528 Codex\u3002"
+        );
+      }
+    } else if (settings.executor === "codex" || settings.executor === "opencode") {
+      executor = settings.executor;
+      const info = executor === "codex" ? await this.codex.inspect(activeCwd) : await this.opencode.inspect(activeCwd);
+      if (!info.status.available) {
+        throw new Error(
+          executor === "codex" ? "Codex CLI \u4E0D\u53EF\u7528\uFF0C\u8BF7\u68C0\u67E5\u5B89\u88C5\u72B6\u6001\u6216\u6539\u7528 OpenCode\u3002" : "OpenCode CLI \u4E0D\u53EF\u7528\uFF0C\u8BF7\u68C0\u67E5\u5B89\u88C5\u72B6\u6001\u6216\u6539\u7528 Codex\u3002"
+        );
+      }
+    } else {
+      const [cxInfo, ocInfo] = await Promise.all([
+        this.codex.inspect(activeCwd),
+        this.opencode.inspect(activeCwd)
+      ]);
+      if (cxInfo.status.available && !ocInfo.status.available) {
         executor = "codex";
       } else if (!cxInfo.status.available && ocInfo.status.available) {
         executor = "opencode";
@@ -42158,12 +42376,6 @@ var SupervisorCoordinator = class {
       } else {
         executor = "";
       }
-    }
-    if (executor === "codex" && !cxInfo.status.available) {
-      throw new Error("Codex CLI \u4E0D\u53EF\u7528\uFF0C\u8BF7\u68C0\u67E5\u5B89\u88C5\u72B6\u6001\u6216\u6539\u7528 OpenCode\u3002");
-    }
-    if (executor === "opencode" && !ocInfo.status.available) {
-      throw new Error("OpenCode CLI \u4E0D\u53EF\u7528\uFF0C\u8BF7\u68C0\u67E5\u5B89\u88C5\u72B6\u6001\u6216\u6539\u7528 Codex\u3002");
     }
     const resumeSessionId = (input2.resumeSessionId || "").trim();
     if (resumeSessionId) {
@@ -44558,6 +44770,7 @@ async function syncMcpRoots() {
   }
 }
 server.server.oninitialized = () => {
+  coordinator.warmUp();
   void syncMcpRoots();
 };
 async function main() {

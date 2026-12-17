@@ -354,9 +354,55 @@ export class OpenCodeBridge {
     null;
   private warmedDirs = new Set<string>();
   private modelContextMap = new Map<string, number>();
+  private cacheDir = '';
+  private hydratedFromDisk = false;
 
-  constructor() {
+  constructor(cacheDir = '') {
+    this.cacheDir = cacheDir;
+    this.hydrateCache();
     process.once('exit', () => this.shutdown());
+  }
+
+  private cacheFile(): string {
+    return this.cacheDir ? path.join(this.cacheDir, 'opencode-inspect-cache.json') : '';
+  }
+
+  private hydrateCache(): void {
+    const file = this.cacheFile();
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as OpenCodeInspectResult;
+      if (!parsed || typeof parsed !== 'object' || !parsed.status || !Array.isArray(parsed.models)) return;
+      const caps = (parsed.capabilities || {}) as Partial<OpenCodeCapabilities>;
+      parsed.capabilities = {
+        agents: Array.isArray(caps.agents) ? caps.agents : [],
+        commands: Array.isArray(caps.commands) ? caps.commands : [],
+        skills: Array.isArray(caps.skills) ? caps.skills : [],
+        mcps: Array.isArray(caps.mcps) ? caps.mcps : [],
+        plugins: Array.isArray(caps.plugins) ? caps.plugins : [],
+      };
+      if (typeof parsed.fetchedAtMs !== 'number') parsed.fetchedAtMs = 0;
+      this.cachedInspect = parsed;
+      for (const model of parsed.models) {
+        if (model.contextWindow) this.modelContextMap.set(model.id, model.contextWindow);
+      }
+      this.hydratedFromDisk = true;
+    } catch {
+      // no usable cache yet
+    }
+  }
+
+  private persistCache(): void {
+    const file = this.cacheFile();
+    if (!file || !this.cachedInspect) return;
+    try {
+      fs.mkdirSync(this.cacheDir, { recursive: true });
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.cachedInspect), 'utf8');
+      fs.renameSync(tmp, file);
+    } catch {
+      // cache is best-effort only
+    }
   }
 
   detectCli(force = false): { path: string | null; version: string | null } {
@@ -380,6 +426,38 @@ export class OpenCodeBridge {
       } catch {
         version = null;
       }
+    }
+    this.cliPathCache = { path: cliPath, version, checkedMs: Date.now() };
+    return { path: cliPath, version };
+  }
+
+  /** Non-blocking CLI version probe for startup/snapshot hot paths. */
+  async detectCliAsync(force = false): Promise<{ path: string | null; version: string | null }> {
+    const now = Date.now();
+    const cached = this.cliPathCache;
+    if (!force && cached && now - cached.checkedMs < 30_000 && (cached.version || !cached.path)) {
+      return { path: cached.path, version: cached.version };
+    }
+    const cliPath = resolveExecutable('opencode', process.env.AGENT_SUPERVISOR_OPENCODE_PATH, [
+      path.join(os.homedir(), '.opencode', 'bin', 'opencode'),
+    ]);
+    if (!cliPath) {
+      this.cliPathCache = { path: null, version: null, checkedMs: now };
+      return { path: null, version: null };
+    }
+    let version = cached && cached.path === cliPath && !force ? cached.version : null;
+    if (!version) {
+      version = await new Promise<string | null>((resolve) => {
+        execFile(
+          cliPath,
+          ['--version'],
+          { encoding: 'utf8', timeout: 4000, windowsHide: true },
+          (err, stdout) => {
+            if (err || !stdout) return resolve(null);
+            resolve(stdout.trim().split(/\r?\n/)[0] || null);
+          },
+        );
+      });
     }
     this.cliPathCache = { path: cliPath, version, checkedMs: Date.now() };
     return { path: cliPath, version };
@@ -780,6 +858,7 @@ export class OpenCodeBridge {
         this.statsCache = { stats7d, statsToday, fetchedAtMs: Date.now() };
         if (this.cachedInspect) {
           this.cachedInspect = { ...this.cachedInspect, stats7d, statsToday };
+          this.persistCache();
         }
       })
       .finally(() => {
@@ -790,9 +869,11 @@ export class OpenCodeBridge {
   async inspect(cwd = '', force = false): Promise<OpenCodeInspectResult> {
     const age = this.cachedInspect ? Date.now() - this.cachedInspect.fetchedAtMs : Infinity;
     if (!force && this.cachedInspect) {
-      if (age >= 120_000 && !this.inspectInFlight) {
+      if ((this.hydratedFromDisk || age >= 120_000) && !this.inspectInFlight) {
         const bg = this.runInspect(cwd, false).then((res) => {
           this.cachedInspect = res;
+          this.hydratedFromDisk = false;
+          this.persistCache();
           return res;
         }).finally(() => {
           if (this.inspectInFlight === bg) this.inspectInFlight = null;
@@ -808,6 +889,8 @@ export class OpenCodeBridge {
     try {
       const res = await job;
       this.cachedInspect = res;
+      this.hydratedFromDisk = false;
+      this.persistCache();
       return res;
     } finally {
       if (this.inspectInFlight === job) this.inspectInFlight = null;
@@ -815,7 +898,7 @@ export class OpenCodeBridge {
   }
 
   private async runInspect(cwd: string, force: boolean): Promise<OpenCodeInspectResult> {
-    const cli = this.detectCli(force);
+    const cli = await this.detectCliAsync(force);
     const emptyCaps: OpenCodeCapabilities = { agents: [], commands: [], skills: [], mcps: [], plugins: [] };
     if (!cli.path) {
       return {

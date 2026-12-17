@@ -167,13 +167,25 @@ export class SupervisorCoordinator {
 
   constructor(store?: SupervisorStore) {
     this.store = store || new SupervisorStore();
-    this.codex = new CodexBridge();
-    this.opencode = new OpenCodeBridge();
+    this.codex = new CodexBridge(this.store.dataDir);
+    this.opencode = new OpenCodeBridge(this.store.dataDir);
     this.store.markOrphanedRunningAsAborted(new Set());
-    // Pre-warm both bridges asynchronously on server startup
-    const cwd = process.cwd();
-    void this.codex.inspect(cwd, false).catch(() => {});
-    void this.opencode.inspect(cwd, false).catch(() => {});
+    // Bridge pre-warm is kicked off by the MCP server after initialize handshake (see server.ts)
+    // so slow CLI probing/sub-process startup never delays the plugin handshake.
+  }
+
+  warmUp(cwd?: string): void {
+    let target = cwd || '';
+    if (!target) {
+      try {
+        target = this.readActiveHookContext()?.cwd || '';
+      } catch {
+        target = '';
+      }
+    }
+    if (!target) target = process.cwd();
+    void this.codex.inspect(target, false).catch(() => {});
+    void this.opencode.inspect(target, false).catch(() => {});
   }
 
   private bumpVersion(): void {
@@ -613,16 +625,34 @@ export class SupervisorCoordinator {
     const prompt = input.prompt.trim() ? input.prompt : '请查看本条消息中的附件。';
     const activeCwd = this.resolveActiveCwd(conversationId, input.cwd);
     const settings = this.store.getChatSettings(conversationId);
-    const [cxInfo, ocInfo] = await Promise.all([
-      this.codex.inspect(activeCwd),
-      this.opencode.inspect(activeCwd),
-    ]);
 
     let executor: Executor | '' = input.executor || '';
-    if (!executor) {
-      if (settings.executor === 'codex' || settings.executor === 'opencode') {
-        executor = settings.executor;
-      } else if (cxInfo.status.available && !ocInfo.status.available) {
+    if (executor) {
+      // Explicit executor: only inspect the executor we actually need (avoids waiting for the other bridge).
+      const info = executor === 'codex' ? await this.codex.inspect(activeCwd) : await this.opencode.inspect(activeCwd);
+      if (!info.status.available) {
+        throw new Error(
+          executor === 'codex'
+            ? 'Codex CLI 不可用，请检查安装状态或改用 OpenCode。'
+            : 'OpenCode CLI 不可用，请检查安装状态或改用 Codex。',
+        );
+      }
+    } else if (settings.executor === 'codex' || settings.executor === 'opencode') {
+      executor = settings.executor;
+      const info = executor === 'codex' ? await this.codex.inspect(activeCwd) : await this.opencode.inspect(activeCwd);
+      if (!info.status.available) {
+        throw new Error(
+          executor === 'codex'
+            ? 'Codex CLI 不可用，请检查安装状态或改用 OpenCode。'
+            : 'OpenCode CLI 不可用，请检查安装状态或改用 Codex。',
+        );
+      }
+    } else {
+      const [cxInfo, ocInfo] = await Promise.all([
+        this.codex.inspect(activeCwd),
+        this.opencode.inspect(activeCwd),
+      ]);
+      if (cxInfo.status.available && !ocInfo.status.available) {
         executor = 'codex';
       } else if (!cxInfo.status.available && ocInfo.status.available) {
         executor = 'opencode';
@@ -632,13 +662,6 @@ export class SupervisorCoordinator {
         // Both available and chat is in 'ask' mode -> create pending dispatch for panel confirmation
         executor = '';
       }
-    }
-
-    if (executor === 'codex' && !cxInfo.status.available) {
-      throw new Error('Codex CLI 不可用，请检查安装状态或改用 OpenCode。');
-    }
-    if (executor === 'opencode' && !ocInfo.status.available) {
-      throw new Error('OpenCode CLI 不可用，请检查安装状态或改用 Codex。');
     }
 
     const resumeSessionId = (input.resumeSessionId || '').trim();
