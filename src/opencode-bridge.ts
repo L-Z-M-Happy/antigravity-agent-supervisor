@@ -119,7 +119,7 @@ function terminateChildProcess(child: ChildProcessWithoutNullStreams, graceMs = 
     killTimer = null;
   };
   child.once('exit', cleanup);
-  termTimer = setTimeout(() => {
+  const sendTerm = () => {
     termTimer = null;
     if (settled || child.exitCode !== null || child.signalCode !== null) return;
     try {
@@ -137,8 +137,10 @@ function terminateChildProcess(child: ChildProcessWithoutNullStreams, graceMs = 
       }
     }, termMs);
     killTimer.unref?.();
-  }, graceMs);
-  termTimer.unref?.();
+  };
+  if (graceMs <= 0) sendTerm();
+  else termTimer = setTimeout(sendTerm, graceMs);
+  termTimer?.unref?.();
 }
 
 function extractSingleDecision(answers: Record<string, string[]> | string): string {
@@ -339,6 +341,9 @@ function opencodeDbPath(): string {
   return path.join(xdgData, 'opencode', 'opencode.db');
 }
 
+const openCodeBridgeInstances = new Set<OpenCodeBridge>();
+let openCodeExitHookInstalled = false;
+
 export class OpenCodeBridge {
   private cliPathCache: { path: string | null; version: string | null; checkedMs: number } | null = null;
   private serverProc: ChildProcessWithoutNullStreams | null = null;
@@ -355,12 +360,30 @@ export class OpenCodeBridge {
   private warmedDirs = new Set<string>();
   private modelContextMap = new Map<string, number>();
   private cacheDir = '';
-  private hydratedFromDisk = false;
 
   constructor(cacheDir = '') {
     this.cacheDir = cacheDir;
     this.hydrateCache();
-    process.once('exit', () => this.shutdown());
+    openCodeBridgeInstances.add(this);
+    if (!openCodeExitHookInstalled) {
+      openCodeExitHookInstalled = true;
+      // Last-resort synchronous cleanup if the process exits without gracefulExit.
+      process.once('exit', () => {
+        for (const bridge of openCodeBridgeInstances) bridge.killChildSync();
+      });
+    }
+  }
+
+  /** Synchronously SIGKILL the OpenCode server child (process-exit safety net). */
+  killChildSync(): void {
+    const proc = this.serverProc;
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
   }
 
   private cacheFile(): string {
@@ -386,7 +409,6 @@ export class OpenCodeBridge {
       for (const model of parsed.models) {
         if (model.contextWindow) this.modelContextMap.set(model.id, model.contextWindow);
       }
-      this.hydratedFromDisk = true;
     } catch {
       // no usable cache yet
     }
@@ -481,8 +503,34 @@ export class OpenCodeBridge {
       this.serverPort = 0;
       this.serverAuth = '';
       this.serverReadyPromise = null;
-      terminateChildProcess(oldProc, 0, 1500);
+      terminateChildProcess(oldProc, 0, 1000);
     }
+  }
+
+  /** Wait for the OpenCode server child to exit so MCP shutdown never leaks a heavy orphan process. */
+  async shutdownAndWait(timeoutMs = 1500): Promise<void> {
+    const proc = this.serverProc;
+    this.shutdown();
+    if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        finish();
+      }, timeoutMs);
+      timer.unref?.();
+      proc.once('exit', finish);
+    });
   }
 
   private scheduleSseReconnect(delayMs: number): void {
@@ -869,10 +917,9 @@ export class OpenCodeBridge {
   async inspect(cwd = '', force = false): Promise<OpenCodeInspectResult> {
     const age = this.cachedInspect ? Date.now() - this.cachedInspect.fetchedAtMs : Infinity;
     if (!force && this.cachedInspect) {
-      if ((this.hydratedFromDisk || age >= 120_000) && !this.inspectInFlight) {
+      if (age >= 120_000 && !this.inspectInFlight) {
         const bg = this.runInspect(cwd, false).then((res) => {
           this.cachedInspect = res;
-          this.hydratedFromDisk = false;
           this.persistCache();
           return res;
         }).finally(() => {
@@ -889,7 +936,6 @@ export class OpenCodeBridge {
     try {
       const res = await job;
       this.cachedInspect = res;
-      this.hydratedFromDisk = false;
       this.persistCache();
       return res;
     } finally {

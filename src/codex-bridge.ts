@@ -374,6 +374,9 @@ function coerceElicitationValue(fieldType: string | undefined, raw: unknown): un
   return typeof raw === 'string' ? raw : String(raw);
 }
 
+const codexBridgeInstances = new Set<CodexBridge>();
+let codexExitHookInstalled = false;
+
 export class CodexBridge {
   private cachedInspect: CodexInspectResult | null = null;
   private inspectInFlight: Promise<CodexInspectResult> | null = null;
@@ -383,12 +386,71 @@ export class CodexBridge {
   private quotaCwd = '';
   private lastAccountInfo: { planType?: string | null; accountType?: string | null; email?: string | null } = {};
   private cacheDir = '';
-  private hydratedFromDisk = false;
+  private appServerChildren = new Set<ChildProcessWithoutNullStreams>();
   private cliPathCache: { path: string | null; version: string | null; checkedMs: number } | null = null;
 
   constructor(cacheDir = '') {
     this.cacheDir = cacheDir;
     this.hydrateCache();
+    codexBridgeInstances.add(this);
+    if (!codexExitHookInstalled) {
+      codexExitHookInstalled = true;
+      process.once('exit', () => {
+        for (const bridge of codexBridgeInstances) bridge.killChildrenSync();
+      });
+    }
+  }
+
+  shutdown(): void {
+    for (const child of [...this.appServerChildren]) {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  killChildrenSync(): void {
+    for (const child of [...this.appServerChildren]) {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.appServerChildren.clear();
+  }
+
+  async shutdownAndWait(timeoutMs = 1000): Promise<void> {
+    const live = [...this.appServerChildren].filter((c) => c.exitCode === null && c.signalCode === null);
+    this.shutdown();
+    if (live.length === 0) return;
+    await new Promise<void>((resolve) => {
+      let remaining = live.length;
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        this.killChildrenSync();
+        finish();
+      }, timeoutMs);
+      timer.unref?.();
+      for (const child of live) {
+        child.once('exit', () => {
+          remaining -= 1;
+          if (remaining <= 0) finish();
+        });
+      }
+    });
   }
 
   private cacheFile(): string {
@@ -404,7 +466,6 @@ export class CodexBridge {
       if (typeof parsed.fetchedAtMs !== 'number') parsed.fetchedAtMs = 0;
       this.cachedInspect = parsed;
       this.cachedQuota = parsed.quota || null;
-      this.hydratedFromDisk = true;
     } catch {
       // no usable cache yet
     }
@@ -479,12 +540,15 @@ export class CodexBridge {
 
   private spawnAppServer(cliPath: string, cwd: string): ChildProcessWithoutNullStreams {
     const safeCwd = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
-    return spawn(cliPath, ['app-server', '--listen', 'stdio://'], {
+    const child = spawn(cliPath, ['app-server', '--listen', 'stdio://'], {
       cwd: safeCwd,
       env: { ...process.env },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    this.appServerChildren.add(child);
+    child.once('exit', () => this.appServerChildren.delete(child));
+    return child;
   }
 
   private async withRpcSession<T>(
@@ -589,11 +653,10 @@ export class CodexBridge {
   async inspect(cwd = '', force = false): Promise<CodexInspectResult> {
     const age = this.cachedInspect ? Date.now() - this.cachedInspect.fetchedAtMs : Infinity;
     if (!force && this.cachedInspect) {
-      // Stale-while-revalidate: return disk/memory cache immediately and refresh in the background.
-      if ((this.hydratedFromDisk || age >= 120_000) && !this.inspectInFlight) {
+      // Stale-while-revalidate: return memory/disk cache immediately, refresh in the background only when stale.
+      if (age >= 120_000 && !this.inspectInFlight) {
         const bg = this.runInspect(cwd, false).then((res) => {
           this.cachedInspect = res;
-          this.hydratedFromDisk = false;
           this.persistCache();
           return res;
         }).finally(() => {
@@ -613,7 +676,6 @@ export class CodexBridge {
     try {
       const res = await job;
       this.cachedInspect = res;
-      this.hydratedFromDisk = false;
       this.persistCache();
       return res;
     } finally {
@@ -651,7 +713,7 @@ export class CodexBridge {
   }
 
   private async fetchQuota(cwd: string): Promise<void> {
-    const cli = this.detectCli();
+    const cli = await this.detectCliAsync(false);
     if (!cli.path) return;
     const safeCwd = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
     try {

@@ -37879,6 +37879,8 @@ function coerceElicitationValue(fieldType, raw) {
   }
   return typeof raw === "string" ? raw : String(raw);
 }
+var codexBridgeInstances = /* @__PURE__ */ new Set();
+var codexExitHookInstalled = false;
 var CodexBridge = class {
   cachedInspect = null;
   inspectInFlight = null;
@@ -37888,11 +37890,65 @@ var CodexBridge = class {
   quotaCwd = "";
   lastAccountInfo = {};
   cacheDir = "";
-  hydratedFromDisk = false;
+  appServerChildren = /* @__PURE__ */ new Set();
   cliPathCache = null;
   constructor(cacheDir = "") {
     this.cacheDir = cacheDir;
     this.hydrateCache();
+    codexBridgeInstances.add(this);
+    if (!codexExitHookInstalled) {
+      codexExitHookInstalled = true;
+      process.once("exit", () => {
+        for (const bridge of codexBridgeInstances) bridge.killChildrenSync();
+      });
+    }
+  }
+  shutdown() {
+    for (const child of [...this.appServerChildren]) {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+        }
+      }
+    }
+  }
+  killChildrenSync() {
+    for (const child of [...this.appServerChildren]) {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+        }
+      }
+    }
+    this.appServerChildren.clear();
+  }
+  async shutdownAndWait(timeoutMs = 1e3) {
+    const live = [...this.appServerChildren].filter((c) => c.exitCode === null && c.signalCode === null);
+    this.shutdown();
+    if (live.length === 0) return;
+    await new Promise((resolve) => {
+      let remaining = live.length;
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        this.killChildrenSync();
+        finish();
+      }, timeoutMs);
+      timer.unref?.();
+      for (const child of live) {
+        child.once("exit", () => {
+          remaining -= 1;
+          if (remaining <= 0) finish();
+        });
+      }
+    });
   }
   cacheFile() {
     return this.cacheDir ? path3.join(this.cacheDir, "codex-inspect-cache.json") : "";
@@ -37906,7 +37962,6 @@ var CodexBridge = class {
       if (typeof parsed.fetchedAtMs !== "number") parsed.fetchedAtMs = 0;
       this.cachedInspect = parsed;
       this.cachedQuota = parsed.quota || null;
-      this.hydratedFromDisk = true;
     } catch {
     }
   }
@@ -37973,12 +38028,15 @@ var CodexBridge = class {
   }
   spawnAppServer(cliPath, cwd) {
     const safeCwd = cwd && fs3.existsSync(cwd) ? cwd : os2.homedir();
-    return spawn(cliPath, ["app-server", "--listen", "stdio://"], {
+    const child = spawn(cliPath, ["app-server", "--listen", "stdio://"], {
       cwd: safeCwd,
       env: { ...process.env },
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true
     });
+    this.appServerChildren.add(child);
+    child.once("exit", () => this.appServerChildren.delete(child));
+    return child;
   }
   async withRpcSession(cwd, fn, experimentalApi = false) {
     const { path: cliPath } = this.detectCli();
@@ -38067,10 +38125,9 @@ var CodexBridge = class {
   async inspect(cwd = "", force = false) {
     const age = this.cachedInspect ? Date.now() - this.cachedInspect.fetchedAtMs : Infinity;
     if (!force && this.cachedInspect) {
-      if ((this.hydratedFromDisk || age >= 12e4) && !this.inspectInFlight) {
+      if (age >= 12e4 && !this.inspectInFlight) {
         const bg = this.runInspect(cwd, false).then((res) => {
           this.cachedInspect = res;
-          this.hydratedFromDisk = false;
           this.persistCache();
           return res;
         }).finally(() => {
@@ -38088,7 +38145,6 @@ var CodexBridge = class {
     try {
       const res = await job;
       this.cachedInspect = res;
-      this.hydratedFromDisk = false;
       this.persistCache();
       return res;
     } finally {
@@ -38122,7 +38178,7 @@ var CodexBridge = class {
     this.quotaInFlight = job;
   }
   async fetchQuota(cwd) {
-    const cli = this.detectCli();
+    const cli = await this.detectCliAsync(false);
     if (!cli.path) return;
     const safeCwd = cwd && fs3.existsSync(cwd) ? cwd : os2.homedir();
     try {
@@ -39268,7 +39324,7 @@ function terminateChildProcess2(child, graceMs = 300, termMs = 1500) {
     killTimer = null;
   };
   child.once("exit", cleanup);
-  termTimer = setTimeout(() => {
+  const sendTerm = () => {
     termTimer = null;
     if (settled || child.exitCode !== null || child.signalCode !== null) return;
     try {
@@ -39284,8 +39340,10 @@ function terminateChildProcess2(child, graceMs = 300, termMs = 1500) {
       }
     }, termMs);
     killTimer.unref?.();
-  }, graceMs);
-  termTimer.unref?.();
+  };
+  if (graceMs <= 0) sendTerm();
+  else termTimer = setTimeout(sendTerm, graceMs);
+  termTimer?.unref?.();
 }
 function extractSingleDecision(answers) {
   if (typeof answers === "string") {
@@ -39451,6 +39509,8 @@ function opencodeDbPath() {
   const xdgData = process.env.XDG_DATA_HOME?.trim() || path4.join(os3.homedir(), ".local", "share");
   return path4.join(xdgData, "opencode", "opencode.db");
 }
+var openCodeBridgeInstances = /* @__PURE__ */ new Set();
+var openCodeExitHookInstalled = false;
 var OpenCodeBridge = class {
   cliPathCache = null;
   serverProc = null;
@@ -39466,11 +39526,26 @@ var OpenCodeBridge = class {
   warmedDirs = /* @__PURE__ */ new Set();
   modelContextMap = /* @__PURE__ */ new Map();
   cacheDir = "";
-  hydratedFromDisk = false;
   constructor(cacheDir = "") {
     this.cacheDir = cacheDir;
     this.hydrateCache();
-    process.once("exit", () => this.shutdown());
+    openCodeBridgeInstances.add(this);
+    if (!openCodeExitHookInstalled) {
+      openCodeExitHookInstalled = true;
+      process.once("exit", () => {
+        for (const bridge of openCodeBridgeInstances) bridge.killChildSync();
+      });
+    }
+  }
+  /** Synchronously SIGKILL the OpenCode server child (process-exit safety net). */
+  killChildSync() {
+    const proc = this.serverProc;
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+      }
+    }
   }
   cacheFile() {
     return this.cacheDir ? path4.join(this.cacheDir, "opencode-inspect-cache.json") : "";
@@ -39494,7 +39569,6 @@ var OpenCodeBridge = class {
       for (const model of parsed.models) {
         if (model.contextWindow) this.modelContextMap.set(model.id, model.contextWindow);
       }
-      this.hydratedFromDisk = true;
     } catch {
     }
   }
@@ -39580,8 +39654,32 @@ var OpenCodeBridge = class {
       this.serverPort = 0;
       this.serverAuth = "";
       this.serverReadyPromise = null;
-      terminateChildProcess2(oldProc, 0, 1500);
+      terminateChildProcess2(oldProc, 0, 1e3);
     }
+  }
+  /** Wait for the OpenCode server child to exit so MCP shutdown never leaks a heavy orphan process. */
+  async shutdownAndWait(timeoutMs = 1500) {
+    const proc = this.serverProc;
+    this.shutdown();
+    if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+    await new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+        }
+        finish();
+      }, timeoutMs);
+      timer.unref?.();
+      proc.once("exit", finish);
+    });
   }
   scheduleSseReconnect(delayMs) {
     if (this.sseReconnectTimer) return;
@@ -39920,10 +40018,9 @@ var OpenCodeBridge = class {
   async inspect(cwd = "", force = false) {
     const age = this.cachedInspect ? Date.now() - this.cachedInspect.fetchedAtMs : Infinity;
     if (!force && this.cachedInspect) {
-      if ((this.hydratedFromDisk || age >= 12e4) && !this.inspectInFlight) {
+      if (age >= 12e4 && !this.inspectInFlight) {
         const bg = this.runInspect(cwd, false).then((res) => {
           this.cachedInspect = res;
-          this.hydratedFromDisk = false;
           this.persistCache();
           return res;
         }).finally(() => {
@@ -39939,7 +40036,6 @@ var OpenCodeBridge = class {
     try {
       const res = await job;
       this.cachedInspect = res;
-      this.hydratedFromDisk = false;
       this.persistCache();
       return res;
     } finally {
@@ -41982,21 +42078,6 @@ var SupervisorCoordinator = class {
     this.codex = new CodexBridge(this.store.dataDir);
     this.opencode = new OpenCodeBridge(this.store.dataDir);
     this.store.markOrphanedRunningAsAborted(/* @__PURE__ */ new Set());
-  }
-  warmUp(cwd) {
-    let target = cwd || "";
-    if (!target) {
-      try {
-        target = this.readActiveHookContext()?.cwd || "";
-      } catch {
-        target = "";
-      }
-    }
-    if (!target) target = process.cwd();
-    void this.codex.inspect(target, false).catch(() => {
-    });
-    void this.opencode.inspect(target, false).catch(() => {
-    });
   }
   bumpVersion() {
     this.stateVersion += 1;
@@ -44745,15 +44826,27 @@ addTool(
     }
   }
 );
-function gracefulExit() {
-  coordinator.opencode.shutdown();
-  coordinator.store.close();
+var exitInProgress = false;
+async function gracefulExit() {
+  if (exitInProgress) return;
+  exitInProgress = true;
+  try {
+    await Promise.allSettled([
+      coordinator.opencode.shutdownAndWait(1200),
+      coordinator.codex.shutdownAndWait(800)
+    ]);
+  } catch {
+  }
+  try {
+    coordinator.store.close();
+  } catch {
+  }
   process.exit(0);
 }
-process.once("SIGINT", gracefulExit);
-process.once("SIGTERM", gracefulExit);
-process.stdin.once("end", gracefulExit);
-process.stdin.once("close", gracefulExit);
+process.once("SIGINT", () => void gracefulExit());
+process.once("SIGTERM", () => void gracefulExit());
+process.stdin.once("end", () => void gracefulExit());
+process.stdin.once("close", () => void gracefulExit());
 async function syncMcpRoots() {
   try {
     if (!server.server.getClientCapabilities()?.roots) return;
@@ -44770,15 +44863,20 @@ async function syncMcpRoots() {
   }
 }
 server.server.oninitialized = () => {
-  coordinator.warmUp();
   void syncMcpRoots();
 };
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }
-main().catch((err) => {
+main().catch(async (err) => {
   console.error("[agent-supervisor] fatal error:", err);
-  coordinator.opencode.shutdown();
+  try {
+    await Promise.allSettled([
+      coordinator.opencode.shutdownAndWait(1e3),
+      coordinator.codex.shutdownAndWait(600)
+    ]);
+  } catch {
+  }
   process.exit(1);
 });

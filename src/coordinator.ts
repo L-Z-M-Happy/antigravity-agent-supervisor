@@ -174,20 +174,6 @@ export class SupervisorCoordinator {
     // so slow CLI probing/sub-process startup never delays the plugin handshake.
   }
 
-  warmUp(cwd?: string): void {
-    let target = cwd || '';
-    if (!target) {
-      try {
-        target = this.readActiveHookContext()?.cwd || '';
-      } catch {
-        target = '';
-      }
-    }
-    if (!target) target = process.cwd();
-    void this.codex.inspect(target, false).catch(() => {});
-    void this.opencode.inspect(target, false).catch(() => {});
-  }
-
   private bumpVersion(): void {
     this.stateVersion += 1;
   }

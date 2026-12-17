@@ -857,16 +857,30 @@ addTool(
 );
 
 // ── Start stdio MCP transport ────────────────────────────────────────────────
-function gracefulExit(): void {
-  coordinator.opencode.shutdown();
-  coordinator.store.close();
+let exitInProgress = false;
+async function gracefulExit(): Promise<void> {
+  if (exitInProgress) return;
+  exitInProgress = true;
+  try {
+    await Promise.allSettled([
+      coordinator.opencode.shutdownAndWait(1200),
+      coordinator.codex.shutdownAndWait(800),
+    ]);
+  } catch {
+    // ignore
+  }
+  try {
+    coordinator.store.close();
+  } catch {
+    // ignore
+  }
   process.exit(0);
 }
 
-process.once('SIGINT', gracefulExit);
-process.once('SIGTERM', gracefulExit);
-process.stdin.once('end', gracefulExit);
-process.stdin.once('close', gracefulExit);
+process.once('SIGINT', () => void gracefulExit());
+process.once('SIGTERM', () => void gracefulExit());
+process.stdin.once('end', () => void gracefulExit());
+process.stdin.once('close', () => void gracefulExit());
 
 async function syncMcpRoots(): Promise<void> {
   try {
@@ -888,8 +902,8 @@ async function syncMcpRoots(): Promise<void> {
 }
 
 server.server.oninitialized = () => {
-  // Warm the bridges only after the handshake is complete so MCP startup stays snappy.
-  coordinator.warmUp();
+  // Do not spawn OpenCode/Codex subprocesses during Antigravity startup:
+  // warm caches are served instantly on first panel request and refreshed lazily in the background.
   void syncMcpRoots();
 };
 
@@ -898,8 +912,15 @@ async function main() {
   await server.connect(transport);
 }
 
-main().catch((err) => {
+main().catch(async (err) => {
   console.error('[agent-supervisor] fatal error:', err);
-  coordinator.opencode.shutdown();
+  try {
+    await Promise.allSettled([
+      coordinator.opencode.shutdownAndWait(1000),
+      coordinator.codex.shutdownAndWait(600),
+    ]);
+  } catch {
+    // ignore
+  }
   process.exit(1);
 });
