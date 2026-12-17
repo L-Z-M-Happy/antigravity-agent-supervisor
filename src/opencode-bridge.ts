@@ -53,7 +53,8 @@ export interface OpenCodeTurnCallbacks {
   onDiffs: (diffs: DiffFile[]) => void;
   onTextDelta: (finalText: string) => void;
   onUsage: (context: ContextUsage | null, tokens: TokenUsage) => void;
-  onCompaction: (state: 'started' | 'completed') => void;
+  onCompaction: (state: 'started' | 'completed' | 'failed', error?: string) => void;
+  onContextUsage?: (contextUsage: ContextUsage) => void;
   onQuestion: (q: Omit<PendingQuestion, 'dispatchId' | 'conversationId' | 'executor' | 'status' | 'createdMs'>) => void;
   onQuestionResolved: (questionId: string) => void;
   onDone: (status: 'completed' | 'aborted' | 'failed', finalMessage: string, error?: string) => void;
@@ -87,6 +88,22 @@ function parseModelString(raw: string): { providerID: string; id: string } | nul
   const providerID = s.slice(0, idx);
   const id = hashIdx > 0 ? s.slice(idx + 1, hashIdx) : s.slice(idx + 1);
   return providerID && id ? { providerID, id } : null;
+}
+
+export interface OpenCodeCompactionHandle {
+  done: Promise<ContextUsage | null>;
+  cancel: () => void;
+}
+
+function extractOpenCodeError(raw: unknown, fallback: string): string {
+  if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim();
+    const code = obj.type ?? obj.code ?? obj.name;
+    if (typeof code === 'string' && code.trim()) return code.trim();
+  }
+  return fallback;
 }
 
 function terminateChildProcess(child: ChildProcessWithoutNullStreams, graceMs = 300, termMs = 1500): void {
@@ -1079,6 +1096,173 @@ export class OpenCodeBridge {
     await this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/compact`, { delivery: 'steer' });
   }
 
+  /**
+   * Start a manual compaction and track its real lifecycle from OpenCode:
+   * - subscribes to SSE events BEFORE posting so early started/failed events are never missed;
+   * - falls back to polling context usage + the latest compaction message so missed SSE still settles;
+   * - resolves once OpenCode reports ended, rejects with the real error on failed/timeout.
+   */
+  async startCompaction(
+    sessionId: string,
+    opts: { onStarted?: () => void; timeoutMs?: number } = {},
+  ): Promise<OpenCodeCompactionHandle> {
+    await this.ensureServer();
+    const baselineUsage = await this.getSessionContextUsage(sessionId).catch(() => null);
+    const baselineCompactions = baselineUsage?.compactions ?? 0;
+    let baselineMessageId = '';
+    try {
+      const res = await this.apiRequest<{ data?: Array<Record<string, unknown>> }>(
+        'GET',
+        `/api/session/${encodeURIComponent(sessionId)}/message?type=compaction&limit=1&order=desc`,
+        undefined,
+        4000,
+      );
+      const first = Array.isArray(res?.data) ? res.data[0] : null;
+      if (first && String(first.type || '') === 'compaction') baselineMessageId = String(first.id || '');
+    } catch {
+      // Baseline lookup is only a fallback optimization.
+    }
+
+    let settled = false;
+    let resolveDone!: (usage: ContextUsage | null) => void;
+    let rejectDone!: (err: Error) => void;
+    const done = new Promise<ContextUsage | null>((res, rej) => {
+      resolveDone = res;
+      rejectDone = rej;
+    });
+    void done.catch(() => {});
+
+    let timeoutTimer: NodeJS.Timeout | null = null;
+    let pollTimer: NodeJS.Timeout | null = null;
+    let pollInFlight = false;
+    let sawStarted = false;
+    let listener: ActiveSessionListener | null = null;
+
+    const cleanup = () => {
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (listener) {
+        const set = this.sessionListeners.get(sessionId);
+        set?.delete(listener);
+        if (set && set.size === 0) this.sessionListeners.delete(sessionId);
+        listener = null;
+      }
+    };
+    const notifyStarted = () => {
+      if (sawStarted) return;
+      sawStarted = true;
+      try {
+        opts.onStarted?.();
+      } catch {
+        // ignore callback errors
+      }
+    };
+    const settleOk = (usage: ContextUsage | null) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolveDone(usage);
+    };
+    const settleErr = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectDone(err);
+    };
+    const refreshAndSettle = () => {
+      void this.getSessionContextUsage(sessionId)
+        .catch(() => null)
+        .then((usage) => settleOk(usage));
+    };
+
+    listener = {
+      dispatchId: `compact-${Date.now().toString(36)}`,
+      sessionId,
+      onEvent: (evt) => {
+        const type = String(evt.type || '');
+        const data = (evt.data && typeof evt.data === 'object' ? evt.data : {}) as Record<string, unknown>;
+        if (data.sessionID && String(data.sessionID) !== sessionId) return;
+        if (type === 'session.compaction.started') {
+          notifyStarted();
+        } else if (type === 'session.compaction.ended') {
+          refreshAndSettle();
+        } else if (type === 'session.compaction.failed') {
+          settleErr(new Error(extractOpenCodeError(data.error, 'OpenCode 上下文压缩失败')));
+        } else if (type === 'session.execution.failed') {
+          settleErr(new Error(extractOpenCodeError(data.error, 'OpenCode 上下文压缩中断')));
+        }
+      },
+    };
+    let set = this.sessionListeners.get(sessionId);
+    if (!set) {
+      set = new Set();
+      this.sessionListeners.set(sessionId, set);
+    }
+    set.add(listener);
+
+    timeoutTimer = setTimeout(() => {
+      settleErr(new Error('OpenCode 上下文压缩超时'));
+    }, opts.timeoutMs ?? 180_000);
+
+    pollTimer = setInterval(() => {
+      if (settled || pollInFlight) return;
+      pollInFlight = true;
+      void (async () => {
+        try {
+          const usage = await this.getSessionContextUsage(sessionId).catch(() => null);
+          if (usage && usage.compactions > baselineCompactions) {
+            settleOk(usage);
+            return;
+          }
+          const res = await this.apiRequest<{ data?: Array<Record<string, unknown>> }>(
+            'GET',
+            `/api/session/${encodeURIComponent(sessionId)}/message?type=compaction&limit=1&order=desc`,
+            undefined,
+            4000,
+          ).catch(() => null);
+          const first = Array.isArray(res?.data) ? res!.data![0] : null;
+          if (!first || String(first.type || '') !== 'compaction') return;
+          const msgId = String(first.id || '');
+          if (!msgId || msgId === baselineMessageId) return;
+          const status = String(first.status || '');
+          if (status === 'running') {
+            notifyStarted();
+          } else if (status === 'completed') {
+            settleOk(usage);
+          } else if (status === 'failed') {
+            settleErr(new Error(extractOpenCodeError(first.error, 'OpenCode 上下文压缩失败')));
+          }
+        } finally {
+          pollInFlight = false;
+        }
+      })();
+    }, 2500);
+
+    try {
+      await this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/compact`, { delivery: 'steer' });
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      settleErr(error);
+      throw error;
+    }
+
+    return {
+      done,
+      cancel: () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolveDone(null);
+      },
+    };
+  }
+
   async forkSession(sessionId: string): Promise<string> {
     await this.ensureServer();
     const res = await this.apiRequest<{ data?: { id?: string } }>(
@@ -1557,6 +1741,21 @@ export class OpenCodeBridge {
       } else if (type === 'session.compaction.ended') {
         callbacks.onCompaction('completed');
         callbacks.onEvent({ id: `oc-cmp-${ts}`, ts, kind: 'compaction', title: 'OpenCode 上下文压缩完成', status: 'ok' });
+        void this.getSessionContextUsage(sessionId)
+          .then((ctx) => {
+            if (ctx && !finished) callbacks.onContextUsage?.(ctx);
+          })
+          .catch(() => {});
+      } else if (type === 'session.compaction.failed') {
+        const errMsg = extractOpenCodeError(data.error, 'OpenCode 上下文压缩失败');
+        callbacks.onCompaction('failed', errMsg);
+        callbacks.onEvent({
+          id: `oc-cmp-${ts}`,
+          ts,
+          kind: 'compaction',
+          title: `OpenCode 上下文压缩失败：${errMsg}`,
+          status: 'error',
+        });
       } else if (type === 'permission.asked') {
         emitPermissionQuestion(data);
       } else if (type === 'permission.replied') {

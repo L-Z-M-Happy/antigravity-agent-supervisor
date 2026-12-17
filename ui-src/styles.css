@@ -1070,6 +1070,61 @@ button, input, select, textarea {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  transition: background 0.2s ease;
+}
+.ctx-inline.is-compacting {
+  background: color-mix(in srgb, var(--g-blue-soft) 55%, var(--surface-2));
+}
+.ctx-inline.is-compacting .ctx-bar-fill {
+  background-image: linear-gradient(90deg, var(--g-blue), #60a5fa, var(--g-blue));
+  background-size: 200% 100%;
+  animation: agFlow 1.5s linear infinite;
+}
+
+/* Circular rotating progress ring for context compaction (Codex + OpenCode) */
+.compact-ring {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: var(--g-blue-ink);
+}
+.compact-ring svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  transform-origin: 50% 50%;
+  animation: compactRingSpin 0.85s linear infinite;
+}
+.compact-ring circle {
+  fill: none;
+  stroke-width: 2.1;
+}
+.compact-ring .compact-ring-track {
+  stroke: currentColor;
+  opacity: 0.22;
+}
+.compact-ring .compact-ring-arc {
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-dasharray: 25 13;
+}
+.compact-status-btn:disabled {
+  opacity: 1;
+  color: var(--g-blue-ink);
+  background: var(--g-blue-soft);
+  border-color: transparent;
+  cursor: progress;
+}
+.progress-compact-ring {
+  width: 14px;
+  height: 14px;
+  margin: -4px 0;
+}
+@keyframes compactRingSpin {
+  to { transform: rotate(360deg); }
 }
 .ctx-row {
   display: flex;
@@ -2323,6 +2378,6 @@ dialog.modal::backdrop {
 .empty-state p { margin: 0; font-size: 12px; max-width: 320px; line-height: 1.6; }
 
 @media (prefers-reduced-motion: reduce) {
-  .spectrum-bar.is-running, .progress-fill.running, .progress-stage-dot.is-pulse, .dot.pulse, .effort-readout.pop { animation: none; }
+  .spectrum-bar.is-running, .progress-fill.running, .progress-stage-dot.is-pulse, .dot.pulse, .effort-readout.pop, .compact-ring svg, .ctx-inline.is-compacting .ctx-bar-fill { animation: none; }
   .exec-thumb, .effort-fill, .effort-thumb, .composer-popover { transition: none; animation: none; }
 }

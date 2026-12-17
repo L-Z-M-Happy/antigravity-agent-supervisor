@@ -86,7 +86,7 @@
   <tr>
     <td width="50%" valign="top">
       <h3>上下文压缩、额度与原生能力</h3>
-      <p>实时显示当前会话上下文 Token 占用与缓存命中率，支持一键压缩（运行中自动排队）与会话分叉；面板内直接查看 Codex 5h/7d 额度、OpenCode 7 天分模型/工具统计，并可带参执行 OpenCode 原生 Agent 与斜杠命令。</p>
+      <p>实时显示当前会话上下文 Token 占用与缓存命中率，支持一键压缩（运行中自动排队，压缩时显示圆形旋转进度环并真实跟踪 Codex / OpenCode 的完成或失败）与会话分叉；面板内直接查看 Codex 5h/7d 额度、OpenCode 7 天分模型/工具统计，并可带参执行 OpenCode 原生 Agent 与斜杠命令。</p>
     </td>
     <td width="50%" valign="top">
       <h3>零轮询完成通知与精准清理</h3>

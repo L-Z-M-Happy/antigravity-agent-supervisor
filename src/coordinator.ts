@@ -1189,66 +1189,152 @@ export class SupervisorCoordinator {
 
     if (action === 'cancel') {
       this.queuedCompactions.delete(did);
-      this.store.updateDispatch(did, (d) => {
-        d.compactingState = 'idle';
-        d.compactingError = '';
-      });
-      this.bumpVersion();
+      this.patchDispatchRecord(
+        did,
+        (d) => {
+          d.compactingState = 'idle';
+          d.compactingError = '';
+        },
+        { touch: ['meta'] },
+      );
       return { state: 'idle', message: '已取消排队中的上下文压缩。' };
     }
 
     if (rec.status === 'running') {
       if (rec.executor === 'opencode') {
-        await this.opencode.compactSession(rec.nativeSessionId);
-        this.store.updateDispatch(did, (d) => {
-          d.compactingState = 'running';
-        });
-        this.bumpVersion();
-        return { state: 'running', message: '已向 OpenCode 发送上下文压缩请求。' };
+        this.patchDispatchRecord(
+          did,
+          (d) => {
+            d.compactingState = 'running';
+            d.compactingError = '';
+          },
+          { touch: ['meta'] },
+        );
+        try {
+          const handle = await this.opencode.startCompaction(rec.nativeSessionId);
+          void handle.done
+            .then((usage) => {
+              this.patchDispatchRecord(
+                did,
+                (d) => {
+                  if (d.compactingState !== 'running' && d.compactingState !== 'queued') return;
+                  d.compactingState = 'completed';
+                  d.compactingError = '';
+                  const prev = d.contextUsage;
+                  if (usage) {
+                    // OpenCode reports cumulative compactionCount directly; never increment twice.
+                    d.contextUsage = { ...(prev || usage), ...usage };
+                  } else if (prev) {
+                    d.contextUsage = {
+                      ...prev,
+                      compactions: (prev.compactions || 0) + 1,
+                      updatedMs: Date.now(),
+                    };
+                  }
+                },
+                { flushNow: true, touch: ['meta', 'usage'] },
+              );
+            })
+            .catch((err) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              this.patchDispatchRecord(
+                did,
+                (d) => {
+                  if (d.compactingState !== 'running' && d.compactingState !== 'queued') return;
+                  d.compactingState = 'failed';
+                  d.compactingError = msg;
+                },
+                { flushNow: true, touch: ['meta'] },
+              );
+            });
+          const latest = this.liveTasks.get(did) || this.store.getDispatch(did);
+          const state = latest?.compactingState || 'running';
+          return { state, message: '已向 OpenCode 发送上下文压缩请求。' };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.patchDispatchRecord(
+            did,
+            (d) => {
+              d.compactingState = 'failed';
+              d.compactingError = msg;
+            },
+            { flushNow: true, touch: ['meta'] },
+          );
+          throw err;
+        }
       }
       this.queuedCompactions.add(did);
-      this.store.updateDispatch(did, (d) => {
-        d.compactingState = 'queued';
-        d.compactingError = '';
-      });
-      this.bumpVersion();
+      this.patchDispatchRecord(
+        did,
+        (d) => {
+          d.compactingState = 'queued';
+          d.compactingError = '';
+        },
+        { touch: ['meta'] },
+      );
       return { state: 'queued', message: '已排队，将在本轮 Codex 完成后自动执行上下文压缩。' };
     }
 
-    this.store.updateDispatch(did, (d) => {
-      d.compactingState = 'running';
-      d.compactingError = '';
-    });
-    this.bumpVersion();
+    this.patchDispatchRecord(
+      did,
+      (d) => {
+        d.compactingState = 'running';
+        d.compactingError = '';
+      },
+      { touch: ['meta'] },
+    );
 
     try {
       if (rec.executor === 'codex') {
         const usage = await this.codex.compactThread(rec.nativeSessionId, rec.workdir);
-        this.store.updateDispatch(did, (d) => {
-          d.compactingState = 'completed';
-          d.contextUsage = {
-            ...(d.contextUsage || usage),
-            ...usage,
-            compactions: (d.contextUsage?.compactions || 0) + 1,
-          };
-        });
-      } else {
-        await this.opencode.compactSession(rec.nativeSessionId);
-        const usage = await this.opencode.getSessionContextUsage(rec.nativeSessionId);
-        this.store.updateDispatch(did, (d) => {
-          d.compactingState = 'completed';
-          if (usage) d.contextUsage = usage;
-        });
+        this.patchDispatchRecord(
+          did,
+          (d) => {
+            d.compactingState = 'completed';
+            d.compactingError = '';
+            const prev = d.contextUsage;
+            d.contextUsage = {
+              ...(prev || usage),
+              ...usage,
+              compactions: Math.max(usage.compactions || 0, (prev?.compactions || 0) + 1),
+            };
+          },
+          { flushNow: true, touch: ['meta', 'usage'] },
+        );
+        return { state: 'completed', message: '上下文压缩已完成。' };
       }
-      this.bumpVersion();
+      const handle = await this.opencode.startCompaction(rec.nativeSessionId);
+      const usage = await handle.done;
+      this.patchDispatchRecord(
+        did,
+        (d) => {
+          d.compactingState = 'completed';
+          d.compactingError = '';
+          const prev = d.contextUsage;
+          if (usage) {
+            // OpenCode reports cumulative compactionCount directly; never increment twice.
+            d.contextUsage = { ...(prev || usage), ...usage };
+          } else if (prev) {
+            d.contextUsage = {
+              ...prev,
+              compactions: (prev.compactions || 0) + 1,
+              updatedMs: Date.now(),
+            };
+          }
+        },
+        { flushNow: true, touch: ['meta', 'usage'] },
+      );
       return { state: 'completed', message: '上下文压缩已完成。' };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.store.updateDispatch(did, (d) => {
-        d.compactingState = 'failed';
-        d.compactingError = msg;
-      });
-      this.bumpVersion();
+      this.patchDispatchRecord(
+        did,
+        (d) => {
+          d.compactingState = 'failed';
+          d.compactingError = msg;
+        },
+        { flushNow: true, touch: ['meta'] },
+      );
       throw err;
     }
   }
@@ -2137,6 +2223,22 @@ export class SupervisorCoordinator {
     }
   }
 
+  private patchDispatchRecord(
+    did: string,
+    mutator: (d: DispatchRecord) => void,
+    opts: { flushNow?: boolean; touch?: Array<keyof TaskStreamVersions> } = {},
+  ): void {
+    if (opts.touch) {
+      for (const field of opts.touch) this.touchField(did, field);
+    }
+    if (this.liveTasks.has(did)) {
+      this.mutateLive(did, mutator, opts.flushNow ?? false);
+    } else {
+      this.store.updateDispatch(did, mutator);
+      this.bumpVersion();
+    }
+  }
+
   private upsertTimelineEvent(events: TimelineEvent[], next: TimelineEvent): void {
     const idx = events.findIndex((e) => e.id === next.id);
     if (idx >= 0) events[idx] = { ...events[idx], ...next };
@@ -2404,14 +2506,33 @@ export class SupervisorCoordinator {
               false,
             );
           },
-          onCompaction: (state) => {
+          onCompaction: (state, errMsg) => {
             this.touchField(did, 'meta');
             this.mutateLive(
               did,
               (d) => {
-                d.compactingState = state === 'started' ? 'running' : 'completed';
+                if (state === 'started') {
+                  d.compactingState = 'running';
+                  d.compactingError = '';
+                } else if (state === 'completed') {
+                  d.compactingState = 'completed';
+                  d.compactingError = '';
+                } else {
+                  d.compactingState = 'failed';
+                  d.compactingError = errMsg || 'OpenCode 上下文压缩失败';
+                }
               },
               true,
+            );
+          },
+          onContextUsage: (ctx) => {
+            this.touchField(did, 'usage');
+            this.mutateLive(
+              did,
+              (d) => {
+                d.contextUsage = ctx;
+              },
+              false,
             );
           },
           onQuestion: (q) => {

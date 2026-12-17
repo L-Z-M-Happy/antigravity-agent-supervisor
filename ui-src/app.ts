@@ -1648,6 +1648,13 @@ function renderSidebarList(): void {
     .join('');
 }
 
+const COMPACT_RING_SVG =
+  '<svg viewBox="0 0 16 16" aria-hidden="true"><circle class="compact-ring-track" cx="8" cy="8" r="6"></circle><circle class="compact-ring-arc" cx="8" cy="8" r="6"></circle></svg>';
+
+function renderCompactRing(extraClass = ''): string {
+  return `<span class="compact-ring${extraClass ? ` ${extraClass}` : ''}" aria-hidden="true">${COMPACT_RING_SVG}</span>`;
+}
+
 function renderContextMeter(task: DispatchRecord): string {
   const ctx = task.contextUsage;
   const used = ctx?.usedTokens || 0;
@@ -1658,19 +1665,20 @@ function renderContextMeter(task: DispatchRecord): string {
   const compactCount = ctx?.compactions ? ` · 压缩×${ctx.compactions}` : '';
 
   const canCompact = Boolean(task.nativeSessionId && !task.external && (task.executor === 'codex' || task.executor === 'opencode'));
+  const isCompacting = task.compactingState === 'running';
   let compactBtn = '';
   if (canCompact) {
     if (task.compactingState === 'queued') {
-      compactBtn = `<button type="button" class="btn sm subtle" data-compact="${esc(task.dispatchId)}" data-caction="cancel">取消排队</button>`;
-    } else if (task.compactingState === 'running') {
-      compactBtn = `<button type="button" class="btn sm subtle" disabled>压缩中…</button>`;
+      compactBtn = `<button type="button" class="btn sm subtle" data-compact="${esc(task.dispatchId)}" data-caction="cancel" title="将在当前轮次完成后自动压缩上下文">取消排队</button>`;
+    } else if (isCompacting) {
+      compactBtn = `<button type="button" class="btn sm subtle compact-status-btn" disabled aria-label="正在压缩上下文">${renderCompactRing()}<span>压缩中…</span></button>`;
     } else {
       const act = task.status === 'running' && task.executor === 'codex' ? 'queue' : 'start';
       compactBtn = `<button type="button" class="btn sm subtle" data-compact="${esc(task.dispatchId)}" data-caction="${act}">${act === 'queue' ? '完成后压缩' : '压缩上下文'}</button>`;
     }
   }
 
-  return `<div class="ctx-inline">
+  return `<div class="ctx-inline${isCompacting ? ' is-compacting' : ''}"${isCompacting ? ' aria-busy="true"' : ''}>
     <div class="ctx-row">
       <span>上下文 <strong>${used > 0 ? `${fmtTokens(used)}${limit > 0 ? ` / ${fmtTokens(limit)}` : ''}${pct != null ? ` (${pct}%)` : ''}` : '待上报'}</strong>${cacheHit}${compactCount}</span>
       <span style="display:inline-flex;gap:5px">
@@ -1879,6 +1887,21 @@ function computeTaskProgress(task: DispatchRecord, nowMs = Date.now()): TaskProg
     state?.pendingQuestions?.some((q) => q.dispatchId === task.dispatchId && q.status === 'open'),
   );
 
+  // Compaction status always takes precedence so manual compaction of an idle/completed task is visible too.
+  if (task.compactingState === 'running') {
+    return {
+      mode: 'stage',
+      pct: 100,
+      displayPct: 100,
+      stageKey: 'compacting',
+      stageText: '正在压缩上下文…',
+      metricText: '压缩中…',
+      completedSteps: 0,
+      totalSteps: 0,
+      activeSteps: [],
+    };
+  }
+
   // Priority 1: Real Plan / Todo checklist reported by Codex (update_plan) or OpenCode (todowrite / checklist)
   if (activeSteps.length > 0) {
     const total = activeSteps.length;
@@ -1982,20 +2005,6 @@ function computeTaskProgress(task: DispatchRecord, nowMs = Date.now()): TaskProg
       stageKey: 'waiting',
       stageText: '等待你的审批 / 回复…',
       metricText: `等待确认 · ${pct}%`,
-      completedSteps: 0,
-      totalSteps: 0,
-      activeSteps: [],
-    };
-  }
-
-  if (task.compactingState === 'running') {
-    return {
-      mode: 'stage',
-      pct: 50,
-      displayPct: 50,
-      stageKey: 'compacting',
-      stageText: '正在压缩上下文…',
-      metricText: '压缩中 · 50%',
       completedSteps: 0,
       totalSteps: 0,
       activeSteps: [],
@@ -2152,22 +2161,38 @@ function renderPlanFoldInner(task: DispatchRecord, info: TaskProgressInfo): stri
   </details>`;
 }
 
+function paintCompactingUi(task: DispatchRecord): void {
+  if (activeTab === 'tasks' && renderedTaskId === task.dispatchId) {
+    patchLiveProgressDom(task);
+    const ctxHost = document.getElementById('live-ctx-host');
+    if (ctxHost) {
+      ctxHost.dataset.ctxSig = contextMeterSig(task);
+      ctxHost.innerHTML = renderContextMeter(task);
+    }
+  }
+  renderHeaderAndBar();
+  scheduleNextPoll();
+}
+
 function renderTaskProgress(task: DispatchRecord, nowMs = Date.now()): string {
   const info = computeTaskProgress(task, nowMs);
-  const showBar = task.status === 'running' || info.mode === 'plan';
+  const isCompacting = info.stageKey === 'compacting';
+  const isActive = task.status === 'running' || isCompacting || task.compactingState === 'queued';
+  const showBar = isActive || info.mode === 'plan';
   if (!showBar) return '';
-  const isRunning = task.status === 'running';
   const fillCls =
     info.stageKey === 'waiting'
       ? 'progress-fill waiting'
-      : isRunning
+      : isActive
         ? 'progress-fill running'
         : 'progress-fill completed';
-  const dotCls = `progress-stage-dot stage-${info.stageKey}${isRunning ? ' is-pulse' : ''}`;
-  return `<div class="progress-block">
+  const dotHtml = isCompacting
+    ? `<span class="compact-ring progress-compact-ring" id="live-progress-dot" aria-hidden="true">${COMPACT_RING_SVG}</span>`
+    : `<span class="progress-stage-dot stage-${info.stageKey}${isActive ? ' is-pulse' : ''}" id="live-progress-dot"></span>`;
+  return `<div class="progress-block"${isCompacting ? ' aria-busy="true"' : ''}>
     <div class="progress-head">
       <span class="progress-stage">
-        <span class="${dotCls}" id="live-progress-dot"></span>
+        ${dotHtml}
         <span class="progress-stage-text" id="live-progress-stage" title="${esc(info.stageText)}">${esc(info.stageText)}</span>
       </span>
       <span class="progress-metric" id="live-progress-metric">${esc(info.metricText)}</span>
@@ -2183,7 +2208,9 @@ function patchLiveProgressDom(task: DispatchRecord): void {
   const host = document.getElementById('live-progress-host');
   if (!host) return;
   const info = computeTaskProgress(task, Date.now());
-  const showBar = task.status === 'running' || info.mode === 'plan';
+  const isCompacting = info.stageKey === 'compacting';
+  const isActive = task.status === 'running' || isCompacting || task.compactingState === 'queued';
+  const showBar = isActive || info.mode === 'plan';
   if (!showBar) {
     if (host.innerHTML) host.innerHTML = '';
     return;
@@ -2198,19 +2225,25 @@ function patchLiveProgressDom(task: DispatchRecord): void {
     return;
   }
 
-  const isRunning = task.status === 'running';
   const nextFillCls =
     info.stageKey === 'waiting'
       ? 'progress-fill waiting'
-      : isRunning
+      : isActive
         ? 'progress-fill running'
         : 'progress-fill completed';
   if (fillEl.className !== nextFillCls) fillEl.className = nextFillCls;
   const nextW = `${info.pct}%`;
   if (fillEl.style.width !== nextW) fillEl.style.width = nextW;
 
-  const nextDotCls = `progress-stage-dot stage-${info.stageKey}${isRunning ? ' is-pulse' : ''}`;
+  const nextDotCls = isCompacting
+    ? 'compact-ring progress-compact-ring'
+    : `progress-stage-dot stage-${info.stageKey}${isActive ? ' is-pulse' : ''}`;
   if (dotEl.className !== nextDotCls) dotEl.className = nextDotCls;
+  if (isCompacting) {
+    if (!dotEl.firstElementChild) dotEl.innerHTML = COMPACT_RING_SVG;
+  } else if (dotEl.firstElementChild) {
+    dotEl.innerHTML = '';
+  }
 
   if (stageEl.textContent !== info.stageText) {
     stageEl.textContent = info.stageText;
@@ -2227,10 +2260,10 @@ function patchLiveProgressDom(task: DispatchRecord): void {
     if (planListEl && planSumEl) {
       const nextSum = `执行计划清单（${info.completedSteps}/${info.totalSteps}）`;
       if (planSumEl.textContent !== nextSum) planSumEl.textContent = nextSum;
-      const nextSig = planListSig(allSteps, isRunning);
+      const nextSig = planListSig(allSteps, isActive);
       if (planListEl.dataset.planSig !== nextSig) {
         planListEl.dataset.planSig = nextSig;
-        planListEl.innerHTML = renderPlanChecklistItems(allSteps, isRunning);
+        planListEl.innerHTML = renderPlanChecklistItems(allSteps, isActive);
       }
     } else {
       planHost.innerHTML = renderPlanFoldInner(task, info);
@@ -3302,9 +3335,12 @@ async function tickStream(): Promise<void> {
 function scheduleNextPoll(): void {
   if (pollTimer) clearTimeout(pollTimer);
   if (document.hidden) return;
-  const hasActive = Boolean(state?.tasks.some((t) => t.status === 'running' || t.status === 'pending'));
-  // When active, stream_task drives 160ms smooth streaming; full poll_state stays light at 2.5s
-  pollTimer = window.setTimeout(() => void pollNow(false), hasActive ? 2500 : 4500);
+  const tasks = state?.tasks || [];
+  const hasCompacting = tasks.some((t) => t.compactingState === 'running' || t.compactingState === 'queued');
+  const hasActive = tasks.some((t) => t.status === 'running' || t.status === 'pending');
+  // Compaction is driven by polling for idle tasks, so refresh faster while a ring/spinner is active.
+  const delay = hasCompacting ? 800 : hasActive ? 2500 : 4500;
+  pollTimer = window.setTimeout(() => void pollNow(false), delay);
 }
 
 async function pollNow(forceCapabilities = false): Promise<void> {
@@ -4047,11 +4083,22 @@ function wireEvents(): void {
     }
     const cmpBtn = target.closest<HTMLButtonElement>('[data-compact]');
     if (cmpBtn?.dataset.compact) {
+      const compactDid = cmpBtn.dataset.compact;
+      const compactAction = cmpBtn.dataset.caction || 'start';
+      const compactTask = state?.tasks.find((t) => t.dispatchId === compactDid);
+      if (compactTask) {
+        // Optimistically paint the circular progress ring immediately for both Codex and OpenCode.
+        compactTask.compactingState =
+          compactAction === 'cancel' ? 'idle' : compactAction === 'queue' ? 'queued' : 'running';
+        compactTask.compactingError = '';
+        if (state) state.fingerprint = '';
+        paintCompactingUi(compactTask);
+      }
       cmpBtn.disabled = true;
       try {
         const res = await callTool('compact_context', {
-          dispatch_id: cmpBtn.dataset.compact,
-          action: cmpBtn.dataset.caction || 'start',
+          dispatch_id: compactDid,
+          action: compactAction,
           conversation_id: pinnedConversationId || state?.conversationId || '',
           cwd: pinnedCwd || state?.activeCwd || '',
         });
