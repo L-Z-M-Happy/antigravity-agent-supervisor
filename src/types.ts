@@ -290,11 +290,27 @@ export interface DispatchRecord {
   external?: boolean;
 }
 
+export interface AntigravityConversationInfo {
+  conversationId: string;
+  title: string;
+  cwd: string;
+  antigravityStatus: 'running' | 'idle';
+  lastModifiedMs: number;
+  taskCount: number;
+  runningTaskCount: number;
+  codexCount: number;
+  opencodeCount: number;
+  isLatestActive?: boolean;
+}
+
 export interface SupervisorSnapshot {
   changed: boolean;
   fingerprint: string;
   serverTimeMs: number;
   conversationId: string;
+  conversationTitle?: string;
+  latestActiveConversationId?: string;
+  conversations?: AntigravityConversationInfo[];
   historyScope: 'current' | 'all';
   query: string;
   focusDispatchId?: string;

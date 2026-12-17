@@ -110,6 +110,14 @@ const html = `<!doctype html>
       </nav>
     </div>
     <div class="subbar-right">
+      <button type="button" class="conv-bind-btn" id="btn-conv-bind" aria-expanded="false" title="当前已登记的反重力对话（点击切换独立隔离视图）">
+        <span class="conv-bind-ico" aria-hidden="true">
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 9.5l3-3"/><path d="M9 5.5l1.2-1.2a2.5 2.5 0 0 1 3.5 3.5L12.5 9"/><path d="M7 10.5l-1.2 1.2a2.5 2.5 0 1 1-3.5-3.5L3.5 7"/></svg>
+        </span>
+        <span class="conv-bind-label" id="conv-bind-label">当前对话</span>
+        <span class="conv-bind-hint-dot" id="conv-bind-hint-dot" hidden title="有其他反重力对话处于活跃或运行状态"></span>
+        <svg class="chev" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></svg>
+      </button>
       <button type="button" class="quiet-pill" id="btn-workspace" title="点击切换 Git 工作区策略：智能 / Worktree / 原地">
         <span id="ws-val">智能工作区</span>
       </button>
@@ -121,6 +129,7 @@ const html = `<!doctype html>
         </svg>
       </button>
     </div>
+    <div class="conv-bind-popover" id="conv-bind-popover" hidden></div>
     <div class="turn-jump-popover" id="turn-jump-popover" hidden></div>
   </div>
 

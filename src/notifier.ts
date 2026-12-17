@@ -20,18 +20,26 @@ let listenReady = false;
 let activeQueuePromise: Promise<void> | null = null;
 let retryTimer: NodeJS.Timeout | null = null;
 
+function resolveAgentApiBin(): string {
+  const localBin = path.join(os.homedir(), '.gemini', 'antigravity', 'bin', 'agentapi');
+  if (fs.existsSync(localBin)) return localBin;
+  return 'agentapi';
+}
+
 function isConversationIdle(conversationId: string): boolean {
-  const summaryDbPath = path.join(os.homedir(), '.gemini', 'antigravity', 'conversation_summaries.db');
+  const summaryDbPath =
+    process.env.AGENT_SUPERVISOR_CONVERSATION_DB?.trim() ||
+    path.join(os.homedir(), '.gemini', 'antigravity', 'conversation_summaries.db');
   if (!fs.existsSync(summaryDbPath)) return true;
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(summaryDbPath, { readOnly: true });
     db.exec('PRAGMA busy_timeout = 2000;');
     const row = db
-      .prepare('SELECT status FROM conversation_summaries WHERE conversation_id = ?')
-      .get(conversationId) as { status?: string } | undefined;
+      .prepare('SELECT status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ?')
+      .get(conversationId) as { status?: string; not_fully_idle?: number } | undefined;
     if (!row || !row.status) return true;
-    return row.status === 'CASCADE_RUN_STATUS_IDLE';
+    return row.status === 'CASCADE_RUN_STATUS_IDLE' && !Number(row.not_fully_idle || 0);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     // If DB is locked by an active Antigravity write, assume busy instead of injecting mid-turn!
@@ -49,7 +57,7 @@ function isConversationIdle(conversationId: string): boolean {
 function sendViaAgentApi(conversationId: string, content: string): Promise<void> {
   return new Promise((resolve, reject) => {
     execFile(
-      'agentapi',
+      resolveAgentApiBin(),
       ['send-message', conversationId, content],
       { timeout: 60_000, maxBuffer: 4 * 1024 * 1024 },
       (err, stdout, stderr) => {

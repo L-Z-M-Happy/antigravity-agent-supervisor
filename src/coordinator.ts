@@ -3,6 +3,8 @@ import dgram from 'node:dgram';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import { CodexBridge, type ActiveCodexTurn } from './codex-bridge.js';
 import { OpenCodeBridge, type ActiveOpenCodeTurn } from './opencode-bridge.js';
 import { buildDispatchedPrompt } from './plan-utils.js';
@@ -16,6 +18,7 @@ import {
   removeWorktreeIfManaged,
 } from './workspace.js';
 import type {
+  AntigravityConversationInfo,
   ChatSettings,
   CodexApproval,
   CodexSandbox,
@@ -98,6 +101,32 @@ function isSameOrSubPath(targetPath: string, baseDir: string): boolean {
   return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
+function decodeWorkspaceUri(raw: string): string {
+  const s = (raw || '').trim();
+  if (!s) return '';
+  if (s.startsWith('file://')) {
+    try {
+      return path.resolve(fileURLToPath(s));
+    } catch {
+      try {
+        return path.resolve(decodeURIComponent(s.replace(/^file:\/\//, '')));
+      } catch {
+        return '';
+      }
+    }
+  }
+  return path.resolve(s);
+}
+
+interface RawAntigravityConv {
+  conversationId: string;
+  title: string;
+  cwd: string;
+  antigravityStatus: 'running' | 'idle';
+  lastModifiedMs: number;
+  lastUserInputMs: number;
+}
+
 export class SupervisorCoordinator {
   readonly store: SupervisorStore;
   readonly codex: CodexBridge;
@@ -136,7 +165,12 @@ export class SupervisorCoordinator {
     }
   }
 
-  private readActiveHookContext(): { conversationId: string; cwd: string; workspacePaths: string[] } | null {
+  private readActiveHookContext(): {
+    conversationId: string;
+    cwd: string;
+    workspacePaths: string[];
+    byCwd: Record<string, { conversationId: string; updatedMs: number }>;
+  } | null {
     try {
       const file = path.join(this.store.dataDir, 'active-context.json');
       if (!fs.existsSync(file)) return null;
@@ -144,22 +178,122 @@ export class SupervisorCoordinator {
         conversationId?: string;
         cwd?: string;
         workspacePaths?: string[];
+        byCwd?: Record<string, { conversationId?: string; updatedMs?: number }>;
       };
+      const byCwd: Record<string, { conversationId: string; updatedMs: number }> = {};
+      if (raw.byCwd && typeof raw.byCwd === 'object') {
+        for (const [k, v] of Object.entries(raw.byCwd)) {
+          if (k && v && typeof v.conversationId === 'string' && v.conversationId.trim()) {
+            byCwd[k] = { conversationId: v.conversationId.trim(), updatedMs: Number(v.updatedMs || 0) };
+          }
+        }
+      }
       return {
         conversationId: typeof raw.conversationId === 'string' ? raw.conversationId.trim() : '',
         cwd: typeof raw.cwd === 'string' ? raw.cwd.trim() : '',
         workspacePaths: Array.isArray(raw.workspacePaths) ? raw.workspacePaths.filter((x) => typeof x === 'string') : [],
+        byCwd,
       };
     } catch {
       return null;
     }
   }
 
-  resolveConversationId(requestedCid?: string): string {
+  private readAntigravityConversations(): Map<string, RawAntigravityConv> {
+    const out = new Map<string, RawAntigravityConv>();
+    const dbPath =
+      process.env.AGENT_SUPERVISOR_CONVERSATION_DB?.trim() ||
+      path.join(os.homedir(), '.gemini', 'antigravity', 'conversation_summaries.db');
+    if (!fs.existsSync(dbPath)) return out;
+    let db: DatabaseSync | null = null;
+    try {
+      db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+      db.exec('PRAGMA busy_timeout = 1500;');
+      const rows = db
+        .prepare(
+          `SELECT conversation_id, title, workspace_uris, status, last_modified_time, last_user_input_time
+           FROM conversation_summaries
+           WHERE (parent_conversation_id IS NULL OR parent_conversation_id = '')
+             AND (nesting_depth IS NULL OR nesting_depth = 0)
+             AND (killed IS NULL OR killed = 0)
+           ORDER BY last_modified_time DESC
+           LIMIT 40`,
+        )
+        .all() as Array<Record<string, unknown>>;
+      for (const r of rows) {
+        const cid = String(r.conversation_id || '').trim();
+        if (!cid) continue;
+        let cwd = '';
+        if (typeof r.workspace_uris === 'string' && r.workspace_uris.trim()) {
+          try {
+            const uris = JSON.parse(r.workspace_uris) as unknown;
+            if (Array.isArray(uris) && typeof uris[0] === 'string') {
+              cwd = decodeWorkspaceUri(uris[0]);
+            }
+          } catch {
+            // ignore malformed uri json
+          }
+        }
+        const modMs = typeof r.last_modified_time === 'string' ? Date.parse(r.last_modified_time) : 0;
+        const inpMs = typeof r.last_user_input_time === 'string' ? Date.parse(r.last_user_input_time) : 0;
+        out.set(cid, {
+          conversationId: cid,
+          title: String(r.title || '').trim() || `对话 ${cid.slice(0, 8)}`,
+          cwd,
+          antigravityStatus: String(r.status || '') === 'CASCADE_RUN_STATUS_RUNNING' ? 'running' : 'idle',
+          lastModifiedMs: Number.isFinite(modMs) && modMs > 0 ? modMs : 0,
+          lastUserInputMs: Number.isFinite(inpMs) && inpMs > 0 ? inpMs : 0,
+        });
+      }
+    } catch {
+      // ignore read errors
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore
+      }
+    }
+    return out;
+  }
+
+  resolveConversationId(requestedCid?: string, requestedCwd?: string): string {
     const cleaned = (requestedCid || '').trim();
     if (cleaned && cleaned !== '_global') return cleaned;
+
     const hookCtx = this.readActiveHookContext();
+    const targetDir =
+      (requestedCwd && requestedCwd.trim() && fs.existsSync(requestedCwd.trim()) ? path.resolve(requestedCwd.trim()) : '') ||
+      this.workspaceRoots.find((r) => Boolean(r) && fs.existsSync(r)) ||
+      '';
+
+    if (targetDir) {
+      // Prefer the conversation explicitly active in this workspace directory
+      if (hookCtx?.byCwd) {
+        let bestCid = '';
+        let bestMs = -1;
+        for (const [dir, info] of Object.entries(hookCtx.byCwd)) {
+          if ((isSameOrSubPath(dir, targetDir) || isSameOrSubPath(targetDir, dir)) && info.updatedMs > bestMs) {
+            bestCid = info.conversationId;
+            bestMs = info.updatedMs;
+          }
+        }
+        if (bestCid) return bestCid;
+      }
+      if (hookCtx?.conversationId && hookCtx.cwd && (isSameOrSubPath(hookCtx.cwd, targetDir) || isSameOrSubPath(targetDir, hookCtx.cwd))) {
+        return hookCtx.conversationId;
+      }
+      const agConvs = this.readAntigravityConversations();
+      for (const conv of agConvs.values()) {
+        if (conv.cwd && (isSameOrSubPath(conv.cwd, targetDir) || isSameOrSubPath(targetDir, conv.cwd))) {
+          return conv.conversationId;
+        }
+      }
+    }
+
     if (hookCtx?.conversationId) return hookCtx.conversationId;
+    const firstConv = this.readAntigravityConversations().values().next().value as RawAntigravityConv | undefined;
+    if (firstConv?.conversationId) return firstConv.conversationId;
     return '_global';
   }
 
@@ -170,28 +304,101 @@ export class SupervisorCoordinator {
   }
 
   resolveActiveCwd(conversationId: string, requestedCwd?: string): string {
-    const cid = this.resolveConversationId(conversationId);
+    const cid = this.resolveConversationId(conversationId, requestedCwd);
     if (requestedCwd && requestedCwd.trim() && fs.existsSync(requestedCwd.trim())) {
       const resolved = path.resolve(requestedCwd.trim());
       this.rememberCwd(cid, resolved);
       return resolved;
     }
     const hookCtx = this.readActiveHookContext();
-    if (hookCtx && (!hookCtx.conversationId || hookCtx.conversationId === cid || cid === '_global')) {
+    if (hookCtx && ((cid !== '_global' && hookCtx.conversationId === cid) || (cid === '_global' && !hookCtx.conversationId))) {
       const hookDir = hookCtx.cwd || hookCtx.workspacePaths[0] || '';
       if (hookDir && fs.existsSync(hookDir)) return path.resolve(hookDir);
+    }
+    if (cid !== '_global') {
+      const agConv = this.readAntigravityConversations().get(cid);
+      if (agConv?.cwd && fs.existsSync(agConv.cwd)) return agConv.cwd;
+      const remembered = this.lastCwdByConv.get(cid);
+      if (remembered && fs.existsSync(remembered)) return remembered;
+      const recent = this.store.listDispatches({ conversationId: cid, limit: 5 });
+      for (const r of recent) {
+        if (r.sourceCwd && fs.existsSync(r.sourceCwd)) return r.sourceCwd;
+        if (r.workdir && fs.existsSync(r.workdir)) return r.workdir;
+      }
     }
     for (const root of this.workspaceRoots) {
       if (root && fs.existsSync(root)) return root;
     }
-    const remembered = this.lastCwdByConv.get(cid);
-    if (remembered && fs.existsSync(remembered)) return remembered;
-    const recent = this.store.listDispatches({ conversationId: cid, limit: 5 });
-    for (const r of recent) {
-      if (r.sourceCwd && fs.existsSync(r.sourceCwd)) return r.sourceCwd;
-      if (r.workdir && fs.existsSync(r.workdir)) return r.workdir;
-    }
+    const fallbackRemembered = this.lastCwdByConv.get(cid);
+    if (fallbackRemembered && fs.existsSync(fallbackRemembered)) return fallbackRemembered;
     return process.cwd();
+  }
+
+  private listRegisteredConversations(
+    agConvs: Map<string, RawAntigravityConv>,
+    latestActiveCid: string,
+  ): AntigravityConversationInfo[] {
+    const allDispatches = this.store
+      .listDispatches({ limit: 500 })
+      .map((t) => this.liveTasks.get(t.dispatchId) || t)
+      .filter((t) => Boolean(t.conversationId) && t.conversationId !== '_global');
+
+    const byConv = new Map<string, DispatchRecord[]>();
+    for (const d of allDispatches) {
+      const arr = byConv.get(d.conversationId) || [];
+      arr.push(d);
+      byConv.set(d.conversationId, arr);
+    }
+
+    const ids = new Set<string>([...agConvs.keys(), ...byConv.keys()]);
+    const list: AntigravityConversationInfo[] = [];
+
+    for (const cid of ids) {
+      const meta = agConvs.get(cid);
+      const rawTasks = byConv.get(cid) || [];
+      const convCwd =
+        meta?.cwd ||
+        rawTasks.find((t) => t.sourceCwd)?.sourceCwd ||
+        rawTasks.find((t) => t.workdir)?.workdir ||
+        '';
+      const scopedTasks = convCwd
+        ? rawTasks.filter((t) => this.matchesConversationAndDir(t, cid, convCwd))
+        : rawTasks;
+
+      const cxSessions = new Set<string>();
+      const ocSessions = new Set<string>();
+      let pendingCount = 0;
+      let runningTaskCount = 0;
+      let newestTaskMs = 0;
+      for (const t of scopedTasks) {
+        if (t.status === 'running') runningTaskCount += 1;
+        if (t.updatedMs > newestTaskMs) newestTaskMs = t.updatedMs;
+        const key = t.nativeSessionId ? `${t.executor}:${t.nativeSessionId}` : t.dispatchId;
+        if (t.executor === 'codex') cxSessions.add(key);
+        else if (t.executor === 'opencode') ocSessions.add(key);
+        else pendingCount += 1;
+      }
+
+      list.push({
+        conversationId: cid,
+        title: meta?.title || rawTasks[0]?.title || `对话 ${cid.slice(0, 8)}`,
+        cwd: convCwd,
+        antigravityStatus: meta?.antigravityStatus || 'idle',
+        lastModifiedMs: Math.max(meta?.lastModifiedMs || 0, newestTaskMs),
+        taskCount: cxSessions.size + ocSessions.size + pendingCount,
+        runningTaskCount,
+        codexCount: cxSessions.size,
+        opencodeCount: ocSessions.size,
+        isLatestActive: cid === latestActiveCid,
+      });
+    }
+
+    return list
+      .sort((a, b) => {
+        if (a.runningTaskCount !== b.runningTaskCount) return b.runningTaskCount - a.runningTaskCount;
+        return b.lastModifiedMs - a.lastModifiedMs;
+      })
+      .slice(0, 25);
   }
 
   private matchesConversationAndDir(rec: DispatchRecord, conversationId: string, activeCwd: string): boolean {
@@ -238,7 +445,7 @@ export class SupervisorCoordinator {
   }
 
   async submitDispatch(input: SubmitDispatchInput): Promise<DispatchReceipt> {
-    const conversationId = this.resolveConversationId(input.conversationId);
+    const conversationId = this.resolveConversationId(input.conversationId, input.cwd);
     const dispatchId = (input.dispatchId || `task-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`).trim();
     if (!input.prompt?.trim()) throw new Error('派单 prompt 不能为空。');
 
@@ -537,7 +744,11 @@ export class SupervisorCoordinator {
       };
     }
 
-    const conversationId = this.resolveConversationId(opts.conversationId || parent.conversationId);
+    // Always keep a continued multi-turn session strictly bound to its originating Antigravity conversation
+    const conversationId =
+      parent.conversationId && parent.conversationId !== '_global'
+        ? parent.conversationId
+        : this.resolveConversationId(opts.conversationId);
     const settings = this.store.getChatSettings(conversationId);
     const sourceCwd = parent.sourceCwd || this.resolveActiveCwd(conversationId);
     let workdir = parent.workdir || sourceCwd;
@@ -1016,7 +1227,7 @@ export class SupervisorCoordinator {
     if (!rec) return { ok: false, deletedNative: false, message: '未找到该任务记录' };
 
     if (scope && (scope.conversationId !== undefined || scope.cwd !== undefined)) {
-      const scopedCid = this.resolveConversationId(scope.conversationId);
+      const scopedCid = this.resolveConversationId(scope.conversationId, scope.cwd);
       const scopedCwd = this.resolveActiveCwd(scopedCid, scope.cwd);
       if (!this.matchesConversationAndDir(rec, scopedCid, scopedCwd)) {
         return {
@@ -1098,7 +1309,7 @@ export class SupervisorCoordinator {
     skippedRunning: number;
     message: string;
   }> {
-    const conversationId = this.resolveConversationId(opts.conversationId);
+    const conversationId = this.resolveConversationId(opts.conversationId, opts.cwd);
     const activeCwd = this.resolveActiveCwd(conversationId, opts.cwd);
     const targetExec: Executor | 'all' = opts.executor || 'all';
     const deleteNative = opts.deleteNative !== false;
@@ -1205,10 +1416,21 @@ export class SupervisorCoordinator {
     lastFingerprint?: string;
     refreshCapabilities?: boolean;
   }): Promise<SupervisorSnapshot> {
-    const conversationId = this.resolveConversationId(opts.conversationId);
+    const conversationId = this.resolveConversationId(opts.conversationId, opts.cwd);
     const historyScope: 'current' = 'current';
     const query = (opts.query || '').trim().slice(0, 160);
     const activeCwd = this.resolveActiveCwd(conversationId, opts.cwd);
+    const agConvs = this.readAntigravityConversations();
+    const hookCtx = this.readActiveHookContext();
+    const latestActiveConversationId =
+      hookCtx?.conversationId ||
+      (agConvs.values().next().value as RawAntigravityConv | undefined)?.conversationId ||
+      conversationId;
+    const conversations = this.listRegisteredConversations(agConvs, latestActiveConversationId);
+    const conversationTitle =
+      agConvs.get(conversationId)?.title ||
+      conversations.find((c) => c.conversationId === conversationId)?.title ||
+      (conversationId === '_global' ? '未绑定对话' : `对话 ${conversationId.slice(0, 8)}`);
 
     const [cxInfo, ocInfo] = await Promise.all([
       this.codex.inspect(activeCwd, Boolean(opts.refreshCapabilities)),
@@ -1255,6 +1477,8 @@ export class SupervisorCoordinator {
       oc: [ocInfo.fetchedAtMs, ocInfo.quota?.updatedMs, ocInfo.models.length, ocInfo.stats7d?.steps],
       st: settings.updatedMs,
       na: notifierActive,
+      la: latestActiveConversationId,
+      cs: conversations.slice(0, 12).map((c) => [c.conversationId, c.taskCount, c.runningTaskCount, c.antigravityStatus]),
     });
     const fingerprint = crypto.createHash('sha256').update(fpSource).digest('hex').slice(0, 24);
 
@@ -1264,6 +1488,9 @@ export class SupervisorCoordinator {
         fingerprint,
         serverTimeMs: Date.now(),
         conversationId,
+        conversationTitle,
+        latestActiveConversationId,
+        conversations,
         historyScope,
         query,
         focusDispatchId: opts.focusDispatchId,
@@ -1290,6 +1517,9 @@ export class SupervisorCoordinator {
       fingerprint,
       serverTimeMs: Date.now(),
       conversationId,
+      conversationTitle,
+      latestActiveConversationId,
+      conversations,
       historyScope,
       query,
       focusDispatchId: opts.focusDispatchId,

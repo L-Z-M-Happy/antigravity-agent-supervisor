@@ -114,6 +114,8 @@ const userClosedPlanKeys = new Set<string>();
 const selectedExtTurnById = new Map<string, number>();
 let turnJumpOpen = false;
 let lastTurnJumpHtml = '';
+let convBindOpen = false;
+let lastConvBindHtml = '';
 let taskPickerOpen = false;
 let sidebarCollapsed = false;
 let renderedTaskId = '';
@@ -593,7 +595,7 @@ function applySettingsOptimistic(
   if (toastMsg) showToast(toastMsg);
 
   const payload: Record<string, unknown> = {
-    conversation_id: state.conversationId || '',
+    conversation_id: pinnedConversationId || state.conversationId || '',
     scope,
   };
   if (patch.executor !== undefined) payload.executor = patch.executor;
@@ -717,7 +719,100 @@ function renderHeaderAndBar(): void {
   } else {
     $('#badge-diff').textContent = '0';
   }
+  renderConvBindControl();
   renderTurnJumpButtonAndPopover();
+}
+
+function closeConvBind(): void {
+  if (!convBindOpen) return;
+  convBindOpen = false;
+  const pop = document.getElementById('conv-bind-popover');
+  const btn = document.getElementById('btn-conv-bind');
+  if (pop) pop.hidden = true;
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+
+function renderConvBindControl(): void {
+  const btn = document.getElementById('btn-conv-bind');
+  const lbl = document.getElementById('conv-bind-label');
+  const dot = document.getElementById('conv-bind-hint-dot');
+  const pop = document.getElementById('conv-bind-popover');
+  if (!btn || !lbl || !dot || !pop || !state) return;
+
+  const curCid = state.conversationId || '';
+  const curTitle = state.conversationTitle || (state.activeCwd ? state.activeCwd.split('/').filter(Boolean).pop() || '当前对话' : '当前对话');
+  const shortDir = state.activeCwd ? state.activeCwd.split('/').filter(Boolean).slice(-2).join('/') : '';
+  lbl.textContent = curTitle;
+  btn.title = `当前已登记反重力对话：${curTitle}${shortDir ? `\n工作目录：${state.activeCwd}` : ''}\n点击可切换查看其他反重力对话（各对话严格隔离）`;
+  btn.setAttribute('aria-expanded', String(convBindOpen));
+
+  const convs = state.conversations || [];
+  const otherHasActivity = convs.some(
+    (c) => c.conversationId !== curCid && (c.runningTaskCount > 0 || c.conversationId === state?.latestActiveConversationId),
+  );
+  dot.hidden = !otherHasActivity;
+
+  if (!convBindOpen) {
+    pop.hidden = true;
+    return;
+  }
+
+  const nextHtml = `<div class="conv-bind-head">
+      <span>已登记反重力对话 · 独立隔离</span>
+      <span>${convs.length} 个对话</span>
+    </div>
+    ${
+      convs.length
+        ? convs
+            .map((c) => {
+              const isAct = c.conversationId === curCid;
+              const dirShort = c.cwd ? c.cwd.split('/').filter(Boolean).slice(-2).join('/') : '';
+              const statusDot = c.runningTaskCount > 0 ? 'pulse' : c.taskCount > 0 ? 'ok' : '';
+              return `<button type="button" class="conv-bind-item ${isAct ? 'active' : ''}" data-bind-conv="${esc(c.conversationId)}" data-bind-cwd="${esc(c.cwd || '')}">
+                <span class="dot ${statusDot}"></span>
+                <div class="conv-bind-item-body">
+                  <div class="conv-bind-item-title" title="${esc(c.title)}">${esc(c.title)}</div>
+                  <div class="conv-bind-item-meta">
+                    ${dirShort ? `<span class="conv-bind-dir" title="${esc(c.cwd)}">${esc(dirShort)}</span>` : ''}
+                    ${c.runningTaskCount > 0 ? `<span class="conv-bind-tag run">${c.runningTaskCount} 运行中</span>` : ''}
+                    ${c.taskCount > 0 ? `<span class="conv-bind-tag">${c.taskCount} 会话</span>` : '<span class="conv-bind-tag">暂无任务</span>'}
+                    ${c.isLatestActive && !isAct ? '<span class="conv-bind-tag live">刚活跃</span>' : ''}
+                  </div>
+                </div>
+                ${isAct ? '<span class="task-picker-check">✓</span>' : ''}
+              </button>`;
+            })
+            .join('')
+        : `<div style="padding:12px;text-align:center;font-size:12px;color:var(--ink-3)">暂无其他反重力对话记录</div>`
+    }`;
+
+  pop.hidden = false;
+  if (nextHtml !== lastConvBindHtml) {
+    pop.innerHTML = nextHtml;
+    lastConvBindHtml = nextHtml;
+  }
+}
+
+function switchBoundConversation(targetCid: string, targetCwd: string): void {
+  if (!targetCid) return;
+  closeConvBind();
+  closeTurnJump();
+  closeTaskPicker();
+  closePopover();
+  pinnedConversationId = targetCid;
+  pinnedCwd = targetCwd || '';
+  selectedByExecutor = { codex: '', opencode: '' };
+  workspaceDiffs = [];
+  renderedTaskId = '';
+  renderedTaskStatus = '';
+  renderedQuestionSig = '';
+  renderedHeroSig = '';
+  sessionHistoryCache.clear();
+  searchQuery = '';
+  const searchEl = document.querySelector<HTMLInputElement>('#side-search');
+  if (searchEl) searchEl.value = '';
+  if (state) state.fingerprint = '';
+  void pollNow(false);
 }
 
 function paintEffortSlider(animatePop = false): void {
@@ -875,6 +970,7 @@ function togglePopover(kind: PopoverKind): void {
   const next: PopoverKind = openPopover === kind ? 'none' : kind;
   if (next !== 'none') {
     closeTurnJump();
+    closeConvBind();
     closeTaskPicker();
   }
   openPopover = next;
@@ -2350,6 +2446,7 @@ function renderSessionsModal(): void {
   );
   const cwdFull = state.activeCwd || '';
   const cwdShort = cwdFull ? cwdFull.split('/').filter(Boolean).pop() || cwdFull : '当前目录';
+  const convTitle = state.conversationTitle || '当前反重力对话';
 
   const clearBtn = (key: string, label: string, targetExec: string) => {
     const armed = armedClearKey === key;
@@ -2357,6 +2454,10 @@ function renderSessionsModal(): void {
   };
 
   body.innerHTML = `
+    <div class="sess-bound-banner">
+      <strong title="${esc(convTitle)}">已登记对话：${esc(convTitle)}</strong>
+      ${cwdFull ? `<code title="${esc(cwdFull)}">${esc(cwdShort)}</code>` : ''}
+    </div>
     <div class="sess-stats">
       <span class="badge blue">当前会话 ${groupedAll.length}</span>
       <span class="badge">Codex ${groupedCx.length}</span>
@@ -2458,9 +2559,18 @@ function renderAll(allowInPlace = false): void {
 
 function applySnapshot(incoming: SupervisorSnapshot): void {
   if (!incoming || typeof incoming !== 'object') return;
+  // Lock this panel instance to its first resolved Antigravity conversation so background hooks in other tabs never hijack it!
+  if (!pinnedConversationId && incoming.conversationId && incoming.conversationId !== '_global') {
+    pinnedConversationId = incoming.conversationId;
+    if (!pinnedCwd && incoming.activeCwd) pinnedCwd = incoming.activeCwd;
+  }
   if (!incoming.changed && state) {
     state.fingerprint = incoming.fingerprint;
     state.serverTimeMs = incoming.serverTimeMs;
+    if (incoming.conversations) state.conversations = incoming.conversations;
+    if (incoming.latestActiveConversationId) state.latestActiveConversationId = incoming.latestActiveConversationId;
+    if (incoming.conversationTitle) state.conversationTitle = incoming.conversationTitle;
+    renderConvBindControl();
     syncStreamLoop();
     return;
   }
@@ -2473,6 +2583,7 @@ function applySnapshot(incoming: SupervisorSnapshot): void {
   if (contextChanged) {
     closeTaskPicker();
     closeTurnJump();
+    closeConvBind();
     armedClearKey = '';
     sessionFeedback = null;
     workspaceDiffs = [];
@@ -2765,12 +2876,26 @@ function wireEvents(): void {
     toggleBtn.title = sidebarCollapsed ? '展开左侧会话历史栏' : '收起左侧会话历史栏';
   });
 
+  // Top-bar Antigravity conversation binding switcher
+  $('#btn-conv-bind').addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const next = !convBindOpen;
+    if (next) {
+      closePopover();
+      closeTurnJump();
+      closeTaskPicker();
+    }
+    convBindOpen = next;
+    renderConvBindControl();
+  });
+
   // Top-bar conversation history jump popover toggle
   $('#btn-turn-jump').addEventListener('click', (ev) => {
     ev.stopPropagation();
     const next = !turnJumpOpen;
     if (next) {
       closePopover();
+      closeConvBind();
       closeTaskPicker();
     }
     turnJumpOpen = next;
@@ -2792,6 +2917,7 @@ function wireEvents(): void {
     if (dlg.open) return;
     closePopover();
     closeTurnJump();
+    closeConvBind();
     closeTaskPicker();
     armedClearKey = '';
     sessionFeedback = null;
@@ -2930,6 +3056,7 @@ function wireEvents(): void {
     if (ev.key === 'Escape') {
       closePopover();
       closeTurnJump();
+      closeConvBind();
       if (taskPickerOpen) {
         taskPickerOpen = false;
         const menu = document.getElementById('task-picker-menu');
@@ -2949,12 +3076,22 @@ function wireEvents(): void {
     if (turnJumpOpen && !target.closest('#turn-jump-popover') && !target.closest('#btn-turn-jump')) {
       closeTurnJump();
     }
+    if (convBindOpen && !target.closest('#conv-bind-popover') && !target.closest('#btn-conv-bind')) {
+      closeConvBind();
+    }
     if (taskPickerOpen && !target.closest('#task-picker')) {
       taskPickerOpen = false;
       const menu = document.getElementById('task-picker-menu');
       const btn = document.getElementById('btn-task-picker');
       if (menu) menu.hidden = true;
       if (btn) btn.setAttribute('aria-expanded', 'false');
+    }
+
+    // Switch bound Antigravity conversation
+    const bindConvBtn = target.closest<HTMLButtonElement>('[data-bind-conv]');
+    if (bindConvBtn?.dataset.bindConv) {
+      switchBoundConversation(bindConvBtn.dataset.bindConv, bindConvBtn.dataset.bindCwd || '');
+      return;
     }
 
     // Custom dark session dropdown toggle & pick
@@ -2964,6 +3101,7 @@ function wireEvents(): void {
       if (next) {
         closePopover();
         closeTurnJump();
+        closeConvBind();
       }
       taskPickerOpen = next;
       const menu = document.getElementById('task-picker-menu');
@@ -3135,8 +3273,8 @@ function wireEvents(): void {
           dispatch_id: targetId,
           cleanup_worktree: true,
           delete_native: sessionDeleteNative,
-          conversation_id: state?.conversationId || '',
-          cwd: state?.activeCwd || '',
+          conversation_id: pinnedConversationId || state?.conversationId || '',
+          cwd: pinnedCwd || state?.activeCwd || '',
         });
         const succeeded = Boolean(res.ok && res.data?.ok !== false);
         if (succeeded) {
@@ -3197,8 +3335,8 @@ function wireEvents(): void {
           executor: targetExec,
           delete_native: sessionDeleteNative,
           cleanup_worktrees: true,
-          conversation_id: state?.conversationId || '',
-          cwd: state?.activeCwd || '',
+          conversation_id: pinnedConversationId || state?.conversationId || '',
+          cwd: pinnedCwd || state?.activeCwd || '',
         });
         if (res.ok) {
           if (state) {
@@ -3562,10 +3700,12 @@ function wireEvents(): void {
       const liveAgent = exec === 'opencode' ? st?.opencodeAgent || undefined : undefined;
 
       let res;
+      const boundCid = pinnedConversationId || state?.conversationId || '';
+      const boundCwd = pinnedCwd || state?.activeCwd || '';
       if (composerMode === 'auto' && task && task.status === 'running') {
         res = await callTool<{ childDispatchId?: string }>('steer_task', {
           dispatch_id: task.dispatchId,
-          conversation_id: state?.conversationId || '',
+          conversation_id: boundCid,
           message: text,
           delivery_mode: task.executor === 'opencode' ? steerDelivery : 'steer',
           fallback: 'continue',
@@ -3575,7 +3715,7 @@ function wireEvents(): void {
       } else if (composerMode === 'auto' && task && task.nativeSessionId && task.status !== 'pending') {
         res = await callTool<{ receipt?: { dispatchId?: string } }>('continue_task', {
           parent_dispatch_id: task.dispatchId,
-          conversation_id: state?.conversationId || '',
+          conversation_id: boundCid,
           reply: text,
           model: liveModel,
           effort: liveEffort,
@@ -3586,9 +3726,9 @@ function wireEvents(): void {
         if (res.ok && res.data?.receipt?.dispatchId) setSelectedId(res.data.receipt.dispatchId, exec);
       } else {
         res = await callTool<{ receipt?: { dispatchId?: string } }>('open_supervisor', {
-          conversation_id: state?.conversationId || '',
+          conversation_id: boundCid,
           prompt: text,
-          cwd: state?.activeCwd || '',
+          cwd: boundCwd,
           executor: exec,
           mode: composerMode === 'readonly' ? 'read-only' : 'write',
           model: liveModel,
@@ -3668,6 +3808,12 @@ async function boot(): Promise<void> {
   app.ontoolinput = (ev) => {
     const args = (ev as unknown as { arguments?: { conversation_id?: string; cwd?: string } })?.arguments;
     if (args?.conversation_id && args.conversation_id !== '_global') {
+      if (pinnedConversationId && pinnedConversationId !== args.conversation_id) {
+        selectedByExecutor = { codex: '', opencode: '' };
+        workspaceDiffs = [];
+        renderedTaskId = '';
+        renderedHeroSig = '';
+      }
       pinnedConversationId = args.conversation_id;
     }
     if (args?.cwd) {

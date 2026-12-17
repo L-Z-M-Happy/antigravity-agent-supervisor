@@ -613,16 +613,21 @@ var shuttingDown = false;
 var listenReady = false;
 var activeQueuePromise = null;
 var retryTimer = null;
+function resolveAgentApiBin() {
+  const localBin = path2.join(os2.homedir(), ".gemini", "antigravity", "bin", "agentapi");
+  if (fs2.existsSync(localBin)) return localBin;
+  return "agentapi";
+}
 function isConversationIdle(conversationId) {
-  const summaryDbPath = path2.join(os2.homedir(), ".gemini", "antigravity", "conversation_summaries.db");
+  const summaryDbPath = process.env.AGENT_SUPERVISOR_CONVERSATION_DB?.trim() || path2.join(os2.homedir(), ".gemini", "antigravity", "conversation_summaries.db");
   if (!fs2.existsSync(summaryDbPath)) return true;
   let db = null;
   try {
     db = new DatabaseSync2(summaryDbPath, { readOnly: true });
     db.exec("PRAGMA busy_timeout = 2000;");
-    const row = db.prepare("SELECT status FROM conversation_summaries WHERE conversation_id = ?").get(conversationId);
+    const row = db.prepare("SELECT status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ?").get(conversationId);
     if (!row || !row.status) return true;
-    return row.status === "CASCADE_RUN_STATUS_IDLE";
+    return row.status === "CASCADE_RUN_STATUS_IDLE" && !Number(row.not_fully_idle || 0);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (/BUSY|LOCKED/i.test(msg)) return false;
@@ -637,7 +642,7 @@ function isConversationIdle(conversationId) {
 function sendViaAgentApi(conversationId, content) {
   return new Promise((resolve, reject) => {
     execFile(
-      "agentapi",
+      resolveAgentApiBin(),
       ["send-message", conversationId, content],
       { timeout: 6e4, maxBuffer: 4 * 1024 * 1024 },
       (err, stdout, stderr) => {

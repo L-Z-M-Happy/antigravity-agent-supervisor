@@ -7254,7 +7254,7 @@ var require_dist = __commonJS({
 // src/server.ts
 import fs6 from "node:fs";
 import path6 from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // node_modules/zod/v3/helpers/util.js
 var util;
@@ -36666,6 +36666,8 @@ import dgram from "node:dgram";
 import fs5 from "node:fs";
 import os5 from "node:os";
 import path5 from "node:path";
+import { DatabaseSync as DatabaseSync4 } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 
 // src/codex-bridge.ts
 import fs2 from "node:fs";
@@ -41156,6 +41158,22 @@ function isSameOrSubPath(targetPath, baseDir) {
   const rel = path5.relative(base, target);
   return Boolean(rel && !rel.startsWith("..") && !path5.isAbsolute(rel));
 }
+function decodeWorkspaceUri(raw) {
+  const s = (raw || "").trim();
+  if (!s) return "";
+  if (s.startsWith("file://")) {
+    try {
+      return path5.resolve(fileURLToPath(s));
+    } catch {
+      try {
+        return path5.resolve(decodeURIComponent(s.replace(/^file:\/\//, "")));
+      } catch {
+        return "";
+      }
+    }
+  }
+  return path5.resolve(s);
+}
 var SupervisorCoordinator = class {
   store;
   codex;
@@ -41194,20 +41212,104 @@ var SupervisorCoordinator = class {
       const file2 = path5.join(this.store.dataDir, "active-context.json");
       if (!fs5.existsSync(file2)) return null;
       const raw = JSON.parse(fs5.readFileSync(file2, "utf8"));
+      const byCwd = {};
+      if (raw.byCwd && typeof raw.byCwd === "object") {
+        for (const [k, v] of Object.entries(raw.byCwd)) {
+          if (k && v && typeof v.conversationId === "string" && v.conversationId.trim()) {
+            byCwd[k] = { conversationId: v.conversationId.trim(), updatedMs: Number(v.updatedMs || 0) };
+          }
+        }
+      }
       return {
         conversationId: typeof raw.conversationId === "string" ? raw.conversationId.trim() : "",
         cwd: typeof raw.cwd === "string" ? raw.cwd.trim() : "",
-        workspacePaths: Array.isArray(raw.workspacePaths) ? raw.workspacePaths.filter((x) => typeof x === "string") : []
+        workspacePaths: Array.isArray(raw.workspacePaths) ? raw.workspacePaths.filter((x) => typeof x === "string") : [],
+        byCwd
       };
     } catch {
       return null;
     }
   }
-  resolveConversationId(requestedCid) {
+  readAntigravityConversations() {
+    const out = /* @__PURE__ */ new Map();
+    const dbPath = process.env.AGENT_SUPERVISOR_CONVERSATION_DB?.trim() || path5.join(os5.homedir(), ".gemini", "antigravity", "conversation_summaries.db");
+    if (!fs5.existsSync(dbPath)) return out;
+    let db = null;
+    try {
+      db = new DatabaseSync4(dbPath, { open: true, readOnly: true });
+      db.exec("PRAGMA busy_timeout = 1500;");
+      const rows = db.prepare(
+        `SELECT conversation_id, title, workspace_uris, status, last_modified_time, last_user_input_time
+           FROM conversation_summaries
+           WHERE (parent_conversation_id IS NULL OR parent_conversation_id = '')
+             AND (nesting_depth IS NULL OR nesting_depth = 0)
+             AND (killed IS NULL OR killed = 0)
+           ORDER BY last_modified_time DESC
+           LIMIT 40`
+      ).all();
+      for (const r of rows) {
+        const cid = String(r.conversation_id || "").trim();
+        if (!cid) continue;
+        let cwd = "";
+        if (typeof r.workspace_uris === "string" && r.workspace_uris.trim()) {
+          try {
+            const uris = JSON.parse(r.workspace_uris);
+            if (Array.isArray(uris) && typeof uris[0] === "string") {
+              cwd = decodeWorkspaceUri(uris[0]);
+            }
+          } catch {
+          }
+        }
+        const modMs = typeof r.last_modified_time === "string" ? Date.parse(r.last_modified_time) : 0;
+        const inpMs = typeof r.last_user_input_time === "string" ? Date.parse(r.last_user_input_time) : 0;
+        out.set(cid, {
+          conversationId: cid,
+          title: String(r.title || "").trim() || `\u5BF9\u8BDD ${cid.slice(0, 8)}`,
+          cwd,
+          antigravityStatus: String(r.status || "") === "CASCADE_RUN_STATUS_RUNNING" ? "running" : "idle",
+          lastModifiedMs: Number.isFinite(modMs) && modMs > 0 ? modMs : 0,
+          lastUserInputMs: Number.isFinite(inpMs) && inpMs > 0 ? inpMs : 0
+        });
+      }
+    } catch {
+    } finally {
+      try {
+        db?.close();
+      } catch {
+      }
+    }
+    return out;
+  }
+  resolveConversationId(requestedCid, requestedCwd) {
     const cleaned = (requestedCid || "").trim();
     if (cleaned && cleaned !== "_global") return cleaned;
     const hookCtx = this.readActiveHookContext();
+    const targetDir = (requestedCwd && requestedCwd.trim() && fs5.existsSync(requestedCwd.trim()) ? path5.resolve(requestedCwd.trim()) : "") || this.workspaceRoots.find((r) => Boolean(r) && fs5.existsSync(r)) || "";
+    if (targetDir) {
+      if (hookCtx?.byCwd) {
+        let bestCid = "";
+        let bestMs = -1;
+        for (const [dir, info] of Object.entries(hookCtx.byCwd)) {
+          if ((isSameOrSubPath(dir, targetDir) || isSameOrSubPath(targetDir, dir)) && info.updatedMs > bestMs) {
+            bestCid = info.conversationId;
+            bestMs = info.updatedMs;
+          }
+        }
+        if (bestCid) return bestCid;
+      }
+      if (hookCtx?.conversationId && hookCtx.cwd && (isSameOrSubPath(hookCtx.cwd, targetDir) || isSameOrSubPath(targetDir, hookCtx.cwd))) {
+        return hookCtx.conversationId;
+      }
+      const agConvs = this.readAntigravityConversations();
+      for (const conv of agConvs.values()) {
+        if (conv.cwd && (isSameOrSubPath(conv.cwd, targetDir) || isSameOrSubPath(targetDir, conv.cwd))) {
+          return conv.conversationId;
+        }
+      }
+    }
     if (hookCtx?.conversationId) return hookCtx.conversationId;
+    const firstConv = this.readAntigravityConversations().values().next().value;
+    if (firstConv?.conversationId) return firstConv.conversationId;
     return "_global";
   }
   rememberCwd(conversationId, cwd) {
@@ -41216,28 +41318,80 @@ var SupervisorCoordinator = class {
     }
   }
   resolveActiveCwd(conversationId, requestedCwd) {
-    const cid = this.resolveConversationId(conversationId);
+    const cid = this.resolveConversationId(conversationId, requestedCwd);
     if (requestedCwd && requestedCwd.trim() && fs5.existsSync(requestedCwd.trim())) {
       const resolved = path5.resolve(requestedCwd.trim());
       this.rememberCwd(cid, resolved);
       return resolved;
     }
     const hookCtx = this.readActiveHookContext();
-    if (hookCtx && (!hookCtx.conversationId || hookCtx.conversationId === cid || cid === "_global")) {
+    if (hookCtx && (cid !== "_global" && hookCtx.conversationId === cid || cid === "_global" && !hookCtx.conversationId)) {
       const hookDir = hookCtx.cwd || hookCtx.workspacePaths[0] || "";
       if (hookDir && fs5.existsSync(hookDir)) return path5.resolve(hookDir);
+    }
+    if (cid !== "_global") {
+      const agConv = this.readAntigravityConversations().get(cid);
+      if (agConv?.cwd && fs5.existsSync(agConv.cwd)) return agConv.cwd;
+      const remembered = this.lastCwdByConv.get(cid);
+      if (remembered && fs5.existsSync(remembered)) return remembered;
+      const recent = this.store.listDispatches({ conversationId: cid, limit: 5 });
+      for (const r of recent) {
+        if (r.sourceCwd && fs5.existsSync(r.sourceCwd)) return r.sourceCwd;
+        if (r.workdir && fs5.existsSync(r.workdir)) return r.workdir;
+      }
     }
     for (const root of this.workspaceRoots) {
       if (root && fs5.existsSync(root)) return root;
     }
-    const remembered = this.lastCwdByConv.get(cid);
-    if (remembered && fs5.existsSync(remembered)) return remembered;
-    const recent = this.store.listDispatches({ conversationId: cid, limit: 5 });
-    for (const r of recent) {
-      if (r.sourceCwd && fs5.existsSync(r.sourceCwd)) return r.sourceCwd;
-      if (r.workdir && fs5.existsSync(r.workdir)) return r.workdir;
-    }
+    const fallbackRemembered = this.lastCwdByConv.get(cid);
+    if (fallbackRemembered && fs5.existsSync(fallbackRemembered)) return fallbackRemembered;
     return process.cwd();
+  }
+  listRegisteredConversations(agConvs, latestActiveCid) {
+    const allDispatches = this.store.listDispatches({ limit: 500 }).map((t) => this.liveTasks.get(t.dispatchId) || t).filter((t) => Boolean(t.conversationId) && t.conversationId !== "_global");
+    const byConv = /* @__PURE__ */ new Map();
+    for (const d of allDispatches) {
+      const arr = byConv.get(d.conversationId) || [];
+      arr.push(d);
+      byConv.set(d.conversationId, arr);
+    }
+    const ids = /* @__PURE__ */ new Set([...agConvs.keys(), ...byConv.keys()]);
+    const list = [];
+    for (const cid of ids) {
+      const meta3 = agConvs.get(cid);
+      const rawTasks = byConv.get(cid) || [];
+      const convCwd = meta3?.cwd || rawTasks.find((t) => t.sourceCwd)?.sourceCwd || rawTasks.find((t) => t.workdir)?.workdir || "";
+      const scopedTasks = convCwd ? rawTasks.filter((t) => this.matchesConversationAndDir(t, cid, convCwd)) : rawTasks;
+      const cxSessions = /* @__PURE__ */ new Set();
+      const ocSessions = /* @__PURE__ */ new Set();
+      let pendingCount = 0;
+      let runningTaskCount = 0;
+      let newestTaskMs = 0;
+      for (const t of scopedTasks) {
+        if (t.status === "running") runningTaskCount += 1;
+        if (t.updatedMs > newestTaskMs) newestTaskMs = t.updatedMs;
+        const key = t.nativeSessionId ? `${t.executor}:${t.nativeSessionId}` : t.dispatchId;
+        if (t.executor === "codex") cxSessions.add(key);
+        else if (t.executor === "opencode") ocSessions.add(key);
+        else pendingCount += 1;
+      }
+      list.push({
+        conversationId: cid,
+        title: meta3?.title || rawTasks[0]?.title || `\u5BF9\u8BDD ${cid.slice(0, 8)}`,
+        cwd: convCwd,
+        antigravityStatus: meta3?.antigravityStatus || "idle",
+        lastModifiedMs: Math.max(meta3?.lastModifiedMs || 0, newestTaskMs),
+        taskCount: cxSessions.size + ocSessions.size + pendingCount,
+        runningTaskCount,
+        codexCount: cxSessions.size,
+        opencodeCount: ocSessions.size,
+        isLatestActive: cid === latestActiveCid
+      });
+    }
+    return list.sort((a, b) => {
+      if (a.runningTaskCount !== b.runningTaskCount) return b.runningTaskCount - a.runningTaskCount;
+      return b.lastModifiedMs - a.lastModifiedMs;
+    }).slice(0, 25);
   }
   matchesConversationAndDir(rec, conversationId, activeCwd) {
     if (rec.conversationId !== conversationId) return false;
@@ -41280,7 +41434,7 @@ var SupervisorCoordinator = class {
     }
   }
   async submitDispatch(input2) {
-    const conversationId = this.resolveConversationId(input2.conversationId);
+    const conversationId = this.resolveConversationId(input2.conversationId, input2.cwd);
     const dispatchId = (input2.dispatchId || `task-${Date.now().toString(36)}-${crypto2.randomBytes(3).toString("hex")}`).trim();
     if (!input2.prompt?.trim()) throw new Error("\u6D3E\u5355 prompt \u4E0D\u80FD\u4E3A\u7A7A\u3002");
     const existing = this.store.getDispatch(dispatchId);
@@ -41525,7 +41679,7 @@ var SupervisorCoordinator = class {
         message: `\u627E\u5230\u5DF2\u6709\u7EED\u8DD1\u6D3E\u5355 ${existing.dispatchId}\u3002`
       };
     }
-    const conversationId = this.resolveConversationId(opts.conversationId || parent.conversationId);
+    const conversationId = parent.conversationId && parent.conversationId !== "_global" ? parent.conversationId : this.resolveConversationId(opts.conversationId);
     const settings = this.store.getChatSettings(conversationId);
     const sourceCwd = parent.sourceCwd || this.resolveActiveCwd(conversationId);
     let workdir = parent.workdir || sourceCwd;
@@ -41933,7 +42087,7 @@ var SupervisorCoordinator = class {
     const rec = this.store.getDispatch(dispatchId);
     if (!rec) return { ok: false, deletedNative: false, message: "\u672A\u627E\u5230\u8BE5\u4EFB\u52A1\u8BB0\u5F55" };
     if (scope && (scope.conversationId !== void 0 || scope.cwd !== void 0)) {
-      const scopedCid = this.resolveConversationId(scope.conversationId);
+      const scopedCid = this.resolveConversationId(scope.conversationId, scope.cwd);
       const scopedCwd = this.resolveActiveCwd(scopedCid, scope.cwd);
       if (!this.matchesConversationAndDir(rec, scopedCid, scopedCwd)) {
         return {
@@ -41982,7 +42136,7 @@ var SupervisorCoordinator = class {
     };
   }
   async clearSessions(opts) {
-    const conversationId = this.resolveConversationId(opts.conversationId);
+    const conversationId = this.resolveConversationId(opts.conversationId, opts.cwd);
     const activeCwd = this.resolveActiveCwd(conversationId, opts.cwd);
     const targetExec = opts.executor || "all";
     const deleteNative = opts.deleteNative !== false;
@@ -42063,10 +42217,15 @@ var SupervisorCoordinator = class {
     return { settings, globalDefaults: this.store.getGlobalDefaults() };
   }
   async buildSnapshot(opts) {
-    const conversationId = this.resolveConversationId(opts.conversationId);
+    const conversationId = this.resolveConversationId(opts.conversationId, opts.cwd);
     const historyScope = "current";
     const query = (opts.query || "").trim().slice(0, 160);
     const activeCwd = this.resolveActiveCwd(conversationId, opts.cwd);
+    const agConvs = this.readAntigravityConversations();
+    const hookCtx = this.readActiveHookContext();
+    const latestActiveConversationId = hookCtx?.conversationId || agConvs.values().next().value?.conversationId || conversationId;
+    const conversations = this.listRegisteredConversations(agConvs, latestActiveConversationId);
+    const conversationTitle = agConvs.get(conversationId)?.title || conversations.find((c) => c.conversationId === conversationId)?.title || (conversationId === "_global" ? "\u672A\u7ED1\u5B9A\u5BF9\u8BDD" : `\u5BF9\u8BDD ${conversationId.slice(0, 8)}`);
     const [cxInfo, ocInfo] = await Promise.all([
       this.codex.inspect(activeCwd, Boolean(opts.refreshCapabilities)),
       this.opencode.inspect(activeCwd, Boolean(opts.refreshCapabilities))
@@ -42101,7 +42260,9 @@ var SupervisorCoordinator = class {
       cx: [cxInfo.fetchedAtMs, cxInfo.quota?.updatedMs, cxInfo.models.length],
       oc: [ocInfo.fetchedAtMs, ocInfo.quota?.updatedMs, ocInfo.models.length, ocInfo.stats7d?.steps],
       st: settings.updatedMs,
-      na: notifierActive
+      na: notifierActive,
+      la: latestActiveConversationId,
+      cs: conversations.slice(0, 12).map((c) => [c.conversationId, c.taskCount, c.runningTaskCount, c.antigravityStatus])
     });
     const fingerprint = crypto2.createHash("sha256").update(fpSource).digest("hex").slice(0, 24);
     if (opts.lastFingerprint && opts.lastFingerprint === fingerprint && !opts.refreshCapabilities) {
@@ -42110,6 +42271,9 @@ var SupervisorCoordinator = class {
         fingerprint,
         serverTimeMs: Date.now(),
         conversationId,
+        conversationTitle,
+        latestActiveConversationId,
+        conversations,
         historyScope,
         query,
         focusDispatchId: opts.focusDispatchId,
@@ -42135,6 +42299,9 @@ var SupervisorCoordinator = class {
       fingerprint,
       serverTimeMs: Date.now(),
       conversationId,
+      conversationTitle,
+      latestActiveConversationId,
+      conversations,
       historyScope,
       query,
       focusDispatchId: opts.focusDispatchId,
@@ -42646,7 +42813,7 @@ ${list}${files.length > 20 ? `
 }
 
 // src/server.ts
-var __dirname = path6.dirname(fileURLToPath(import.meta.url));
+var __dirname = path6.dirname(fileURLToPath2(import.meta.url));
 var PLUGIN_ROOT = path6.resolve(__dirname, "..");
 var APP_URI = "ui://agent-supervisor/app.html";
 var PANE_META = {
@@ -43364,7 +43531,7 @@ async function syncMcpRoots() {
     const res = await server.server.listRoots();
     const paths = (res.roots || []).map((r) => {
       try {
-        return r.uri?.startsWith("file://") ? fileURLToPath(r.uri) : "";
+        return r.uri?.startsWith("file://") ? fileURLToPath2(r.uri) : "";
       } catch {
         return "";
       }

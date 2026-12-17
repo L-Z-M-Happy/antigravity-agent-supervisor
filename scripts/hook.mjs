@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 const TOOL_NAMES = new Set([
   'open_supervisor',
@@ -72,10 +73,38 @@ function extractEventCwd(event) {
   return '';
 }
 
+function isSubagentConversation(cid) {
+  if (!cid) return false;
+  const dbPath =
+    process.env.AGENT_SUPERVISOR_CONVERSATION_DB ||
+    path.join(os.homedir(), '.gemini', 'antigravity', 'conversation_summaries.db');
+  if (!fs.existsSync(dbPath)) return false;
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+    db.exec('PRAGMA busy_timeout = 1000;');
+    const row = db
+      .prepare('SELECT parent_conversation_id, nesting_depth FROM conversation_summaries WHERE conversation_id = ?')
+      .get(cid);
+    if (!row) return false;
+    return Boolean(row.parent_conversation_id) || Number(row.nesting_depth || 0) > 0;
+  } catch {
+    return false;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function recordActiveContext(event) {
   const cid = typeof event.conversationId === 'string' ? event.conversationId.trim() : '';
   const cwd = extractEventCwd(event);
   if (!cid && !cwd) return;
+  // Never let child subagent hooks hijack the user's active top-level Antigravity conversation
+  if (event.parentConversationId || (cid && isSubagentConversation(cid))) return;
   try {
     const dataDir = resolveDataDir();
     fs.mkdirSync(dataDir, { recursive: true });
@@ -86,11 +115,22 @@ function recordActiveContext(event) {
     } catch {
       prev = {};
     }
+    const now = Date.now();
+    const prevByCwd = prev.byCwd && typeof prev.byCwd === 'object' ? { ...prev.byCwd } : {};
+    if (cid && cwd) {
+      prevByCwd[cwd] = { conversationId: cid, updatedMs: now };
+      const entries = Object.entries(prevByCwd)
+        .sort((a, b) => Number(b[1]?.updatedMs || 0) - Number(a[1]?.updatedMs || 0))
+        .slice(0, 40);
+      for (const k of Object.keys(prevByCwd)) delete prevByCwd[k];
+      for (const [k, v] of entries) prevByCwd[k] = v;
+    }
     const next = {
       conversationId: cid || prev.conversationId || '',
       cwd: cwd || prev.cwd || '',
       workspacePaths: Array.isArray(event.workspacePaths) ? event.workspacePaths : prev.workspacePaths || [],
-      updatedMs: Date.now(),
+      byCwd: prevByCwd,
+      updatedMs: now,
     };
     const tmp = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(next), 'utf8');
