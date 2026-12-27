@@ -19,6 +19,8 @@ import {
 import { CodexBridge, type ActiveCodexTurn } from './codex-bridge.js';
 import { OpenCodeBridge, type ActiveOpenCodeTurn } from './opencode-bridge.js';
 import { startGitReview, type GitReview } from './git-review.js';
+import { relatedSettings } from './settings.js';
+import { checkRevertState, type RevertState } from './opencode-revert.js';
 import { sampleResources } from './resource-monitor.js';
 import type { ResourceMode, ResourceSnapshot } from './types.js';
 import { buildDispatchedPrompt } from './plan-utils.js';
@@ -28,7 +30,6 @@ import {
   applyWorktreeToMain,
   type WorktreeAction,
   type WorktreeResult,
-  getHeadCommit,
   mergeDiffLists,
   pathsOverlap,
   planWorkspace,
@@ -51,6 +52,7 @@ import type {
   DispatchRecord,
   Executor,
   GlobalDefaults,
+  PendingQuestion,
   SessionTurnMessage,
   SupervisorSnapshot,
   TaskMode,
@@ -60,6 +62,7 @@ import type {
 } from './types.js';
 
 export interface CallScope {
+  expectedInstanceId?: string;
   conversationId?: string;
   cwd?: string;
   fromUi?: boolean;
@@ -141,6 +144,12 @@ function requestHash(parentId: string, prompt: string, attachments: PreparedUplo
     else hash.update(JSON.stringify([file.name, file.size, file.digest]));
   }
   return hash.digest('hex');
+}
+
+function checkInstance(actual?: string, expected?: string): void {
+  if (expected !== undefined && expected !== actual) {
+    throw new Error('原派单已删除或替换，请刷新后重新核对任务。');
+  }
 }
 
 function checkSettings(settings: ChatSettings, expected?: number): void {
@@ -230,6 +239,13 @@ function isExistingDir(p: string | undefined): boolean {
   }
 }
 
+interface QuestionWrite {
+  dispatchId: string;
+  resolving: boolean;
+  save: () => void;
+  timer?: NodeJS.Timeout;
+}
+
 interface RawAntigravityConv {
   title: string;
   cwd: string;
@@ -242,6 +258,9 @@ export class SupervisorCoordinator {
   private activeCodex = new Map<string, ActiveCodexTurn>();
   private activeOpenCode = new Map<string, ActiveOpenCodeTurn>();
   private stoppingDispatches = new Set<string>();
+  // A late completion may legitimately win an interrupt race. Preserve its
+  // result without letting an older steer create a new turn after Stop.
+  private readonly stopIntents = new Set<string>();
   private diffTimers = new Map<string, NodeJS.Timeout>();
   private gitReviews = new Map<string, GitReview>();
   private workspaceReviews = new Map<string, GitReview>();
@@ -251,6 +270,8 @@ export class SupervisorCoordinator {
   private textReset = new Map<string, number>();
   private readonly finishing = new Map<string, () => void>();
   private persistTimers = new Map<string, NodeJS.Timeout>();
+  private readonly questionWrites = new Map<string, QuestionWrite>();
+  private readonly answering = new Set<string>();
   private queuedCompactions = new Set<string>();
   private compactingInFlight = new Map<string, string>();
   private pendingCompactionWrites = new Map<string, { save: () => void; timer?: NodeJS.Timeout }>();
@@ -342,6 +363,8 @@ export class SupervisorCoordinator {
   }
 
   private async drain(): Promise<void> {
+    for (const write of this.questionWrites.values()) clearTimeout(write.timer);
+    this.questionWrites.clear();
     this.queuedCompactions.clear();
     for (const job of this.pendingCompactionWrites.values()) clearTimeout(job.timer);
     for (const timer of this.diffTimers.values()) clearTimeout(timer);
@@ -650,6 +673,9 @@ export class SupervisorCoordinator {
 
   resolveActiveCwd(conversationId: string, requestedCwd?: string, opts: { remember?: boolean } = {}): string {
     const cid = this.resolveConversationId(conversationId);
+    if (requestedCwd?.trim() && !isExistingDir(requestedCwd)) {
+      throw new Error('指定的工作目录已不存在或不可访问，请重新选择目录。');
+    }
     if (isExistingDir(requestedCwd)) {
       const resolved = normalizeDirPath(requestedCwd!.trim());
       if (opts.remember) this.rememberCwd(cid, resolved);
@@ -962,7 +988,7 @@ export class SupervisorCoordinator {
 
     enforceReadOnly(record);
     if (!executor) {
-      this.createDispatchWithAttachments(record, uploads);
+      this.createDispatchWithAttachments(record, uploads, settings);
       this.writeReceiptArtifact(record);
       return {
         dispatchId,
@@ -1007,17 +1033,12 @@ export class SupervisorCoordinator {
 
     let attachments: StoredAttachment[];
     try {
-      attachments = this.createDispatchWithAttachments(record, uploads);
+      attachments = this.createDispatchWithAttachments(record, uploads, settings);
     } catch (error) {
       if (createdWorktree) {
         removeWorktreeIfManaged(this.store.dataDir, record.workdir, record.sourceCwd);
       }
       throw error;
-    }
-
-    // Remember executor for this conversation if it was previously 'ask'
-    if (settings.executor === 'ask') {
-      this.store.saveChatSettings(conversationId, { executor });
     }
 
     this.launchExecutor(record, attachments, resumeSessionId || undefined);
@@ -1051,6 +1072,7 @@ export class SupervisorCoordinator {
     const rec = this.store.getDispatch(did);
     if (!rec) throw new Error(`找不到派单：${did}`);
     this.assertRecordScope(rec, scope);
+    checkInstance(rec.instanceId, scope?.expectedInstanceId);
     if (rec.status !== 'pending') {
       return {
         dispatchId: rec.dispatchId,
@@ -1103,6 +1125,7 @@ export class SupervisorCoordinator {
     try {
       updated = this.store.withWriteLock(() => {
         const result = this.store.updateDispatch(did, d => {
+          checkInstance(d.instanceId, rec.instanceId);
           if (d.status !== 'pending') throw new Error('此派单已被处理，请刷新面板。');
           checkSettings(this.store.getChatSettings(rec.conversationId), settings.updatedMs);
           d.executor = executor;
@@ -1158,6 +1181,8 @@ export class SupervisorCoordinator {
 
   async continueDispatch(opts: {
     parentDispatchId: string;
+    automatic?: boolean;
+    expectedInstanceId?: string;
     settingsRevision?: number;
     slashCommand?: { name: string; text: string };
     conversationId: string;
@@ -1189,6 +1214,7 @@ export class SupervisorCoordinator {
     if (!this.matchesConversationAndDir(initialParent, callerScope.conversationId, callerCwd)) {
       throw new Error('该派单不属于当前工作目录，已拒绝续跑。');
     }
+    checkInstance(initialParent.instanceId, opts.expectedInstanceId);
     const parent =
       this.store.findLatestInLineage(parentId, (r) => this.matchesDir(r.sourceCwd || r.workdir || '', callerCwd)) ||
       initialParent;
@@ -1228,6 +1254,9 @@ export class SupervisorCoordinator {
     }
 
     if (parent.status === 'running') throw new Error('该会话仍在运行，请使用 steer_task 进行中途插队。');
+    if (initialParent.workspaceKind === 'discarded' || parent.workspaceKind === 'discarded') {
+      throw new Error('原 Worktree 已清理。请核对目标目录后新建会话。');
+    }
     if (parent.compactingState === 'running' || this.compactingInFlight.has(parent.dispatchId)) {
       throw new Error('该会话正在压缩，请等待完成后再续跑。');
     }
@@ -1300,7 +1329,14 @@ export class SupervisorCoordinator {
     };
 
     enforceReadOnly(child);
-    const attachments = this.createDispatchWithAttachments(child, uploads);
+    // Old releases rewrote discarded worktree records as in-place sessions.
+    // The native session cannot be safely moved to another working directory.
+    if (child.mode === 'write' && settings.workspaceMode === 'worktree' && child.workspaceKind !== 'worktree') {
+      throw new Error('当前要求 Worktree 隔离，原会话使用原地目录。请新建隔离会话或明确切换工作区模式。');
+    }
+    const attachments = this.createDispatchWithAttachments(child, uploads, settings, {
+      original: initialParent, latest: parent, automatic: opts.automatic,
+    });
     this.launchExecutor(child, attachments, parent.nativeSessionId || undefined, opts.slashCommand);
     this.writeReceiptArtifact(child);
 
@@ -1351,6 +1387,9 @@ export class SupervisorCoordinator {
       throw new Error('正在执行的轮次仍有写权限，请先停止或等待结束，再以只读权限继续。');
     }
     const uploads = opts.attachments || [];
+    if (this.stoppingDispatches.has(did) || this.finishing.has(did)) {
+      throw new Error('任务正在停止或结束，本次消息未发送。');
+    }
 
     if (rec.status === 'running') {
       const codex = this.activeCodex.get(did);
@@ -1379,7 +1418,12 @@ export class SupervisorCoordinator {
       throw new Error(`派单 ${rec.dispatchId} 已处于 ${rec.status} 状态，无法中途插队。`);
     }
 
+    if (!this.store.canAutoContinue(did) || this.store.findLatestInLineage(did)?.dispatchId !== did) {
+      throw new Error('任务已停止、失败或会话已变化，未自动续跑。请核对目标后手动发送。');
+    }
     const child = await this.continueDispatch({
+      automatic: true,
+      expectedInstanceId: rec.instanceId,
       parentDispatchId: rec.dispatchId,
       conversationId: opts.conversationId,
       cwd: opts.cwd,
@@ -1409,6 +1453,7 @@ export class SupervisorCoordinator {
     this.assertRecordScope(rec, scope);
     if (rec.status === 'pending') {
       const cancelled = this.store.withWriteLock(() => this.store.updateDispatch(did, (d) => {
+        checkInstance(d.instanceId, rec.instanceId);
         if (d.status !== 'pending') throw new Error('派单已启动，请刷新后再停止。');
         d.status = 'aborted';
         d.endedMs = Date.now();
@@ -1434,6 +1479,8 @@ export class SupervisorCoordinator {
       return { ok: true, status, stopping: false };
     }
 
+    if (this.stoppingDispatches.has(did)) return { ok:true, status:'running', stopping:true };
+    this.stopIntents.add(did);
     this.stoppingDispatches.add(did);
     try {
       if (cx) await cx.interrupt();
@@ -1466,29 +1513,97 @@ export class SupervisorCoordinator {
     }
     const dispatchRec = this.liveTasks.get(q.dispatchId) || this.store.getDispatch(q.dispatchId);
     if (dispatchRec) this.assertRecordScope(dispatchRec, scope);
+    if (this.answering.has(questionId) || this.questionWrites.get(questionId)?.resolving) {
+      throw new Error('这项答复正在提交，请勿重复操作。');
+    }
     if (q.status !== 'open') {
       return { ok: true, message: '该问题此前已完成答复。' };
     }
 
-    let delivered = false;
-    if (q.executor === 'codex') {
-      const active = this.activeCodex.get(q.dispatchId);
-      if (active) delivered = await active.answerQuestion(questionId, answers);
-    } else if (q.executor === 'opencode') {
-      const active = this.activeOpenCode.get(q.dispatchId);
-      if (active) delivered = await active.answerQuestion(questionId, answers);
+    if (this.closing || this.stoppingDispatches.has(q.dispatchId) || this.finishing.has(q.dispatchId)) {
+      throw new Error('任务正在停止或结束，已暂停审批。');
     }
-
-    // Never persist form answers, even from legacy requests without an isSecret flag.
-    const summary = q.kind === 'approval' || q.kind === 'permission'
-      ? (typeof answers === 'string' ? answers : '已处理')
-      : '已答复';
-    if (delivered) {
-      this.store.markQuestionAnswered(questionId, summary);
-      this.touchLiveRevision(q.dispatchId);
+    const active = q.executor === 'codex' ? this.activeCodex.get(q.dispatchId) : this.activeOpenCode.get(q.dispatchId);
+    if (!active) throw new Error('请在发起任务的窗口中处理此审批或提问。');
+    this.answering.add(questionId);
+    try {
+      if (!await active.answerQuestion(questionId, answers)) {
+        throw new Error('该提问已失效或通道已关闭，请刷新任务状态。');
+      }
+      // Most bridges also resolve through a native event. Never submit an answer
+      // again just because persisting its acknowledgement had to be deferred.
+      if (this.store.isQuestionOpen(questionId)) {
+        const summary = (q.kind === 'approval' || q.kind === 'permission') && typeof answers === 'string'
+          ? answers : '已答复';
+        this.persistQuestion(q.dispatchId, questionId, undefined, summary);
+      }
       return { ok: true, message: '回答/审批已实时送达执行器。' };
+    } finally {
+      this.answering.delete(questionId);
     }
-    throw new Error('该提问对应的实时通道已关闭，请在任务结束后使用「回复并继续」继续沟通。');
+  }
+
+  private visibleQuestions(questions: PendingQuestion[]): PendingQuestion[] {
+    return questions.filter(q => q.status === 'open' && !this.questionWrites.get(q.questionId)?.resolving &&
+      !this.finishing.has(q.dispatchId)).map(q =>
+        this.liveTasks.has(q.dispatchId) ? q : { ...q, otherWindow: true });
+  }
+
+  // Both native protocols can deliver a prompt just once. Own it until its
+  // row and outbox entry commit together, or until the native request ends.
+  private persistQuestion(did: string, id: string, question?: PendingQuestion, summary = '已处理'): void {
+    if (this.closing || !this.liveTasks.has(did) || this.finishing.has(did)) return;
+    const pending = this.questionWrites.get(id);
+    if (pending) {
+      if (pending.dispatchId !== did || question || pending.resolving) return;
+      clearTimeout(pending.timer);
+      this.questionWrites.delete(id);
+      // Resolved before a deferred insert ever committed.
+      return;
+    }
+    let attempts = 0;
+    const write: QuestionWrite = {
+      dispatchId: did, resolving: !question, save: () => {
+        if (this.questionWrites.get(id) !== write) return;
+        clearTimeout(write.timer);
+        const task = this.liveTasks.get(did);
+        if (!task || this.closing || this.finishing.has(did)) {
+          this.questionWrites.delete(id);
+          return;
+        }
+        let changed = false;
+        let committed = false;
+        try {
+          committed = this.store.tryWrite(() => {
+            const existing = this.store.getQuestion(id);
+            if (question) {
+              if (existing || this.store.getDispatchStatus(did) !== 'running') return;
+              this.store.createQuestion(question);
+              this.enqueueQuestionNotification(task, question);
+            } else {
+              if (existing?.dispatchId !== did || existing.status !== 'open') return;
+              this.store.markQuestionAnswered(id, summary);
+            }
+            changed = true;
+          });
+        } catch {
+          if (!attempts) console.error('[agent-supervisor] 审批记录写入失败，正在重试。');
+        }
+        if (!committed) {
+          // Keep the response quick across the default five-second SQLite
+          // lock timeout. These attempts never wait on a writer.
+          write.timer = setTimeout(write.save, ++attempts <= 48 ? 125 : 1000).unref();
+          return;
+        }
+        this.questionWrites.delete(id);
+        if (!changed) return;
+        this.touchField(did, 'questions');
+        this.touchLiveRevision(did);
+        if (question && task.notifyParent !== false) this.notifySidecar();
+      },
+    };
+    this.questionWrites.set(id, write);
+    write.save();
   }
 
   async compactContext(
@@ -1504,6 +1619,7 @@ export class SupervisorCoordinator {
       // Compression operates on the native session, even when requested from an older turn.
       const latest = this.store.findLatestInLineage(requested) || target;
       this.assertRecordScope(latest,scope);
+      if (latest.workspaceKind === 'discarded') throw new Error('原 Worktree 已清理，无法压缩该会话。');
       const did = latest.dispatchId;
       const active = this.store.listRunningDispatches().find(t =>
         t.executor === latest.executor && t.nativeSessionId === latest.nativeSessionId);
@@ -1609,6 +1725,7 @@ export class SupervisorCoordinator {
       const rec = this.store.getDispatch(did);
       if (!rec?.nativeSessionId || !rec.executor) throw new Error('找不到可分叉的原生会话。');
       this.assertRecordScope(rec,scope);
+      if (rec.workspaceKind === 'discarded') throw new Error('原 Worktree 已清理，无法分叉，请新建会话。');
       return {rec,token:this.store.claimSession(rec,'fork')};
     });
     try {
@@ -1628,7 +1745,9 @@ export class SupervisorCoordinator {
         nativeSessionId:newSessionId, nativeTurnId:'', nativeOwned:true, notifyParent:false,
         events:[], planSteps:[], diffs:[], attachmentNames:[], tokens:null, contextUsage:null,
         compactingState:'idle', compactingError:'', error:'',
-        finalMessage:'已创建独立会话，可继续发送指令。',
+        finalMessage:rec.workspaceKind === 'worktree'
+          ? '已分叉原生会话。此会话与原会话共享同一 Worktree，合回或清理将影响双方。'
+          : '已创建独立会话，可继续发送指令。',
         createdMs:now, startedMs:now, endedMs:now, updatedMs:now, revision:1,
       });
       return {newSessionId,newDispatchId};
@@ -1639,21 +1758,23 @@ export class SupervisorCoordinator {
 
   async runOpenCodeAction(opts: {
     dispatchId: string;
-    action: 'command' | 'revert_stage' | 'revert_commit' | 'revert_clear';
+    action: 'command' | 'revert_preview' | 'revert_stage' | 'revert_commit' | 'revert_clear';
     commandName?: string;
     commandArgs?: string;
     settingsRevision?: number;
     expectedMessageId?: string;
+    previewFingerprint?: string;
     conversationId?: string;
     cwd?: string;
     fromUi?: boolean;
-  }): Promise<{ ok: boolean; message: string; childDispatchId?: string; messageId?: string; files?: string[] }> {
+  }): Promise<{ ok: boolean; message: string; childDispatchId?: string; messageId?: string; files?: string[]; previewFingerprint?: string; staged?: boolean }> {
     const did = assertValidDispatchId(opts.dispatchId);
     this.requireScope({ conversationId: opts.conversationId, cwd: opts.cwd, fromUi: opts.fromUi });
     const rec = this.store.getDispatch(did);
     if (!rec) throw new Error(`找不到派单：${did}`);
     this.assertRecordScope(rec, { conversationId: opts.conversationId, cwd: opts.cwd, fromUi: opts.fromUi });
     if (rec.executor !== 'opencode') throw new Error('该操作仅支持 OpenCode 任务。');
+    if (rec.workspaceKind === 'discarded') throw new Error('原 Worktree 已清理，无法继续操作，请新建会话。');
     const sid = rec.nativeSessionId || '';
     if (!sid) throw new Error('该任务没有关联的 OpenCode 会话 ID。');
 
@@ -1662,28 +1783,78 @@ export class SupervisorCoordinator {
       if (!name) throw new Error('缺少斜杠命令名称。');
       const text = opts.commandArgs || '';
       const child = await this.continueDispatch({
-        parentDispatchId: did, conversationId: rec.conversationId, cwd: opts.cwd, fromUi: true,
+        parentDispatchId: did, expectedInstanceId:rec.instanceId, conversationId: rec.conversationId, cwd: opts.cwd, fromUi: true,
         settingsRevision: opts.settingsRevision, reply: ('/' + name + ' ' + text).trim(),
         slashCommand: { name, text }, notifyParent: false,
       });
       return { ok: true, childDispatchId: child.dispatchId, message: child.message };
     }
     if (rec.mode === 'read-only') throw new Error('只读会话不能执行文件回滚。');
-    const action = opts.action === 'revert_stage' ? 'stage' : opts.action === 'revert_commit' ? 'commit' : 'clear';
-    if (action === 'commit' && !opts.expectedMessageId) throw new Error('请先暂存并确认目标消息后再提交回滚。');
-    const target = action === 'commit' ? opts.expectedMessageId : action === 'stage' ? rec.nativeTurnId || undefined : undefined;
+    const action = opts.action === 'revert_preview' ? 'preview' : opts.action === 'revert_stage' ? 'stage'
+      : opts.action === 'revert_commit' ? 'commit' : 'clear';
+    const target = rec.nativeTurnId;
+    if (!target) throw new Error('本轮没有可核对的原生用户消息，无法回滚其他轮次。');
+    if (action !== 'preview' && (opts.expectedMessageId !== target || !opts.previewFingerprint)) {
+      throw new Error('请先预览并确认本轮消息和文件后再操作。');
+    }
+    const sign = (view: RevertState, digest: string, stageId?: string) => crypto.createHmac('sha256', this.previewKey)
+      .update(JSON.stringify([did,rec.instanceId,rec.conversationId,rec.workdir,sid,target,view.staged,
+        view.staged ? stageId : rec.revision,digest])).digest('hex');
     const token = this.store.withWriteLock(() => {
+      const held = this.store.pendingRevert(sid);
       const running = this.store.listRunningDispatches().some(d =>
-        (d.executor === 'opencode' && d.nativeSessionId === sid) || (d.mode === 'write' && pathsOverlap(d.workdir, rec.workdir)));
+        !(held?.dispatchId === did && d.dispatchId === did) &&
+        ((d.executor === 'opencode' && d.nativeSessionId === sid) || (d.mode === 'write' && pathsOverlap(d.workdir, rec.workdir))));
       if (running || this.compactingInFlight.has(did)) throw new Error('当前工作区或会话仍在执行任务，请等待完成后再回滚。');
-      if (this.store.findLatestInLineage(did)?.dispatchId !== did) throw new Error('请选择会话最新一轮执行回滚。');
+      const latest = this.store.latestRevertTarget(rec);
+      if (latest?.dispatchId !== did || latest.instanceId !== rec.instanceId || latest.revision !== rec.revision ||
+          latest.status === 'running' || latest.workspaceKind === 'discarded') {
+        throw new Error('请选择会话最新一轮执行回滚。');
+      }
       return this.store.claimSession(rec,'revert');
     });
-    const result = await this.opencode.revertSession(sid, action, target, rec.workdir)
-      .finally(() => this.store.releaseSession(token));
-    const message = action === 'stage' ? '已暂存文件回滚，请确认目标消息和文件。'
-      : action === 'commit' ? '已提交 OpenCode 回滚。' : '已清除暂存的回滚。';
-    return { ok: true, message, ...result };
+    try {
+      const authorize = (view: RevertState) => {
+        const held = this.store.pendingRevert(sid);
+        if (view.staged !== Boolean(held) || view.messageId !== target ||
+            (!view.changes.length && action !== 'clear')) throw new Error('回滚目标已变化，请重新核对。');
+        const {digest} = checkRevertState(rec.workdir,view);
+        if ((held && held.digest !== digest) || sign(view,digest,held?.stageId) !== opts.previewFingerprint) {
+          throw new Error('回滚预览或暂存文件内容已变化，请重新核对。');
+        }
+        // Commit the intent *before* crossing the native write boundary.
+        // If the HTTP response is lost, keep the checkout protected until
+        // an explicit preview confirms native state, also after a restart.
+        if (action === 'stage') this.store.withWriteLock(() => this.store.holdRevert(rec));
+      };
+      const view = await this.opencode.revertSession(sid,action,target,rec.workdir,authorize);
+      if (!view.staged) {
+        if (this.store.pendingRevert(sid)) {
+          this.store.withWriteLock(() => this.store.releaseRevert(rec));
+          const message = action === 'commit' ? '已提交 OpenCode 回滚。' :
+            action === 'clear' ? '已取消暂存，文件已恢复。' : '已核实原生会话没有暂存，已解除占用。';
+          return {ok:true,staged:false,message,messageId:target,files:[]};
+        }
+        if (view.messageId !== target) throw new Error('所选轮次已不是 OpenCode 最新一轮，请核对最新消息。');
+        if (!view.changes.length) return {ok:true,staged:false,message:'本轮没有可回滚的文件，未更改文件或消息。',messageId:target,files:[]};
+      } else {
+        // Also fence a native stage left behind by an older plugin. Even when
+        // the local files conflict we must not let a follow-up finalize it.
+        this.store.withWriteLock(() => this.store.holdRevert(rec));
+      }
+      const {digest,files} = checkRevertState(rec.workdir,view);
+      const stageId = view.staged ? this.store.withWriteLock(() => this.store.holdRevert(rec,digest)) : undefined;
+      const message = !view.staged ? '确认暂存将立即回滚下列文件，可能删除本轮新建的文件。暂存期间禁止在此目录写入。' :
+        files.length ? '已暂存，文件已回滚。提交会移除原生会话中的本轮消息，取消会将文件恢复到暂存前。' :
+          '检测到没有文件的原生暂存。请确认取消，以保留原生消息。';
+      return {ok:true,staged:view.staged,message,messageId:target,files,previewFingerprint:sign(view,digest,stageId)};
+    } catch (error) {
+      if (!this.store.pendingRevert(sid)) throw error;
+      throw new Error((error instanceof Error ? error.message : '回滚未确认。') +
+        ' 目录仍受保护。请先在目录外备份新编辑，恢复到暂存后的文件状态，再重新核对。');
+    } finally {
+      this.store.releaseSession(token);
+    }
   }
 
   async getTaskDiff(
@@ -1858,16 +2029,30 @@ export class SupervisorCoordinator {
       fingerprint,
       sign: digest => crypto.createHmac('sha256', this.previewKey).update(JSON.stringify([
         did, rec.conversationId, scope?.cwd, rec.workdir, rec.sourceCwd, digest,
-        shared.map(t => [t.dispatchId, t.status, t.createdMs]),
+        shared.map(t => [t.dispatchId, t.status, t.createdMs, t.executor, t.nativeSessionId, t.title]),
       ])).digest('hex'),
     });
+    if ((action === 'preview_discard' || action === 'preview') && result.ok) {
+      const sessions = new Map<string,string>();
+      for (const t of shared) {
+        const key = sessionKey(t) || t.dispatchId;
+        if (!sessions.has(key)) sessions.set(key, t.conversationId === rec.conversationId
+          ? (t.title || t.dispatchId) + '（' + t.dispatchId + '）' : '其他对话的关联会话');
+      }
+      const notes: string[] = [];
+      if (sessions.size > 1) {
+        notes.push(`共 ${sessions.size} 个会话共享此工作树，包括分叉。合回或清理将影响所有关联会话。`,
+          ...[...sessions.values()].slice(0, 20), ...(sessions.size > 20 ? ['…'] : []));
+      }
+      if (action === 'preview_discard') notes.push('清理后只能查看这些会话的历史记录，继续工作需要新建会话。');
+      if (notes.length) result.warning = [...notes, result.warning].filter(Boolean).join('\n');
+    }
     if (action === 'discard' && result.ok) {
-      const base = getHeadCommit(rec.sourceCwd);
       for (const turn of shared) {
         this.store.updateDispatch(turn.dispatchId, d => {
-          d.workdir = d.sourceCwd;
-          d.workspaceKind = base ? 'in-place' : 'plain';
-          d.baseCommit = base;
+          // Keep the actual path and baseline as part of the immutable history.
+          // Never convert a removed isolation boundary into in-place access.
+          d.workspaceKind = 'discarded';
         });
       }
     }
@@ -1899,6 +2084,26 @@ export class SupervisorCoordinator {
     });
   }
 
+  private singleDeleteFingerprint(dispatchId: string, scopeFingerprint: string) {
+    return crypto.createHmac('sha256', this.previewKey)
+      .update(JSON.stringify(['single_record_only', dispatchId, scopeFingerprint])).digest('hex');
+  }
+
+  previewDeleteTask(dispatchId: string, scope: CallScope) {
+    const did = assertValidDispatchId(dispatchId);
+    this.reconcileExitedOwners(true);
+    const preview = this.dispatchPreview(scope, 'current_chat');
+    const rec = preview.turns.find(t => t.dispatchId === did);
+    if (!rec) throw new Error('未找到当前会话，请刷新面板。');
+    const key = sessionKey(rec);
+    const rows = key ? preview.turns.filter(t => sessionKey(t) === key) : [rec];
+    if (rows.some(t => preview.plan.protectedIds.has(t.dispatchId))) {
+      throw new Error('本会话仍在运行、压缩或被关联任务使用，暂不能删除。');
+    }
+    return { dispatchId: did, createdMs: rec.createdMs, turnCount: rows.length,
+      fingerprint: this.singleDeleteFingerprint(did, preview.fingerprint) };
+  }
+
   async deleteTask(dispatchId: string, _cleanupWorktree = false, deleteNative = false, scope?: CallScope,
     previewFingerprint?: string): Promise<{ ok: boolean; deletedNative: boolean; message: string }> {
     const did = assertValidDispatchId(dispatchId);
@@ -1908,14 +2113,15 @@ export class SupervisorCoordinator {
       if (!rec) throw new Error('未找到该任务记录。');
       const { activeCwd } = this.assertRecordScope(rec, scope);
       const preview = this.dispatchPreview({...required,cwd:activeCwd}, 'current_chat');
-      if (deleteNative || previewFingerprint) {
-        if (preview.fingerprint !== previewFingerprint) throw new Error('当前会话预览已失效，请刷新后重试。');
-      }
       const key = sessionKey(rec);
       const rows = preview.turns.filter(r => key ? sessionKey(r) === key : r.dispatchId === did);
       if (!rows.length) throw new Error('当前会话已变化，请刷新面板。');
       if (rows.some(r => preview.plan.protectedIds.has(r.dispatchId))) {
         throw new Error('请先中止运行中的任务或等待会话操作完成再删除。');
+      }
+      if (preview.fingerprint !== previewFingerprint &&
+          (deleteNative || this.singleDeleteFingerprint(did, preview.fingerprint) !== previewFingerprint)) {
+        throw new Error('当前会话预览已失效，请刷新并重新确认删除范围。');
       }
       return { ...preview.plan, rows };
     },deleteNative);
@@ -1939,8 +2145,8 @@ export class SupervisorCoordinator {
     hash.update(JSON.stringify([range, conversationId, active || cwd]));
     for (const t of turns) {
       hash.update(JSON.stringify([
-        t.dispatchId, t.createdMs, t.conversationId, t.parentDispatchId, t.executor, t.nativeSessionId,
-        t.nativeOwned, t.sourceCwd, t.workdir, t.status, t.compactingState, t.title,
+        t.dispatchId, t.instanceId, t.createdMs, t.conversationId, t.parentDispatchId, t.executor, t.nativeSessionId,
+        t.nativeOwned, t.sourceCwd, t.workdir, t.workspaceKind, t.status, t.compactingState, t.title,
         plan.protectedIds.has(t.dispatchId), plan.native.has(sessionKey(t)),
       ]));
     }
@@ -2028,16 +2234,26 @@ export class SupervisorCoordinator {
     conversationId?: string;
     scope: 'chat' | 'global';
     patch: Partial<GlobalDefaults>;
-  }): { settings: ChatSettings; globalDefaults: GlobalDefaults } {
+    settingsRevision?: number;
+    baseValues?: Record<string,string>;
+  }): { settings: ChatSettings; globalDefaults: GlobalDefaults & {updatedMs:number} } {
     const cid = opts.conversationId?.trim()
       ? assertValidConversationId(opts.conversationId)
       : this.resolveConversationId();
-    if (opts.scope === 'global') {
-      const globalDefaults = this.store.saveGlobalDefaults(opts.patch);
-      return { settings: this.store.getChatSettings(cid), globalDefaults };
-    }
-    const settings = this.store.saveChatSettings(cid, opts.patch);
-    return { settings, globalDefaults: this.store.getGlobalDefaults() };
+    return this.store.withWriteLock(() => {
+      const current = this.store.getChatSettings(opts.scope === 'global' ? '_global' : cid);
+      const keys = Object.keys(opts.patch) as (keyof GlobalDefaults)[];
+      if (!keys.every(k => current[k] === opts.patch[k])) {
+        if (opts.settingsRevision !== undefined && current.updatedMs !== opts.settingsRevision) {
+          if (relatedSettings(opts.patch).some(k => opts.baseValues?.[k] !== current[k])) {
+            throw new Error('配置冲突：其他窗口已修改相同设置，请刷新并重新确认。');
+          }
+        }
+        if (opts.scope === 'global') this.store.saveGlobalDefaults(opts.patch);
+        else this.store.saveChatSettings(cid, opts.patch);
+      }
+      return { settings: this.store.getChatSettings(cid), globalDefaults: this.store.getGlobalDefaults() };
+    });
   }
 
   private summarizeDispatch(rec: DispatchRecord): DispatchRecord {
@@ -2122,6 +2338,10 @@ export class SupervisorCoordinator {
       }),
     ]);
 
+    // A panel refresh may be the first operation after SQLite becomes writable.
+    for (const write of this.questionWrites.values()) {
+      if (this.liveTasks.get(write.dispatchId)?.conversationId === conversationId) write.save();
+    }
     const notifierActive = Boolean(this.store.getActiveNotifierListener());
     // Check a lightweight connection-specific stamp before reading any history.
     // It also invalidates on commits by another process sharing the SQLite DB.
@@ -2206,10 +2426,13 @@ export class SupervisorCoordinator {
     // Strictly isolate to Antigravity Agent监管器 conversations of the current chat & current directory only
     const externalSessions: DispatchRecord[] = [];
 
+    const heldReverts = this.store.stagedRevertIds();
+    for (const task of tasks) {
+      if (heldReverts.has(task.dispatchId)) task.revertPending = true;
+    }
     const visibleTaskIds = new Set(tasks.map((t) => t.dispatchId));
-    const pendingQuestions = this.store
-      .listOpenQuestions(conversationId)
-      .filter((q) => visibleTaskIds.has(q.dispatchId));
+    const pendingQuestions = this.visibleQuestions(this.store.listOpenQuestions(conversationId)
+      .filter((q) => visibleTaskIds.has(q.dispatchId)));
     if (this.snapshotFocus.size >= 64) this.snapshotFocus.delete(this.snapshotFocus.keys().next().value!);
     this.snapshotFocus.set(fingerprint, effectiveFocusId || undefined);
 
@@ -2412,7 +2635,6 @@ export class SupervisorCoordinator {
       kind: 'question',
       message: msg,
     });
-    this.notifySidecar();
   }
 
   getLiveOrStoredDispatch(dispatchId: string): DispatchRecord | null {
@@ -2463,7 +2685,7 @@ export class SupervisorCoordinator {
     if (!rec) return { changed: false, dispatchId: did, revision: 0, status: 'missing' };
     if (!live) this.assertRecordScope(rec, scope);
 
-    const pendingQuestions = this.store.listQuestionsForDispatch(did).filter((q) => q.status === 'open');
+    const pendingQuestions = this.visibleQuestions(this.store.listQuestionsForDispatch(did));
     const hasKnown = Boolean(lastRevision > 0 && live && knownVersions && Object.keys(knownVersions).length > 0);
     const baseVersions: TaskStreamVersions = live
       ? this.streamVersions.get(did) || { events: 1, plan: 1, text: 1, diffs: 1, usage: 1, meta: 1, questions: 1 }
@@ -2626,7 +2848,7 @@ export class SupervisorCoordinator {
     this.store.assertSessionsFree([rec]);
     if (rec.parentDispatchId) {
       const parent = this.store.dispatchVersion(rec.parentDispatchId);
-      if (!parent || parent.conversationId !== rec.conversationId || parent.workdir !== rec.workdir ||
+      if (!parent || parent.workspaceKind === 'discarded' || parent.conversationId !== rec.conversationId || parent.workdir !== rec.workdir ||
           parent.status === 'running') throw new Error('原派单已删除或状态改变，请刷新面板。');
     }
     for (const active of this.store.listRunningDispatches()) {
@@ -2642,23 +2864,41 @@ export class SupervisorCoordinator {
   private createDispatchWithAttachments(
     rec: DispatchRecord,
     uploads: PreparedUpload[],
+    settings: ChatSettings,
+    target?: {original: DispatchRecord; latest: DispatchRecord; automatic?:boolean},
   ): StoredAttachment[] {
     if (this.closing) throw new Error('监管器正在关闭。');
     const staged = stageInitialAttachments(this.store.dataDir, rec.dispatchId, uploads);
+    let committed = false;
     try {
       this.store.withWriteLock(() => {
+        // Another window can commit a permission change while we stage files,
+        // set up a worktree or wait for BEGIN IMMEDIATE.
+        checkSettings(this.store.getChatSettings(rec.conversationId), settings.updatedMs);
+        if (target) {
+          const {original,latest,automatic} = target;
+          checkInstance(this.store.dispatchVersion(original.dispatchId)?.instanceId, original.instanceId);
+          checkInstance(this.store.dispatchVersion(latest.dispatchId)?.instanceId, latest.instanceId);
+          if (automatic && (rec.parentDispatchId !== original.dispatchId || !this.store.canAutoContinue(original.dispatchId) ||
+              this.store.findLatestInLineage(original.dispatchId)?.instanceId !== original.instanceId)) {
+            throw new Error('原会话已变化，未自动续跑。');
+          }
+        }
         this.checkWriteConflict(rec);
         this.store.createDispatch(rec);
+        if (!rec.parentDispatchId && rec.executor && settings.executor === 'ask') {
+          this.store.saveChatSettings(rec.conversationId, { executor: rec.executor });
+        }
+        // Only rename staged files inside the transaction. A second window
+        // must never see a pending dispatch with an incomplete manifest.
+        if (staged) {
+          commitStagedAttachments(staged);
+          committed = true;
+        }
       });
+      return staged?.files || [];
     } catch (error) {
-      if (staged) removeAttachments(staged.temporary);
-      throw error;
-    }
-    if (!staged) return [];
-    try {
-      return commitStagedAttachments(staged).files;
-    } catch (error) {
-      this.store.deleteDispatch(rec.dispatchId);
+      if (staged) removeAttachments(committed ? staged.directory : staged.temporary);
       throw error;
     }
   }
@@ -2676,12 +2916,19 @@ export class SupervisorCoordinator {
       if (this.closing) pending();
       return;
     }
+    for (const [qid, write] of this.questionWrites) {
+      if (write.dispatchId !== did) continue;
+      clearTimeout(write.timer);
+      this.questionWrites.delete(qid);
+    }
     this.activeCodex.delete(did);
     this.activeOpenCode.delete(did);
     this.stoppingDispatches.delete(did);
     if (this.closing && status !== 'completed') {
       status = 'aborted';
-      error = '监管器已退出，本轮已停止。';
+      error = rec.executor === 'opencode' && this.opencode.stopUnconfirmed(did)
+        ? '监管器已退出，OpenCode 原生停止未获确认。请在继续前核对原生会话和收件箱。'
+        : '监管器已退出，本轮已停止。';
     }
     const endedMs = Date.now();
     const snapshot = this.closing ? undefined : this.gitReviews.get(did)?.read();
@@ -2713,6 +2960,7 @@ export class SupervisorCoordinator {
         this.store.expireQuestionsForDispatch(did);
         if (status === 'aborted') this.store.cancelPendingNotificationsForDispatch(did);
         this.store.saveLiveDispatch(updated);
+        if (this.stopIntents.has(did)) this.store.suppressAutoContinue(did);
         this.enqueueCompletionNotification(updated);
       };
       if (this.closing) this.store.withWriteLock(commit);
@@ -2723,6 +2971,7 @@ export class SupervisorCoordinator {
         return;
       }
       this.finishing.delete(did);
+      this.stopIntents.delete(did);
       this.clearTaskRuntime(did);
       this.queuedCompactions.delete(did);
       this.writeReceiptArtifact(updated);
@@ -2896,27 +3145,10 @@ export class SupervisorCoordinator {
               true,
             );
           },
-          onQuestion: (q) => {
-            this.store.createQuestion({
-              ...q,
-              dispatchId: did,
-              conversationId: rec.conversationId,
-              executor: 'codex',
-              status: 'open',
-              createdMs: Date.now(),
-            });
-            this.enqueueQuestionNotification(rec, q);
-            this.touchField(did, 'questions');
-            this.touchLiveRevision(did);
-          },
-          onQuestionResolved: (qid) => {
-            const existing = this.store.getQuestion(qid);
-            if (existing && existing.status === 'open') {
-              this.store.markQuestionAnswered(qid, '已处理');
-            }
-            this.touchField(did, 'questions');
-            this.touchLiveRevision(did);
-          },
+          onQuestion: q => this.persistQuestion(did, q.questionId, {
+            ...q, dispatchId: did, conversationId: rec.conversationId, executor: 'codex', status: 'open', createdMs: Date.now(),
+          }),
+          onQuestionResolved: id => this.persistQuestion(did, id),
           onDone: (status, finalMessage, errMsg) => {
             this.finishDispatch(rec, status, finalMessage, errMsg);
           },
@@ -3037,27 +3269,10 @@ export class SupervisorCoordinator {
               false,
             );
           },
-          onQuestion: (q) => {
-            this.store.createQuestion({
-              ...q,
-              dispatchId: did,
-              conversationId: rec.conversationId,
-              executor: 'opencode',
-              status: 'open',
-              createdMs: Date.now(),
-            });
-            this.enqueueQuestionNotification(rec, q);
-            this.touchField(did, 'questions');
-            this.touchLiveRevision(did);
-          },
-          onQuestionResolved: (qid) => {
-            const existing = this.store.getQuestion(qid);
-            if (existing && existing.status === 'open') {
-              this.store.markQuestionAnswered(qid, '已处理');
-            }
-            this.touchField(did, 'questions');
-            this.touchLiveRevision(did);
-          },
+          onQuestion: q => this.persistQuestion(did, q.questionId, {
+            ...q, dispatchId: did, conversationId: rec.conversationId, executor: 'opencode', status: 'open', createdMs: Date.now(),
+          }),
+          onQuestionResolved: id => this.persistQuestion(did, id),
           onDone: (status, finalMessage, errMsg) => {
             this.finishDispatch(rec, status, finalMessage, errMsg);
           },

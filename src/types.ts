@@ -2,7 +2,7 @@ export type Executor = 'codex' | 'opencode';
 export type DefaultExecutor = 'ask' | Executor;
 export type TaskMode = 'write' | 'read-only';
 export type WorkspaceMode = 'auto' | 'worktree' | 'in-place';
-export type WorkspaceKind = 'in-place' | 'worktree' | 'plain';
+export type WorkspaceKind = 'in-place' | 'worktree' | 'discarded' | 'plain';
 export type ModelPolicy = 'inherit' | 'custom';
 export type CodexSpeed = 'inherit' | 'standard' | 'fast';
 export type CodexSandbox = 'inherit' | 'read-only' | 'workspace-write' | 'danger-full-access';
@@ -61,6 +61,7 @@ export interface DiffFile {
   deletions: number;
   patch: string;
   truncated?: boolean;
+  copyUnavailable?: 'binary' | 'encoding';
   source: 'native' | 'git';
 }
 
@@ -139,6 +140,8 @@ export interface QuestionField {
 }
 
 export interface PendingQuestion {
+  /** Computed for the viewing panel, not persisted in the question record. */
+  otherWindow?: boolean;
   questionId: string;
   dispatchId: string;
   conversationId: string;
@@ -297,6 +300,10 @@ export interface GlobalDefaults {
 }
 
 export interface DispatchRecord {
+  /** A durable native revert is staged or still awaiting verification. */
+  revertPending?: boolean;
+  /** Per-creation identity, independent of the caller-chosen dispatch ID. */
+  instanceId?: string;
   dispatchId: string;
   conversationId: string;
   parentDispatchId: string;
@@ -362,7 +369,7 @@ export interface SupervisorSnapshot {
     opencode: ExecutorStatus;
   };
   settings: ChatSettings;
-  globalDefaults: GlobalDefaults;
+  globalDefaults: GlobalDefaults & { updatedMs: number };
   codexModels: ModelDescriptor[];
   opencodeModels: ModelDescriptor[];
   opencodeCapabilities: OpenCodeCapabilities;

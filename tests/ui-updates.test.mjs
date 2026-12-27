@@ -271,3 +271,54 @@ panelTest('hidden panels stop polling and old or malformed version targets never
   await wait(()=>get('status').length>calls&&!$('#updates-all').disabled,'visible refresh');
   check(!get('install').length,'installation after visibility');
 });
+
+panelTest('one rate-limit notice keeps installed versions and stale releases separate, with an independent manual cooldown',async ({
+  $,check,click,wait,get,rows,snap,pause,
+})=>{
+  const retry = Date.now()+15*60_000;
+  const deadline = new Date(retry).toLocaleTimeString('zh-CN',{hour12:false});
+  snap.githubRetryAtMs = retry;
+  snap.retryAtMs = Date.now()+1200;
+  for(const row of snap.items) {
+    delete row.blocked;
+    Object.assign(row,{stale:true,retryAtMs:retry,checkedMs:Date.now()-60000});
+  }
+  Object.assign(rows.codex,{current:'0.91.0',message:'上次更新已完成。',available:false});
+  Object.assign(rows.supervisor,{checkedMs:undefined,latest:null,available:false});
+  await wait(()=>get('status').length>0,'startup');
+  click('#btn-updates');
+  await wait(()=>!$('#updates-limit').hidden,'limit shown');
+  const text=$('#updates-main').innerText;
+  check(text.includes(deadline) && text.split('GitHub 暂时限制').length===2,'missing local time or repeated limit');
+  check(text.includes('上次更新已完成') && text.includes('上次查到 2.5.1') && text.includes('待核实'),'installed and cached versions not preserved');
+  check(!/已是最新|无需更新|检查失败|有新版本/.test(text) && !$('.update-reason.error'),'misleading verification status');
+  check($('#updates-dot').hidden && $('#updates-all').disabled && $('[data-update="opencode"]').disabled,'stale install allowed');
+  check($('[data-update-component="codex"] a[href]'),'valid cached release link unavailable');
+  check($('#updates-check').disabled && $('#updates-check').textContent.includes('秒后重试'),'missing cooldown');
+  check($('#modal-updates .modal-foot').scrollWidth<=$('#modal-updates .modal-foot').clientWidth+1,'overflow');
+  await pause(1500);
+  check(!$('#updates-check').disabled && $('#updates-check').textContent==='检查更新','local cooldown did not end');
+  check(!get('check').length && !get('install').length,'automatic request during cooldown');
+  click('#updates-check');
+  await wait(()=>get('check').length===1,'manual recheck available before API reset');
+});
+
+panelTest('GitHub API cooldown does not mask independently verified releases, and offline history is read-only',async ({
+  $,check,click,wait,get,rows,snap,open,
+})=>{
+  snap.githubRetryAtMs=Date.now()+60_000;
+  rows.codex.warning='已通过 npm 核实版本。';
+  delete rows.opencode.blocked;
+  await wait(()=>get('status').length>0,'startup');
+  await open();
+  check($('#updates-limit').hidden && !$('#updates-check').disabled,'API-only cooldown blocks working sources');
+  check($('#updates-all').textContent.includes('(3)') && $('#updates-list').innerText.includes('通过 npm 核实'),'verified updates missing');
+  Object.assign(rows.opencode,{stale:true,error:'暂时离线，无法查询。'});
+  click('#updates-close');
+  await open();
+  await wait(()=>$('#updates-list').innerText.includes('暂时离线'),'offline result');
+  check($('#updates-limit').hidden && $('[data-update="opencode"]').disabled,'offline history accepted for install');
+  check($('#updates-all').textContent.includes('(2)'),'wrong batch count');
+  click('#updates-all');
+  check(!$('#updates-targets').innerText.includes('OpenCode') && !get('install').length,'cached offline version entered batch');
+},390);

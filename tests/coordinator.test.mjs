@@ -125,6 +125,7 @@ test('added file patches handle final newline, missing newline, empty, executabl
   assert.equal(files.empty.additions, 0);
   assert.match(files.script.patch, /100755/);
   assert.equal(files.binary.kind, 'added');
+  assert.equal(files.binary.copyUnavailable, 'binary');
   assert.equal(files['moved.txt'].oldPath, 'main.txt');
 });
 
@@ -212,24 +213,158 @@ test('resume replay is scoped, interrupt failures retain ownership, answers stay
 });
 
 test('slash commands get a tracked turn; only latest, confirmed messages may be reverted', async t => {
-  const { c, scope, turns, submit, done } = fixture(t);
+  const { c, scope, turns, submit, done, store } = fixture(t);
   await submit('oc', { executor: 'opencode' });
   done('oc');
   const result = await c.runOpenCodeAction({ ...scope, dispatchId: 'oc', action: 'command', commandName: '/review', commandArgs: 'file' });
   const id = result.childDispatchId;
   assert.deepEqual(turns.get(id).opts.slashCommand, { name: 'review', text: 'file' });
-  const revert = (dispatchId, action, expectedMessageId) => c.runOpenCodeAction({ ...scope, dispatchId, action, expectedMessageId });
+  const revert = (dispatchId, action, expectedMessageId, previewFingerprint) =>
+    c.runOpenCodeAction({ ...scope, dispatchId, action, expectedMessageId, previewFingerprint });
   await assert.rejects(revert(id, 'revert_stage'));
   done(id);
-  c.opencode.revertSession = async (sid, action, target, dir) => {
+  let active = false;
+  c.opencode.revertSession = async (sid, action, target, dir, confirm) => {
     assert.equal(dir, scope.cwd);
     assert.equal(target, 'msg-' + id);
-    return { messageId: target, files: ['test'] };
+    const view = () => ({messageId:target, staged:active, changes:[{file:'test',patch:'index 1234567..0000000'}]});
+    if (action !== 'preview') {
+      confirm(view());
+      active = action==='stage';
+    }
+    return view();
   };
-  await assert.rejects(revert('oc', 'revert_stage'));
-  const staged = await revert(id, 'revert_stage');
+  await assert.rejects(revert('oc', 'revert_preview'));
+  const preview = await revert(id, 'revert_preview');
+  const staged = await revert(id, 'revert_stage', preview.messageId,preview.previewFingerprint);
   await assert.rejects(revert(id, 'revert_commit'));
-  assert.ok((await revert(id, 'revert_commit', staged.messageId)).ok);
+  await assert.rejects(revert(id, 'revert_commit', staged.messageId), /确认/);
+  await assert.rejects(revert(id, 'revert_commit', 'other', staged.previewFingerprint), /确认/);
+  assert.ok((await revert(id, 'revert_commit', staged.messageId, staged.previewFingerprint)).ok);
+  store.updateDispatch(id,row=>{row.nativeTurnId=''});
+  await assert.rejects(revert(id, 'revert_stage'), /本轮没有/);
+  await assert.rejects(revert(id, 'revert_commit', staged.messageId, staged.previewFingerprint), /本轮没有/);
+});
+
+async function rollbackFixture(t) {
+  const test = fixture(t);
+  const {c,scope,submit,done,store,save}=test;
+  save({workspaceMode:'in-place'});
+  await submit('oc',{executor:'opencode'});done('oc');
+  const row=store.getDispatch('oc');
+  const session={id:row.nativeSessionId,location:{directory:scope.cwd},time:{}};
+  const base='/api/session/'+session.id;
+  const file={file:'preview.txt',patch:'index 1234567..0000000'};
+  const wire={files:[file],lost:false,commits:0,stages:0,clears:0};
+  const bind=coordinator=>{
+    const b=coordinator.opencode;
+    b.ensureServer=async()=>{};
+    b.apiRequest=async(method,url,body)=>{
+      if(url===base)return {data:session};
+      if(url.startsWith(base+'/message?'))return {data:[{type:'user',id:row.nativeTurnId}]};
+      if(url===base+'/diff?from='+row.nativeTurnId)return {data:wire.files};
+      if(url===base+'/inbox')return {data:wire.inbox||[]};
+      if(url===base+'/revert/stage'){
+        wire.stages++;
+        session.revert={messageID:body.messageID,files:[file],snapshot:'snap'};
+        if(wire.lost)throw Error('lost response');
+        return {data:session.revert};
+      }
+      if(url===base+'/revert/commit'){wire.commits++;delete session.revert;return;}
+      if(method==='DELETE'&&url===base+'/revert'){wire.clears++;delete session.revert;return;}
+      throw Error('Unexpected request '+url);
+    };
+    return (action,preview)=>coordinator.runOpenCodeAction({...scope,dispatchId:'oc',action:'revert_'+action,
+      expectedMessageId:preview?.messageId,previewFingerprint:preview?.previewFingerprint});
+  };
+  return {...test,wire,row,session,bind,call:bind(c)};
+}
+
+test('changed native content, stale stages and manual edits prevent commit or clear',async t=>{
+  const {store,session,wire,call,write,read,cwd}=await rollbackFixture(t);
+  const initial=await call('preview');
+  assert.equal(wire.stages,0);
+  await assert.rejects(call('stage'),/预览/);
+  wire.inbox=[{id:'future'}];
+  await assert.rejects(call('stage',initial),/排队/);
+  wire.inbox=[];
+  write('preview.txt','new');
+  await assert.rejects(call('stage',initial),/文件已变化/);
+  assert.equal(wire.stages,0);
+  fs.unlinkSync(path.join(cwd,'preview.txt'));
+  const staged=await call('stage',initial);
+  const commit=()=>call('commit',staged);
+  const clear=()=>call('clear',staged);
+  const original=session.revert.files;
+  session.revert.files=[{...original[0],file:'different.txt'}];
+  await assert.rejects(commit(),/已变化/);
+  session.revert.files=[{...original[0],patch:'index fedcba9..0000000'}];
+  await assert.rejects(commit(),/已变化/);
+  session.revert.files=original;
+  session.revert.snapshot='changed';
+  await assert.rejects(clear(),/已变化/);
+  session.revert.snapshot='snap';
+  write('preview.txt','manual during stage');
+  await assert.rejects(clear(),/文件已变化/);
+  await assert.rejects(commit(),/文件已变化/);
+  await assert.rejects(call('preview'),/文件已变化/);
+  assert.equal(read('preview.txt'),'manual during stage');
+  assert.deepEqual([wire.clears,wire.commits],[0,0]);
+  fs.unlinkSync(path.join(cwd,'preview.txt'));
+  await clear();
+  await assert.rejects(call('stage',initial),/已变化/);
+  const current=await call('stage',await call('preview'));
+  await assert.rejects(commit(),/已变化/);
+  assert.equal((await call('commit',current)).ok,true);
+  assert.equal(wire.commits,1);
+  store.updateDispatch('oc',r=>{r.nativeTurnId=''});
+  await assert.rejects(call('preview'),/没有可核对/);
+  assert.equal(wire.stages,2);
+});
+
+test('the native revert reservation survives lost replies, another window and recovery',async t=>{
+  const {store,call,wire,c,scope,bind,submit,done,follow}=await rollbackFixture(t);
+  wire.lost=true;
+  await assert.rejects(call('stage',await call('preview')),/lost response/);
+  const other=new SupervisorStore(store.dataDir);
+  const b=new SupervisorCoordinator(other);
+  b.setWorkspaceRoots([scope.cwd]);
+  t.after(async()=>{await b.shutdown();other.close()});
+  const otherCall=bind(b);
+  assert.equal((await c.buildSnapshot(scope)).tasks[0].revertPending,true);
+  assert.equal((await c.buildSnapshot({...scope,query:'does-not-match'})).tasks[0].revertPending,true);
+  assert.match(store.updateBlock('supervisor'),/回滚/);
+  await assert.rejects(follow('oc','retry'),/回滚/);
+  await assert.rejects(submit('blocked'),/冲突/);
+  await assert.rejects(c.forkSession('oc',scope),/回滚/);
+  const cleaned=await b.clearSessions({...scope,scope:'current_chat',previewFingerprint:b.listDispatchConversations(scope,'current_chat').fingerprint});
+  assert.equal(cleaned.deletedDispatches,0);
+  const restored=await otherCall('preview');
+  assert.equal(restored.staged,true);
+  assert.equal(wire.stages,1);
+  await assert.rejects(call('clear',restored),/已变化/);
+  await otherCall('clear',restored);
+  assert.equal(store.stagedRevertIds().size,0);
+  assert.equal((await submit('allowed')).status,'running');
+  done('allowed');
+});
+
+test('empty turns never stage a native history change and legacy empty stages can be cleared',async t=>{
+  const {call,wire,session,store,row}=await rollbackFixture(t);
+  wire.files=[];
+  const noChange=await call('preview');
+  assert.equal(noChange.previewFingerprint,undefined);
+  await assert.rejects(call('stage',noChange));
+  assert.equal(wire.stages,0);
+  session.revert={messageID:row.nativeTurnId,files:[],snapshot:'legacy'};
+  store.createDispatch({...row,dispatchId:'failed-resume',parentDispatchId:'oc',nativeTurnId:'',
+    createdMs:row.createdMs+5,status:'failed'});
+  const legacy=await call('preview');
+  assert.equal(legacy.staged,true);
+  await assert.rejects(call('commit',legacy));
+  await call('clear',legacy);
+  assert.equal(wire.clears,1);
+  assert.equal(store.stagedRevertIds().size,0);
 });
 
 function reviewedAction(c, id, scope, action) {
@@ -238,6 +373,21 @@ function reviewedAction(c, id, scope, action) {
   return c.applyWorktreeChanges(id, action, scope, preview.fingerprint);
 }
 
+test('forced isolation refuses in-place follow-ups without blocking read-only turns',async t=>{
+  const {submit,follow,done,turns,save}=fixture(t);
+  save({workspaceMode:'in-place',codexSandbox:'workspace-write'});
+  await submit('direct');done('direct');
+  await submit('review',{mode:'read-only'});done('review');
+  save({workspaceMode:'worktree'});
+  await assert.rejects(follow('direct','blocked'),/Worktree 隔离/);
+  assert.equal(turns.has('blocked'),false);
+  await follow('review','allowed');
+  assert.equal(turns.get('allowed').opts.mode,'read-only');done('allowed');
+  save({codexSandbox:'read-only'});
+  await follow('direct','downgraded');
+  assert.equal(turns.get('downgraded').opts.mode,'read-only');done('downgraded');
+});
+
 test('legacy history deletion retains worktrees; explicit cleanup detaches every related turn', async t => {
   const { save, scope, c, store, submit, done, follow, write, read } = fixture(t);
   save({ workspaceMode: 'worktree' });
@@ -245,7 +395,7 @@ test('legacy history deletion retains worktrees; explicit cleanup detaches every
     const task = await submit(id);
     write('only-copy', 'keep', task.workdir);
     done(id);
-    if (id === 'single') await c.deleteTask(id, true, false, scope);
+    if (id === 'single') await c.deleteTask(id, true, false, scope, c.previewDeleteTask(id,scope).fingerprint);
     else await c.clearSessions({ ...scope, cleanupWorktrees: true, deleteNative: false,
       previewFingerprint: c.listDispatchConversations(scope, 'current_chat').fingerprint });
     assert.equal(read('only-copy', task.workdir), 'keep');
@@ -259,8 +409,22 @@ test('legacy history deletion retains worktrees; explicit cleanup detaches every
   assert.ok(reviewedAction(c, 'child', scope, 'apply').ok);
   assert.equal(read('committed'), 'new');
   assert.equal(read('committed', parent.workdir), 'new');
-  assert.ok(reviewedAction(c, 'child', scope, 'discard').ok);
-  for (const id of ['parent', 'child']) assert.equal(store.getDispatch(id).workdir, scope.cwd);
+  c.codex.forkThread=async()=> 'fork-thread';
+  const fork=await c.forkSession('child',scope);
+  const preview = c.applyWorktreeChanges('child','preview_discard',scope);
+  assert.match(preview.warning,/2 个会话共享/);
+  assert.ok(preview.warning.includes(fork.newDispatchId));
+  assert.ok(c.applyWorktreeChanges('child','discard',scope,preview.fingerprint).ok);
+  fs.mkdirSync(parent.workdir);
+  for (const id of ['parent', 'child', fork.newDispatchId]) {
+    const history=store.getDispatch(id);
+    assert.equal(history.workdir,parent.workdir);
+    assert.equal(history.workspaceKind,'discarded');
+    await assert.rejects(follow(id,'late'),/已清理/);
+    await assert.rejects(c.forkSession(id,scope),/已清理/);
+    await assert.rejects(c.compactContext(id,'start',scope),/已清理/);
+  }
+  assert.equal(store.getDispatch('late'),null);
 });
 
 test('a subdirectory worktree cannot apply unrelated changes to the rest of a repository', async t => {
@@ -525,10 +689,116 @@ test('OpenCode file rollback reserves the entire target directory until the nati
   done('op');
   let release;
   c.opencode.revertSession=()=>new Promise(resolve=>{release=resolve});
-  const pending=c.runOpenCodeAction({...scope,dispatchId:'op',action:'revert_stage'});
+  const pending=c.runOpenCodeAction({...scope,dispatchId:'op',action:'revert_preview'});
   await assert.rejects(submit('cx'),/冲突|正在执行/);
-  release({messageId:'test', files:[]});
+  release({messageId:'msg-op',staged:false,changes:[]});
   await pending;
   assert.equal((await submit('cx')).status,'running');
   done('cx');
+});
+
+for (const executor of ['codex','opencode']) {
+  test(executor + ' rejects a delayed steer after a stop or failure but permits explicit follow-up', async t=>{
+    const { submit,store,scope,c,turns,done,follow }=fixture(t);
+    for (const result of ['aborted','completed','failed']) {
+      const did='original-'+result;
+      await submit(did,{executor,notifyParent:false});
+      const active=(executor==='codex'?c.activeCodex:c.activeOpenCode).get(did);
+      let respond;
+      active.steer=()=>new Promise(resolve=>{respond=resolve});
+      active.interrupt=async()=>turns.get(did).cb.onDone(result,'finished');
+      const steer=()=>c.steerDispatch({...scope,dispatchId:did,message:'pending',fallback:'continue'});
+      const delayed=steer();
+      if(result==='failed')turns.get(did).cb.onDone(result,'error');
+      else await c.cancelDispatch(did,'stop',scope);
+      respond({ok:false,error:'expired'});
+      await assert.rejects(delayed,/未自动续跑/);
+      await assert.rejects(steer(),/未自动续跑/);
+      assert.equal(store.listRunningDispatches().length,0);
+      assert.equal((await follow(did,'user-'+result)).status,'running');
+      done('user-'+result);
+    }
+    await submit('normal',{executor,notifyParent:false});
+    done('normal');
+    const next=await c.steerDispatch({...scope,dispatchId:'normal',message:'next',fallback:'continue'});
+    assert.equal(next.mode,'continued');
+    done(next.childDispatchId);
+    await assert.rejects(c.steerDispatch({...scope,dispatchId:'normal',message:'stale'}),/未自动续跑/);
+  });
+}
+
+test('new and resumed turns revalidate permissions under the dispatch insertion lock',async t=>{
+  const {scope,c,submit,store,turns,save,done}=fixture(t);
+  const other=new SupervisorStore(store.dataDir);
+  t.after(()=>other.close());
+  save({executor:'codex',codexSandbox:'workspace-write'});
+  await submit('parent');
+  done('parent');
+  const lock=store.withWriteLock.bind(store);
+  for (const flow of ['submit','continue']) {
+    const revision=save({codexSandbox:'workspace-write'}).updatedMs;
+    let changed=false;
+    store.withWriteLock=fn=>{
+      if(!changed){
+        changed=true;
+        other.withWriteLock(()=>other.saveChatSettings(scope.conversationId,{codexSandbox:'read-only'}));
+      }
+      return lock(fn);
+    };
+    const opts={...scope,fromUi:true,settingsRevision:revision,attachments:[{name:'demo.txt',data:'QQ=='}]};
+    await assert.rejects(flow==='submit'?submit(flow,opts):c.continueDispatch({
+      ...opts,reply:'continue',parentDispatchId:'parent',dispatchId:flow,
+    }), /配置/);
+    store.withWriteLock=lock;
+    assert.ok(changed);
+    assert.equal(store.getDispatch(flow),null);
+    assert.equal(turns.size,1);
+  }
+});
+
+test('an explicit directory that disappeared never falls back to a different project', async t=>{
+  const {scope,c,submit,done,other}=fixture(t);
+  await submit('visible');
+  done('visible');
+  fs.rmdirSync(other);
+  await assert.rejects(c.buildSnapshot({...scope,cwd:other}),/目录/);
+});
+
+test('reuse of a deleted dispatch ID cannot retarget an old follow-up or pending choice',async t=>{
+  const {c,store,scope,submit,done,turns,save}=fixture(t);
+  save({executor:'codex',codexSandbox:'workspace-write',workspaceMode:'in-place'});
+  const remove=id=>c.deleteTask(id,false,false,scope,c.previewDeleteTask(id,scope).fingerprint);
+  await submit('reuse',{mode:'read-only'});
+  done('reuse');
+  const shown=await c.buildSnapshot({...scope,focusDispatchId:'reuse'});
+  const first=shown.tasks[0];
+  assert.ok(first.instanceId);
+  assert.equal(store.listDispatches({summary:true})[0].instanceId,first.instanceId);
+  assert.equal(store.dispatchVersion('reuse').instanceId,first.instanceId);
+  assert.equal(store.listDispatchSummaries()[0].instanceId,first.instanceId);
+  await remove('reuse');
+  turns.delete('reuse');
+  await submit('reuse',{mode:'write'});
+  done('reuse');
+  const newId=store.getDispatch('reuse').instanceId;
+  assert.notEqual(newId,first.instanceId);
+  const reply={...scope,parentDispatchId:'reuse',reply:'for original',settingsRevision:shown.settings.updatedMs,
+    fromUi:true,dispatchId:'child',expectedInstanceId:first.instanceId};
+  await assert.rejects(c.continueDispatch(reply),/替换/);
+  assert.equal(turns.has('child'),false);
+  await c.continueDispatch({...reply,expectedInstanceId:newId});
+  done('child');
+  save({executor:'ask'});
+  await submit('choice',{executor:'',mode:'read-only'});
+  const original=store.getDispatch('choice');
+  await c.cancelDispatch('choice','',scope);
+  await remove('choice');
+  await submit('choice',{executor:'',mode:'write'});
+  await assert.rejects(c.confirmPendingDispatch('choice','codex',{...scope,fromUi:true,
+    expectedInstanceId:original.instanceId}),/替换/);
+  assert.equal(store.getDispatch('choice').status,'pending');
+  assert.ok(!turns.has('choice'));
+  await c.confirmPendingDispatch('choice','codex',{...scope,fromUi:true,
+    expectedInstanceId:store.getDispatch('choice').instanceId});
+  done('choice');
 });

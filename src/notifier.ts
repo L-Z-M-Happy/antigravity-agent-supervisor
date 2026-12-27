@@ -5,6 +5,7 @@
  */
 import { ProcessManager } from './process-manager.js';
 import dgram from 'node:dgram';
+import { setTimeout as delay } from 'node:timers/promises';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -78,6 +79,23 @@ async function sendViaAgentApi(conversationId: string, content: string): Promise
   }
 }
 
+// agentapi has already acknowledged the delivery. A write conflict here
+// must only retry the local receipt, never the external send. Keep the lease
+// while waiting, including during a normal overlapping sidecar reload.
+async function recordAcknowledgement(id:string, lease:string): Promise<void> {
+  let wait = 50;
+  let shutdownDeadline = 0;
+  for (;;) {
+    if (store.tryWrite(() => { store.markNotificationDelivered(id, lease); })) return;
+    if (shuttingDown) {
+      shutdownDeadline ||= performance.now()+2000;
+      if (performance.now() >= shutdownDeadline) return;
+    }
+    await delay(wait);
+    wait = Math.min(500, wait*2);
+  }
+}
+
 async function processQueue(): Promise<void> {
   if (shuttingDown) return;
   if (busy) {
@@ -131,7 +149,7 @@ async function processQueue(): Promise<void> {
           const now = Date.now();
           // Exponential backoff on repeated failures (min 10s after first error, capped at 90s)
           const backoffMs = item.retryCount > 0 ? Math.min(90_000, 10_000 * item.retryCount) : 90_000;
-          if (item.attemptedMs && now - item.attemptedMs < backoffMs) {
+          if (now < item.leaseUntilMs || (item.attemptedMs && now - item.attemptedMs < backoffMs)) {
             needsQuickRetry = true;
             continue;
           }
@@ -151,8 +169,8 @@ async function processQueue(): Promise<void> {
             continue;
           }
 
-          // Atomically claim the row so overlapping notifier instances can never double-deliver
-          if (!store.claimNotification(item.id, item.attemptedMs)) {
+          const lease = store.claimNotification(item.id, item.attemptedMs);
+          if (!lease) {
             continue;
           }
           if (
@@ -166,21 +184,22 @@ async function processQueue(): Promise<void> {
           }
           try {
             await sendViaAgentApi(item.conversationId, item.message);
-            store.markNotificationDelivered(item.id);
-            idleSince.delete(item.conversationId);
-            deliveredThisTick += 1;
           } catch (err) {
             // A host reload is not a delivery failure. Keep the pending claim's
             // backoff window intact in case the recipient already got the message.
             if (shuttingDown) break;
             const errMsg = err instanceof Error ? err.message : String(err);
-            const exhausted = store.markNotificationRetryFailed(item.id, errMsg, 10);
+            const exhausted = store.markNotificationRetryFailed(item.id, errMsg, 10, lease);
             console.error(
               `[agent-supervisor-notifier] delivery ${exhausted ? 'permanently failed' : 'failed'} for ${item.id} (retry ${item.retryCount + 1}/10):`,
               errMsg,
             );
             if (!exhausted) needsQuickRetry = true;
+            continue;
           }
+          await recordAcknowledgement(item.id, lease);
+          idleSince.delete(item.conversationId);
+          deliveredThisTick += 1;
         }
         if (pending.length < pageSize) break;
       }

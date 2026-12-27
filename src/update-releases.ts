@@ -26,27 +26,72 @@ export function releaseUrl(component: UpdateComponent, version: string): string 
   return 'https://github.com/' + repos[component] + '/releases/tag/' + tag;
 }
 
-// All initial URLs are constructed here, never taken from the panel, release
-// notes or the SQLite cache. Only the public release CDN may receive a redirect.
-async function read(url: URL, limit: number, signal: AbortSignal, asset = false): Promise<Buffer> {
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(asset ? 90_000 : 12_000)]);
+// Quota is shared by all three projects and by windows using the same data
+// directory. Never send credentials or retry the API before GitHub permits it.
+export class ReleaseLimit extends Error {
+  constructor(readonly retryAtMs: number, readonly api: boolean) {
+    super(api ? 'GitHub API 暂时限流，请稍后检查。' : '官方版本服务暂时限流，请稍后检查。');
+  }
+}
+
+export interface CheckOptions {
+  current?: string | null;
+  installing?: boolean;
+  apiResume?: () => number;
+  pauseApi?: (until: number) => void;
+}
+
+function limits(res: IncomingMessage, api: boolean, options: CheckOptions) {
+  const status = res.statusCode;
+  const headers = res.headers;
+  const exhausted = headers['x-ratelimit-remaining'] === '0';
+  const retry = headers['retry-after'];
+  const limited = status === 429 || (status === 403 && (exhausted || retry !== undefined));
+  if (!limited && !exhausted) return;
+  const now = Date.now();
+  const serverTime = Date.parse(headers.date || '') || now;
+  const reset = exhausted ? Number(headers['x-ratelimit-reset']) * 1000 - serverTime : 0;
+  const wait = retry && /^\d+$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry || '') - serverTime;
+  const ms = Math.max(Number.isFinite(reset) ? reset : 0, Number.isFinite(wait) ? wait : 0);
+  const until = now + (ms > 0 ? ms + 1000 : 60_000);
+  if (api) options.pauseApi?.(until);
+  if (limited) {
+    res.destroy();
+    throw new ReleaseLimit(until,api);
+  }
+}
+
+type Source = 'api' | 'registry' | 'latest' | 'asset';
+async function request(url: URL, source: Source, signal: AbortSignal, options: CheckOptions) {
+  const api = source === 'api';
+  const allowed = source === 'asset' ? DOWNLOAD_HOSTS.has(url.hostname) :
+    url.hostname === (api ? 'api.github.com' : source === 'registry' ? 'registry.npmjs.org' : 'github.com');
+  if (!allowed || url.protocol !== 'https:' || url.username || url.password || url.port) {
+    throw new Error('官方发布地址核对失败。');
+  }
+  const until = api && options.apiResume?.();
+  if (until && until > Date.now()) throw new ReleaseLimit(until,true);
+  const res = await new Promise<IncomingMessage>((resolve,reject) => {
+    const agent = new https.Agent({keepAlive:false,proxyEnv:process.env} as https.AgentOptions);
+    const req = https.get(url, {
+      agent, signal, rejectUnauthorized:true, method:source==='latest' ? 'HEAD' : 'GET',
+      headers:{'User-Agent':'antigravity-agent-supervisor',
+        Accept:api ? 'application/vnd.github+json' : source === 'registry' ? 'application/json' :
+          source === 'latest' ? 'text/html' : 'application/octet-stream'},
+    },resolve);
+    req.once('error',reject);
+  }).catch(() => { throw new Error('无法连接官方版本服务，请检查网络或稍后重试。'); });
+  limits(res,api,options);
+  return res;
+}
+
+async function read(url: URL, limit: number, signal: AbortSignal, source: Exclude<Source,'latest'>,
+  options: CheckOptions = {}): Promise<Buffer> {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(source==='asset' ? 90_000 : 12_000)]);
   for (let hop = 0; hop <= 3; hop++) {
-    if (url.protocol !== 'https:' || url.username || url.password || url.port ||
-        (asset ? !DOWNLOAD_HOSTS.has(url.hostname) : url.hostname !== 'api.github.com')) {
-      throw new Error('官方发布地址核对失败。');
-    }
-    // Use a per-request agent, so proxy settings never affect loopback MCP or
-    // native executor traffic. Do not forward GitHub or package-manager tokens.
-    const res = await new Promise<IncomingMessage>((resolve,reject) => {
-      const agent = new https.Agent({keepAlive:false,proxyEnv:process.env} as https.AgentOptions);
-      const request = https.get(url, {
-        agent, signal:deadline, rejectUnauthorized:true,
-        headers:{ 'User-Agent':'antigravity-agent-supervisor', Accept:asset ? 'application/octet-stream' : 'application/vnd.github+json' },
-      },resolve);
-      request.once('error',reject);
-    }).catch(() => { throw new Error('无法连接 GitHub，请检查网络或稍后重试。'); });
+    const res = await request(url,source,deadline,options);
     const status = res.statusCode || 0;
-    if (asset && [301,302,303,307,308].includes(status)) {
+    if (source==='asset' && [301,302,303,307,308].includes(status)) {
       res.destroy();
       const next = res.headers.location;
       if (!next) break;
@@ -55,7 +100,6 @@ async function read(url: URL, limit: number, signal: AbortSignal, asset = false)
     }
     if (status !== 200 || Number(res.headers['content-length']) > limit) {
       res.destroy();
-      if (status === 403 || status === 429) throw new Error('GitHub 限制了请求，请稍后重试。');
       throw new Error(status === 200 ? '官方响应超过大小限制。' : '读取官方发布失败（HTTP ' + status + '）。');
     }
     let size = 0;
@@ -72,6 +116,39 @@ async function read(url: URL, limit: number, signal: AbortSignal, asset = false)
     }
   }
   throw new Error('官方发布地址重定向异常。');
+}
+
+function json(bytes: Buffer): unknown {
+  try { return JSON.parse(bytes.toString('utf8')); }
+  catch { throw new Error('官方版本信息无效。'); }
+}
+
+// Read only the redirect target from the documented latest-release page.
+// It is a version hint, never a download URL or authority to replace files.
+async function stableTag(component: UpdateComponent, signal: AbortSignal): Promise<UpdateRelease> {
+  const root = 'https://github.com/' + repos[component] + '/releases/';
+  const res = await request(new URL(root+'latest'),'latest',AbortSignal.any([signal,AbortSignal.timeout(8000)]),{});
+  res.destroy();
+  const location = res.headers.location || '';
+  const prefix = component === 'codex' ? 'rust-v' : 'v';
+  const version = location.slice((root+'tag/'+prefix).length);
+  if (![301,302,303,307,308].includes(res.statusCode || 0) || !validVersion(version) ||
+      version.includes('-') || location !== releaseUrl(component,version)) {
+    throw new Error('无法核对官方正式版标签。');
+  }
+  return {tag:prefix+version,version,notes:''};
+}
+
+async function registryRelease(component: 'codex'|'opencode', signal: AbortSignal): Promise<UpdateRelease> {
+  const name = component==='codex' ? '@openai/codex' : '@opencode/cli';
+  const url = new URL('https://registry.npmjs.org/'+name.replace('/','%2f')+'/latest');
+  const data = json(await read(url,128*1024,signal,'registry')) as {name?:string;version?:string};
+  const version = data?.version;
+  if (data?.name !== name || !version || !validVersion(version) || version.includes('-') ||
+      (component==='opencode' && !version.startsWith('2.'))) {
+    throw new Error('无法核对 npm 官方包名称或版本。');
+  }
+  return {tag:(component==='codex'?'rust-v':'v')+version,version,notes:''};
 }
 
 function parse(component: UpdateComponent, data: unknown, preview: boolean): UpdateRelease | null {
@@ -99,19 +176,38 @@ function parse(component: UpdateComponent, data: unknown, preview: boolean): Upd
   return release;
 }
 
-export async function latestRelease(component: UpdateComponent, preview: boolean, signal: AbortSignal): Promise<UpdateRelease> {
+export async function latestRelease(component:UpdateComponent, preview:boolean, signal:AbortSignal,
+  options:CheckOptions = {}):Promise<UpdateRelease> {
   const base = 'https://api.github.com/repos/' + repos[component] + '/releases';
-  const load = async (suffix:string) => {
-    const bytes = await read(new URL(base + suffix), 8 * MiB, signal);
-    try { return JSON.parse(bytes.toString('utf8')) as unknown; }
-    catch { throw new Error('GitHub 返回的版本信息无效。'); }
-  };
-  const [stable, recent] = await Promise.all([load('/latest'), preview ? load('?per_page=8') : []]);
-  const candidates = [parse(component,stable,false),
-    ...(Array.isArray(recent) ? recent.map(r => parse(component,r,true)) : [])]
-    .filter((x): x is UpdateRelease => x !== null);
-  if (!candidates.length) throw new Error('未找到有效的官方发布版本。');
-  return candidates.sort((a,b) => compareVersions(b.version,a.version))[0];
+  const load = async (suffix:string) => json(await read(new URL(base+suffix),8*MiB,signal,'api',options));
+  if (preview) {
+    const recent = await load('?per_page=8');
+    if (!Array.isArray(recent)) throw new Error('预发布版本信息无效。');
+    const candidates = recent.map(r => parse(component,r,true)).filter((x):x is UpdateRelease => !!x);
+    // A burst of previews can push the last stable release off the first page.
+    if (!candidates.some(r => !r.version.includes('-'))) {
+      const stable = parse(component,await load('/latest'),false);
+      if (stable) candidates.push(stable);
+    }
+    if (!candidates.length) throw new Error('未找到有效的官方发布版本。');
+    return candidates.sort((a,b)=>compareVersions(b.version,a.version))[0];
+  }
+  if (component !== 'supervisor') {
+    const published = await registryRelease(component,signal);
+    if (options.installing) {
+      // An install needs agreement from both official sources, even when
+      // metadata from the public REST API is unavailable.
+      const tag = await stableTag(component,signal);
+      if (tag.version !== published.version) throw new Error('官方发布与 npm 版本尚未同步，请稍后重试。');
+    }
+    return published;
+  }
+  const tag = await stableTag(component,signal);
+  if (!options.installing && options.current && compareVersions(tag.version,options.current)<=0) return tag;
+  // Self-updates still require a fresh digest from the official release API.
+  const release = parse(component,await load('/latest'),false);
+  if (!release || release.version!==tag.version) throw new Error('监管器发布版本已变化，请稍后重新检查。');
+  return release;
 }
 
 export async function downloadSupervisor(release: UpdateRelease, signal: AbortSignal): Promise<Buffer> {
@@ -122,7 +218,7 @@ export async function downloadSupervisor(release: UpdateRelease, signal: AbortSi
     throw new Error('此版本缺少可核验的官方安装包。');
   }
   const url = new URL('https://github.com/' + repos.supervisor + '/releases/download/' + release.tag + '/' + asset.name);
-  const bytes = await read(url, asset.size, signal, true);
+  const bytes = await read(url, asset.size, signal, 'asset');
   if (bytes.length !== asset.size) throw new Error('监管器下载不完整。');
   return bytes;
 }

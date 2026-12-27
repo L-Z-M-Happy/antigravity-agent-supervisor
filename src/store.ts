@@ -52,7 +52,7 @@ export const DEFAULT_GLOBAL_SETTINGS: GlobalDefaults = {
 
 /** Scalar fields for history and cleanup. Never load prompts, events or patches for every turn. */
 export type DispatchSummary = Pick<DispatchRecord,
-  | 'dispatchId' | 'conversationId' | 'parentDispatchId' | 'executor' | 'status' | 'title'
+  | 'dispatchId' | 'instanceId' | 'conversationId' | 'parentDispatchId' | 'executor' | 'status' | 'title'
   | 'sourceCwd' | 'workdir' | 'workspaceKind' | 'nativeSessionId' | 'nativeOwned'
   | 'compactingState' | 'createdMs' | 'updatedMs'
 >;
@@ -200,6 +200,10 @@ export class SupervisorStore {
         owner_pid INTEGER NOT NULL, owner_birth TEXT NOT NULL, pid INTEGER PRIMARY KEY,
         birth TEXT NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL, stopping_ms INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS pending_reverts (
+        native_session_id TEXT PRIMARY KEY, dispatch_id TEXT NOT NULL UNIQUE, stage_id TEXT NOT NULL,
+        snapshot_digest TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS session_operations (
         executor TEXT NOT NULL, native_session_id TEXT NOT NULL, operation TEXT NOT NULL,
         token TEXT NOT NULL UNIQUE, owner_pid INTEGER NOT NULL, owner_birth TEXT NOT NULL,
@@ -262,12 +266,24 @@ export class SupervisorStore {
       addColIfMissing(nCols, 'retry_count', 'ALTER TABLE notifications ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0');
       addColIfMissing(nCols, 'last_error', "ALTER TABLE notifications ADD COLUMN last_error TEXT NOT NULL DEFAULT ''");
 
+      addColIfMissing(nCols, 'lease_token', "ALTER TABLE notifications ADD COLUMN lease_token TEXT NOT NULL DEFAULT ''");
+      addColIfMissing(nCols, 'lease_until_ms', 'ALTER TABLE notifications ADD COLUMN lease_until_ms INTEGER NOT NULL DEFAULT 0');
+
       const dCols = tableCols('dispatches');
+      if (addColIfMissing(dCols, 'instance_id', "ALTER TABLE dispatches ADD COLUMN instance_id TEXT NOT NULL DEFAULT ''")) {
+        this.db.exec("UPDATE dispatches SET instance_id=lower(hex(randomblob(16)))");
+      }
+      // Also identify inserts by a different window still running the old build.
+      this.db.exec(`CREATE TRIGGER IF NOT EXISTS identify_dispatch AFTER INSERT ON dispatches
+        WHEN NEW.instance_id='' BEGIN
+          UPDATE dispatches SET instance_id=lower(hex(randomblob(16))) WHERE dispatch_id=NEW.dispatch_id;
+        END;`);
       addColIfMissing(dCols, 'owner_birth', "ALTER TABLE dispatches ADD COLUMN owner_birth TEXT NOT NULL DEFAULT ''");
       addColIfMissing(dCols, 'owner_pid', 'ALTER TABLE dispatches ADD COLUMN owner_pid INTEGER NOT NULL DEFAULT 0');
       addColIfMissing(dCols, 'diff_warning', "ALTER TABLE dispatches ADD COLUMN diff_warning TEXT NOT NULL DEFAULT ''");
       addColIfMissing(dCols, 'request_hash', "ALTER TABLE dispatches ADD COLUMN request_hash TEXT NOT NULL DEFAULT ''");
       addColIfMissing(dCols, 'needs_workspace_confirmation', 'ALTER TABLE dispatches ADD COLUMN needs_workspace_confirmation INTEGER NOT NULL DEFAULT 0');
+      addColIfMissing(dCols, 'stop_requested', 'ALTER TABLE dispatches ADD COLUMN stop_requested INTEGER NOT NULL DEFAULT 0');
       const needCountBackfill = !dCols.has('event_count') || !dCols.has('diff_count');
       addColIfMissing(dCols, 'notify_parent', 'ALTER TABLE dispatches ADD COLUMN notify_parent INTEGER NOT NULL DEFAULT 1');
       addColIfMissing(dCols, 'plan_json', "ALTER TABLE dispatches ADD COLUMN plan_json TEXT NOT NULL DEFAULT '[]'");
@@ -301,19 +317,18 @@ export class SupervisorStore {
     }
   }
 
-  getGlobalDefaults(): GlobalDefaults {
-    const row = this.db.prepare('SELECT data_json FROM global_defaults WHERE id = 1').get() as
-      | { data_json: string }
-      | undefined;
-    return { ...DEFAULT_GLOBAL_SETTINGS, ...safeJson<Partial<GlobalDefaults>>(row?.data_json, {}) };
+  getGlobalDefaults(): GlobalDefaults & {updatedMs:number} {
+    const {conversationId, ...settings} = this.getChatSettings('_global');
+    return settings;
   }
 
-  saveGlobalDefaults(patch: Partial<GlobalDefaults>): GlobalDefaults {
-    const next: GlobalDefaults = { ...this.getGlobalDefaults(), ...patch };
+  saveGlobalDefaults(patch: Partial<GlobalDefaults>): GlobalDefaults & {updatedMs:number} {
+    const {updatedMs, ...current} = this.getGlobalDefaults();
+    const next: GlobalDefaults = { ...current, ...patch };
     this.db
       .prepare('UPDATE global_defaults SET data_json = ?, updated_ms = MAX(updated_ms + 1, ?) WHERE id = 1')
       .run(JSON.stringify(next), Date.now());
-    return next;
+    return this.getGlobalDefaults();
   }
 
   getChatSettings(conversationId: string): ChatSettings {
@@ -367,6 +382,7 @@ export class SupervisorStore {
 
   private mapDispatchRow(row: Record<string, unknown>): DispatchRecord {
     return {
+      instanceId: String(row.instance_id),
       dispatchId: String(row.dispatch_id),
       conversationId: String(row.conversation_id),
       parentDispatchId: String(row.parent_dispatch_id || ''),
@@ -452,10 +468,11 @@ export class SupervisorStore {
   }
 
   createDispatch(rec: DispatchRecord): DispatchRecord {
+    const instanceId = randomUUID();
     this.db
       .prepare(
         `INSERT INTO dispatches (
-          dispatch_id, conversation_id, parent_dispatch_id, executor, status, mode,
+          instance_id, dispatch_id, conversation_id, parent_dispatch_id, executor, status, mode,
           prompt, title, source_cwd, workdir, workspace_kind, workspace_mode_requested,
           base_commit, model, effort, codex_speed, codex_sandbox, codex_approval,
           opencode_agent, native_session_id, native_turn_id, native_owned, native_owned_verified,
@@ -464,7 +481,7 @@ export class SupervisorStore {
           created_ms, started_ms, ended_ms, updated_ms, revision, notify_parent,
           event_count, diff_count, attachments_json, owner_pid, owner_birth, diff_warning, request_hash, needs_workspace_confirmation
         ) VALUES (
-          ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, 1,
@@ -475,6 +492,7 @@ export class SupervisorStore {
         )`,
       )
       .run(
+        instanceId,
         rec.dispatchId,
         rec.conversationId,
         rec.parentDispatchId,
@@ -522,6 +540,7 @@ export class SupervisorStore {
         rec.requestHash || '',
         rec.needsWorkspaceConfirmation ? 1 : 0,
       );
+    rec.instanceId = instanceId;
     return rec;
   }
 
@@ -557,6 +576,9 @@ export class SupervisorStore {
         this.db.prepare('SELECT 1 FROM session_operations WHERE owner_pid>0' + where + ' LIMIT 1').get(...args)) {
       return '有任务、审批或会话操作尚未完成。';
     }
+    if (component !== 'codex' && this.db.prepare('SELECT 1 FROM pending_reverts LIMIT 1').get()) {
+      return '有待处理的 OpenCode 回滚，请先在原任务的 Diff 页核对。';
+    }
     const workers = this.db.prepare("SELECT owner_pid, role, kind, pid, birth FROM managed_workers" +
       (all ? '' : ' WHERE role=?')).all(...args);
     for (const worker of workers) {
@@ -572,11 +594,46 @@ export class SupervisorStore {
       .get(conversationId)?.revision || 0);
   }
 
+  // A native stage mutates the checkout before the final commit. The
+  // reservation must survive both daemon recycling and MCP process exits.
+  pendingRevert(sessionId: string) {
+    return this.db.prepare(`SELECT dispatch_id AS dispatchId, stage_id AS stageId,
+      snapshot_digest AS digest FROM pending_reverts WHERE native_session_id=?`).get(sessionId) as
+      {dispatchId:string;stageId:string;digest:string} | undefined;
+  }
+
+  stagedRevertIds(): Set<string> {
+    return new Set(this.db.prepare('SELECT dispatch_id FROM pending_reverts').all().map(row => String(row.dispatch_id)));
+  }
+
+  holdRevert(rec: Pick<DispatchRecord,'nativeSessionId'|'dispatchId'>, digest = ''): string {
+    const prior = this.pendingRevert(rec.nativeSessionId);
+    if (prior?.dispatchId === rec.dispatchId && (prior.digest === digest || !digest)) return prior.stageId;
+    if (prior && prior.dispatchId !== rec.dispatchId) throw new Error('请在原派单中核对已暂存的回滚。');
+    const stageId = randomUUID();
+    this.db.prepare(`INSERT INTO pending_reverts(native_session_id,dispatch_id,stage_id,snapshot_digest)
+      VALUES (?,?,?,?) ON CONFLICT(native_session_id) DO UPDATE SET
+      stage_id=excluded.stage_id,snapshot_digest=excluded.snapshot_digest`)
+      .run(rec.nativeSessionId,rec.dispatchId,stageId,digest);
+    this.db.prepare('UPDATE dispatches SET revision=revision+1 WHERE dispatch_id=?').run(rec.dispatchId);
+    return stageId;
+  }
+
+  releaseRevert(rec: Pick<DispatchRecord,'nativeSessionId'|'dispatchId'>): void {
+    const changed = this.db.prepare('DELETE FROM pending_reverts WHERE native_session_id=? AND dispatch_id=?')
+      .run(rec.nativeSessionId,rec.dispatchId);
+    if (changed.changes) this.db.prepare('UPDATE dispatches SET revision=revision+1 WHERE dispatch_id=?').run(rec.dispatchId);
+  }
+
   // All claim/check/commit operations are made inside a synchronous write transaction.
-  assertSessionsFree(rows: readonly {executor: string; nativeSessionId: string}[]): void {
+  assertSessionsFree(rows: readonly {executor: string; nativeSessionId: string}[], resolvingRevert?: string): void {
     const stmt = this.db.prepare('SELECT operation FROM session_operations WHERE executor=? AND native_session_id=?');
     for (const rec of rows) {
       if (!rec.nativeSessionId || !rec.executor) continue;
+      const pending = rec.executor === 'opencode' && this.pendingRevert(rec.nativeSessionId);
+      if (pending && pending.dispatchId !== resolvingRevert) {
+        throw new Error('会话有待处理的回滚，请先在原任务的 Diff 页核对并提交或取消。');
+      }
       const current = stmt.get(rec.executor, rec.nativeSessionId);
       if (current) throw new Error(current.operation === 'delete'
         ? '该原生会话正在清理或上次清理中断，请核对清理结果后重试。' : '该原生会话正在压缩或执行其他操作，请稍后重试。');
@@ -588,7 +645,7 @@ export class SupervisorStore {
     if (!rec.executor || !rec.nativeSessionId) throw new Error('缺少原生会话。');
     this.assertUpdateIdle(rec.executor);
     if (operation === 'delete') this.clearInterruptedDeletion(rec);
-    this.assertSessionsFree([rec]);
+    this.assertSessionsFree([rec],operation === 'revert' ? rec.dispatchId : undefined);
     const token = randomUUID();
     this.db.prepare('INSERT INTO session_operations VALUES (?,?,?,?,?,?,?)')
       .run(rec.executor, rec.nativeSessionId, operation, token, process.pid, birth, rec.dispatchId);
@@ -615,19 +672,30 @@ export class SupervisorStore {
   }
 
   busySessions(): Set<string> {
-    return new Set(this.db.prepare('SELECT executor,native_session_id FROM session_operations WHERE owner_pid>0')
+    return new Set(this.db.prepare(`SELECT executor,native_session_id FROM session_operations WHERE owner_pid>0
+      UNION SELECT 'opencode',native_session_id FROM pending_reverts`)
       .all().map(r => r.executor + ':' + r.native_session_id));
   }
 
-  dispatchVersion(id: string): Pick<DispatchRecord, 'conversationId' | 'sourceCwd' | 'workdir' | 'revision' | 'status'> | null {
+  dispatchVersion(id: string): Pick<DispatchRecord, 'instanceId' | 'conversationId' | 'sourceCwd' | 'workdir' | 'workspaceKind' | 'revision' | 'status'> | null {
     if (this.closed) return null;
     const row = this.db.prepare(
-      'SELECT conversation_id, source_cwd, workdir, revision, status FROM dispatches WHERE dispatch_id = ?',
+      'SELECT instance_id, conversation_id, source_cwd, workdir, workspace_kind, revision, status FROM dispatches WHERE dispatch_id = ?',
     ).get(id);
     return row ? {
-      conversationId: String(row.conversation_id), sourceCwd: String(row.source_cwd),
+      instanceId: String(row.instance_id), conversationId: String(row.conversation_id), sourceCwd: String(row.source_cwd),
+      workspaceKind: row.workspace_kind as WorkspaceKind,
       workdir: String(row.workdir), revision: Number(row.revision), status: row.status as TaskStatus,
     } : null;
+  }
+
+  suppressAutoContinue(dispatchId: string): void {
+    this.db.prepare('UPDATE dispatches SET stop_requested=1 WHERE dispatch_id=?').run(dispatchId);
+  }
+
+  canAutoContinue(dispatchId: string): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM dispatches
+      WHERE dispatch_id=? AND stop_requested=0 AND status='completed' AND native_session_id<>''`).get(dispatchId));
   }
 
   getDispatch(dispatchId: string): DispatchRecord | null {
@@ -712,6 +780,7 @@ export class SupervisorStore {
 
   private mapDispatchSummaryRow(row: Record<string, unknown>): DispatchRecord {
     return {
+      instanceId: String(row.instance_id),
       dispatchId: String(row.dispatch_id),
       conversationId: String(row.conversation_id),
       parentDispatchId: String(row.parent_dispatch_id || ''),
@@ -841,7 +910,7 @@ export class SupervisorStore {
     const summary = Boolean(opts.summary);
     const includeFullIds = opts.includeFullIds;
     const needsFullScan = Boolean(q || opts.filter || opts.noLimit || opts.priorityOnly);
-    const summaryCols = `dispatch_id, conversation_id, parent_dispatch_id, executor, status, mode,
+    const summaryCols = `dispatch_id, instance_id, conversation_id, parent_dispatch_id, executor, status, mode,
       CASE WHEN status = 'pending' THEN prompt ELSE substr(prompt, 1, 400) END AS prompt,
       attachments_json, diff_warning, needs_workspace_confirmation, title, source_cwd, workdir, workspace_kind, workspace_mode_requested,
       base_commit, model, effort, codex_speed, codex_sandbox, codex_approval,
@@ -889,7 +958,8 @@ export class SupervisorStore {
     // Iterate scalar rows and stop as soon as the page is full. The search
     // column is discarded immediately, including on matches.
     const priority = opts.priorityOnly ? `AND (status IN ('running','pending') OR compacting_state IN ('running','queued')
-      OR dispatch_id=? OR dispatch_id IN (SELECT dispatch_id FROM questions WHERE conversation_id=? AND status='open'))` : '';
+      OR dispatch_id=? OR dispatch_id IN (SELECT dispatch_id FROM pending_reverts)
+      OR dispatch_id IN (SELECT dispatch_id FROM questions WHERE conversation_id=? AND status='open'))` : '';
     const metaRows = this.db.prepare(
       'SELECT ' + metaCols + ' FROM dispatches ' +
       (opts.conversationId ? 'WHERE conversation_id = ? ' + priority + ' ORDER BY created_ms DESC, rowid DESC' : 'ORDER BY updated_ms DESC, rowid DESC'),
@@ -986,7 +1056,7 @@ export class SupervisorStore {
   listDispatchSummaries(conversationId?: string, session?: {executor:string; nativeSessionId:string}): DispatchSummary[] {
     const rows = this.db
       .prepare(
-        `SELECT dispatch_id, conversation_id, parent_dispatch_id, executor, status, title,
+        `SELECT dispatch_id, instance_id, conversation_id, parent_dispatch_id, executor, status, title,
                 source_cwd, workdir, workspace_kind, native_session_id, native_owned,
                 native_owned_verified, compacting_state, created_ms, updated_ms
          FROM dispatches ${session ? 'WHERE executor=? AND native_session_id=?' : conversationId ? 'WHERE conversation_id = ?' : ''}
@@ -995,6 +1065,7 @@ export class SupervisorStore {
       .all(...(session ? [session.executor,session.nativeSessionId] : conversationId ? [conversationId] : [])) as Record<string, unknown>[];
     return rows.map((r) => ({
       dispatchId: String(r.dispatch_id || ''),
+      instanceId: String(r.instance_id),
       conversationId: String(r.conversation_id || ''),
       parentDispatchId: String(r.parent_dispatch_id || ''),
       executor: (r.executor || '') as Executor | '',
@@ -1014,8 +1085,18 @@ export class SupervisorStore {
   listRunningDispatches() {
     return this.db.prepare(`SELECT dispatch_id AS dispatchId, executor, native_session_id AS nativeSessionId, mode,
       workdir, workspace_kind AS workspaceKind, source_cwd AS sourceCwd FROM dispatches
-      WHERE status='running' OR dispatch_id IN (SELECT dispatch_id FROM session_operations WHERE operation='revert')`)
+      WHERE status='running' OR dispatch_id IN (SELECT dispatch_id FROM session_operations WHERE operation='revert')
+        OR dispatch_id IN (SELECT dispatch_id FROM pending_reverts)`)
       .all() as Array<Pick<DispatchRecord,'dispatchId'|'executor'|'nativeSessionId'|'mode'|'workdir'|'workspaceKind'|'sourceCwd'>>;
+  }
+
+  latestRevertTarget(rec: DispatchRecord): DispatchRecord | null {
+    // A failed resume rejected before it got a native message (including
+    // discovery of a legacy stage) must not make the real target unreachable.
+    const latest = this.db.prepare(`SELECT dispatch_id FROM dispatches WHERE conversation_id=?
+      AND executor='opencode' AND native_session_id=? AND NOT (status='failed' AND native_turn_id='')
+      ORDER BY created_ms DESC, rowid DESC LIMIT 1`).get(rec.conversationId,rec.nativeSessionId);
+    return latest ? this.getDispatch(String(latest.dispatch_id)) : null;
   }
 
   findLatestInLineage(
@@ -1269,6 +1350,7 @@ export class SupervisorStore {
     kind: string;
     message: string;
     attemptedMs: number;
+    leaseUntilMs: number;
     retryCount: number;
     createdMs: number;
   }> {
@@ -1299,42 +1381,40 @@ export class SupervisorStore {
       kind: String(r.kind),
       message: String(r.message),
       attemptedMs: Number(r.attempted_ms || 0),
+      leaseUntilMs: Number(r.lease_until_ms || 0),
       retryCount: Number(r.retry_count || 0),
       createdMs: Number(r.created_ms || 0),
     }));
   }
 
-  claimNotification(id: string, expectedAttemptedMs: number): boolean {
+  // Allow the agentapi timeout (60s), termination and the acknowledgement
+  // write to finish even when a replacement notifier is already listening.
+  claimNotification(id: string, expectedAttemptedMs: number): string | null {
+    if (this.closed) return null;
+    const token = randomUUID();
+    const now = Date.now();
+    const res = this.db.prepare(`UPDATE notifications SET attempted_ms=?, lease_token=?, lease_until_ms=?
+      WHERE id=? AND status='pending' AND attempted_ms=? AND lease_until_ms<=?`)
+      .run(now, token, now + 90_000, id, expectedAttemptedMs, now);
+    return Number(res.changes) === 1 ? token : null;
+  }
+
+  markNotificationDelivered(id: string, token: string): boolean {
     if (this.closed) return false;
-    const res = this.db
-      .prepare("UPDATE notifications SET attempted_ms = ? WHERE id = ? AND status = 'pending' AND attempted_ms = ?")
-      .run(Date.now(), id, expectedAttemptedMs);
-    return Number(res.changes || 0) === 1;
+    const result = this.db.prepare(`UPDATE notifications
+      SET status='delivered', last_error='', lease_token='', lease_until_ms=0
+      WHERE id=? AND status='pending' AND lease_token=?`).run(id,token);
+    return Number(result.changes) === 1;
   }
 
-  markNotificationAttempted(id: string): void {
-    if (this.closed) return;
-    this.db.prepare('UPDATE notifications SET attempted_ms = ? WHERE id = ?').run(Date.now(), id);
-  }
-
-  markNotificationDelivered(id: string): void {
-    if (this.closed) return;
-    this.db
-      .prepare("UPDATE notifications SET status = 'delivered', last_error = '' WHERE id = ? AND status = 'pending'")
-      .run(id);
-  }
-
-  markNotificationRetryFailed(id: string, errMsg: string, maxRetries = 10): boolean {
+  markNotificationRetryFailed(id: string, errMsg: string, maxRetries = 10, token = ''): boolean {
     if (this.closed) return false;
-    const row = this.db.prepare('SELECT retry_count FROM notifications WHERE id = ?').get(id) as
-      | { retry_count?: number }
-      | undefined;
-    const nextRetry = Number(row?.retry_count || 0) + 1;
-    const finalStatus = nextRetry >= maxRetries ? 'failed' : 'pending';
-    this.db
-      .prepare('UPDATE notifications SET retry_count = ?, last_error = ?, status = ?, attempted_ms = ? WHERE id = ?')
-      .run(nextRetry, errMsg.slice(0, 500), finalStatus, Date.now(), id);
-    return finalStatus === 'failed';
+    const result = this.db.prepare(`UPDATE notifications SET retry_count=retry_count+1,
+      last_error=?, status=CASE WHEN retry_count+1 >= ? THEN 'failed' ELSE 'pending' END,
+      attempted_ms=?, lease_token='', lease_until_ms=0
+      WHERE id=? AND status='pending' AND lease_token=? RETURNING status`)
+      .get(errMsg.slice(0, 500), maxRetries, Date.now(), id, token);
+    return result?.status === 'failed';
   }
 
   expireStaleNotifications(ttlMs = 24 * 3600 * 1000): number {

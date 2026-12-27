@@ -16,6 +16,7 @@ import { buildSync } from 'esbuild';
 const source = fileURLToPath(new URL('../',import.meta.url));
 const current = JSON.parse(fs.readFileSync(path.join(source,'package.json'))).version;
 const next = '99.4.0';
+const releases = 'https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases/';
 const temp = fs.mkdtempSync(path.join(os.tmpdir(),'supervisor-updates-'));
 after(()=>fs.rmSync(temp,{recursive:true,force:true}));
 const file = path.join(temp,'test.mjs');
@@ -49,7 +50,14 @@ function mockGitHub(t,fn) {
 }
 const release=(tag,assets=[])=>({draft:false,prerelease:false,tag_name:tag,assets,
   body:'Example release',html_url:'https://invalid.example'});
-const metadata=(url,assets=[])=>response(release((url.pathname.includes('openai')?'rust-v':'v')+next,assets));
+const metadata=(url,assets=[])=>{
+  if (url.hostname==='registry.npmjs.org') {
+    const name=decodeURIComponent(url.pathname.slice(1,-7));
+    return response({name,version:name==='@opencode/cli'?'2.6.7':next});
+  }
+  if (url.hostname==='github.com') return response({},302,{location:releases+'tag/v'+next});
+  return response(release((url.pathname.includes('openai')?'rust-v':'v')+next,assets));
+};
 function setup(t) {
   const home=fs.mkdtempSync(path.join(temp,'host-'));
   const original={...process.env};
@@ -98,29 +106,30 @@ test('startup is shared for 30 minutes, manual refresh bypasses cache, settings 
   service.start();
   second.service.start();
   const initial=await idle();
-  assert.equal(urls.length,3);
-  assert.ok(initial.items.every(x=>x.latest===next));
+  assert.equal(urls.length,4);
+  assert.ok(initial.items.every(x=>x.latest===(x.component==='opencode'?'2.6.7':next)));
   assert.equal(initial.items[0].current,null);
   assert.equal(initial.items[0].source,'未知来源');
   assert.match(initial.items[2].blocked,/安装包/);
   second.service.start();
-  assert.equal(urls.length,3);
+  assert.equal(urls.length,4);
   const cached=store.getKV('updates.stable').value;
   cached.codex.checkedMs-=1_800_001;
   store.setKV('updates.stable',cached);
   second.service.start();
   await second.idle();
-  assert.equal(urls.length,4);
+  assert.equal(urls.length,5);
   await service.handle({action:'check'});
   await idle();
-  assert.equal(urls.length,7);
+  assert.equal(urls.length,9);
   await service.handle({action:'settings',auto_check:false});
   const third=open();
   store.setKV('updates.stable',null);
   third.service.start();
   assert.equal((await third.status()).autoCheck,false);
-  assert.equal(urls.length,7);
-  assert.ok(urls.every(u=>u.startsWith('https://api.github.com/repos/')));
+  assert.equal(urls.length,9);
+  assert.equal(urls.filter(u=>u.startsWith('https://api.github.com/repos/')).length,2);
+  assert.equal(urls.filter(u=>u.startsWith('https://registry.npmjs.org/')).length,5);
 });
 
 test('preview channel excludes drafts, normalizes Codex tags and ignores external release links',async t=>{
@@ -145,7 +154,7 @@ test('a failed network check never becomes an install target and a retry clears 
   mockGitHub(t,url=>{
     if(pass) return metadata(url);
     if (url.pathname.includes('openai')) throw Error('private network detail');
-    if (url.pathname.includes('opencode')) return response({},429);
+    if (url.pathname.includes('opencode')) return response({},503);
     return response(release('v1.3.0-alpha'));
   });
   service.start();
@@ -194,7 +203,7 @@ test('confirmed self-update revalidates the exact release and stages the verifie
     digest:'sha256:'+createHash('sha256').update(bytes).digest('hex')};
   let gate;
   const urls=mockGitHub(t,async url=>{
-    if (url.hostname==='github.com') return response(bytes);
+    if (url.hostname==='github.com' && url.pathname.includes('/download/')) return response(bytes);
     if (gate) await gate;
     return metadata(url,[asset]);
   });
@@ -204,7 +213,7 @@ test('confirmed self-update revalidates the exact release and stages the verifie
   const install={action:'install',components:['supervisor'],confirmation:preview.confirmation};
   await assert.rejects(other.service.handle(install),/确认/);
   await assert.rejects(service.handle({...install,components:['supervisor','supervisor']}));
-  assert.equal(urls.length,3);
+  assert.equal(urls.length,4);
   let unlock;
   gate=new Promise(res=>{unlock=res;});
   assert.equal((await service.handle(install)).installing,true);
@@ -219,7 +228,7 @@ test('confirmed self-update revalidates the exact release and stages the verifie
   assert.equal(JSON.parse(fs.readFileSync(path.join(root,'plugin.json'))).version,next);
   assert.equal(store.updateJob(),null);
   await assert.rejects(service.handle(install));
-  assert.equal(urls.length,5);
+  assert.equal(urls.length,7);
 });
 
 test('a live task, approval or overlapping session operation blocks installation before any download',async t=>{
@@ -233,7 +242,7 @@ test('a live task, approval or overlapping session operation blocks installation
     VALUES ('task','other','codex','running','','','/folder','/folder',1,1)`);
   assert.ok((await status()).items[2].blocked);
   await assert.rejects(service.handle({action:'install',confirmation:snapshot.confirmation,components:['supervisor']}));
-  assert.equal(urls.length,3);
+  assert.equal(urls.length,4);
   assert.ok(store.updateBlock('codex'));
   assert.equal(store.updateBlock('opencode'),undefined);
   db.exec(`UPDATE dispatches SET status='completed';
@@ -300,7 +309,267 @@ test('a changed release checksum after confirmation stops before downloading or 
   await service.handle({action:'install',components:['supervisor'],confirmation});
   const result=await idle();
   assert.equal(result.items[2].phase,'failed');
-  assert.equal(requests.length,4);
+  assert.equal(requests.length,6);
   assert.equal(fs.readFileSync(path.join(root,'dist/server.mjs'),'utf8'),'test');
   await assert.rejects(service.handle({action:'install',components:['supervisor'],confirmation}));
+});
+
+test('v1.2.0 failed checks recover instantly via independent stable metadata when GitHub REST is exhausted',async t=>{
+  const {store,service,open,idle}=setup(t);
+  const legacy=Object.fromEntries(['supervisor','codex','opencode'].map(k=>[k,{
+    checkedMs:Date.now(),error:'GitHub 限制了请求，请稍后重试。',
+  }]));
+  store.setKV('updates.stable',legacy);
+  store.setKV('updates.apiResume',Date.now()+900000);
+  const requests=mockGitHub(t,url=>url.hostname==='github.com'
+    ? response({},302,{location:releases+'tag/v'+current}):metadata(url));
+  service.start();
+  const first=await idle();
+  assert.equal(requests.length,3);
+  assert.ok(first.items.every(i=>i.latest&&!i.error&&!i.retryAtMs&&!i.stale));
+  assert.ok(first.githubRetryAtMs>Date.now());
+  assert.equal(first.retryAtMs,undefined);
+  await service.handle({action:'check'});
+  const rechecked=await idle();
+  assert.ok(rechecked.retryAtMs>Date.now());
+  const other=open();
+  await other.service.handle({action:'check'});
+  await other.idle();
+  assert.equal(requests.length,6);
+  assert.equal(requests.filter(url=>url.includes('api.github.com')).length,0);
+});
+
+test('shared REST limit honors server reset, keeps last verified result and never authorizes a stale installation',async t=>{
+  const {service,open,idle,store}=setup(t);
+  const asset={name:'antigravity-agent-supervisor.tar.gz',state:'uploaded',size:42,digest:'sha256:'+'a'.repeat(64)};
+  const serverDate=Date.parse('2026-01-01T10:00:00Z');
+  let limited=false;
+  const requests=mockGitHub(t,url=>{
+    if(limited && url.hostname==='api.github.com') return response({},403,{
+      'x-ratelimit-remaining':'0','x-ratelimit-reset':String(serverDate/1000+600),date:new Date(serverDate).toUTCString(),
+    });
+    return metadata(url,[asset]);
+  });
+  service.start();
+  const before=await idle();
+  assert.ok(before.confirmation);
+  const start=Date.now();
+  limited=true;
+  await service.handle({action:'check'});
+  const result=await idle();
+  assert.ok(result.githubRetryAtMs>=start+600000 && result.githubRetryAtMs<=Date.now()+602000);
+  assert.equal(result.items[2].retryAtMs,result.githubRetryAtMs);
+  assert.equal(result.items[2].stale,true);
+  assert.equal(result.items[2].available,false);
+  assert.equal(result.items[2].latest,next);
+  assert.equal(result.items[2].checkedMs,before.items[2].checkedMs);
+  assert.equal(result.confirmation,undefined);
+  assert.ok(result.items.slice(0,2).every(i=>!i.error&&!i.stale));
+  await assert.rejects(service.handle({action:'install',components:['supervisor'],confirmation:before.confirmation}));
+  const other=open();
+  const count=requests.length;
+  await other.service.handle({action:'settings',prerelease:true});
+  const preview=await other.idle();
+  assert.equal(requests.length,count);
+  assert.ok(preview.items.every(i=>i.stale&&i.retryAtMs===result.githubRetryAtMs));
+  assert.equal(preview.retryAtMs,result.githubRetryAtMs);
+  await other.service.handle({action:'check'});
+  assert.equal(requests.length,count);
+  assert.equal(store.updateJob(),null);
+});
+
+test('one 429 with Retry-After stops the rest of the preview batch, recovery after expiry is automatic',async t=>{
+  const {service,idle,store}=setup(t);
+  let limited=true;
+  const requests=mockGitHub(t,url=>{
+    if(limited) return response({},429,{'retry-after':'180'});
+    const tag=(url.pathname.includes('openai')?'rust-v':'v')+next;
+    return response([release(tag)]);
+  });
+  const start=Date.now();
+  await service.handle({action:'settings',prerelease:true});
+  const snapshot=await idle();
+  assert.equal(requests.length,1);
+  assert.ok(snapshot.retryAtMs>=start+180000);
+  assert.ok(snapshot.items.every(i=>!i.latest&&!i.checkedMs&&!i.available&&i.retryAtMs));
+  limited=false;
+  store.setKV('updates.apiResume',start-1);
+  const cached=store.getKV('updates.preview').value;
+  for(const row of Object.values(cached))row.retryAtMs=start-1;
+  store.setKV('updates.preview',cached);
+  service.start();
+  const recovered=await idle();
+  assert.equal(requests.length,4);
+  assert.ok(recovered.items.every(i=>i.latest===next&&!i.error&&!i.stale&&!i.retryAtMs));
+});
+
+test('network outage after success retains previous version and installation outcome without allowing install',async t=>{
+  const {service,store,idle}=setup(t);
+  const checkedMs=Date.now()-300000;
+  store.setKV('updates.stable',{codex:{checkedMs,release:{version:next,notes:'prior',tag:'rust-v'+next}}});
+  store.setKV('updates.outcome',{at:Date.now(), progress:{codex:{phase:'success'}}});
+  mockGitHub(t,()=>{throw new Error('offline')});
+  await service.handle({action:'check'});
+  const snapshot=await idle();
+  const codex=snapshot.items[0];
+  assert.ok(codex.error&&codex.stale&&!codex.available);
+  assert.equal(codex.checkedMs,checkedMs);
+  assert.equal(codex.latest,next);
+  assert.match(codex.message,/更新已完成/);
+  assert.equal(snapshot.confirmation,undefined);
+});
+
+test('stable CLI install requires exact agreement between the canonical npm name, stable version and release page',async t=>{
+  const controller=new AbortController();
+  let name='not-the-package', version='0.180.0',tag='rust-v0.181.0';
+  const requests=mockGitHub(t,url=>url.hostname==='registry.npmjs.org'
+    ? response({name,version,dist:{tarball:'https://example.invalid'}})
+    : response({},302,{location:'https://github.com/openai/codex/releases/tag/'+tag}));
+  const load=()=>latestRelease('codex',false,controller.signal,{installing:true});
+  await assert.rejects(load(),/包名称/);
+  name='@openai/codex';
+  await assert.rejects(load(),/同步/);
+  version='0.181.0-beta.1';
+  await assert.rejects(load(),/包名称/);
+  version='0.181.0';
+  assert.equal((await load()).version,version);
+  assert.ok(requests.every(s=>s==='https://registry.npmjs.org/@openai%2fcodex/latest' ||
+    s==='https://github.com/openai/codex/releases/latest'));
+});
+
+const verifiedAsset = {name:'antigravity-agent-supervisor.tar.gz', state:'uploaded',size:1024,digest:'sha256:'+'a'.repeat(64)};
+
+test('an offline result waits for SQLite, then atomically disables all stale targets without fetching twice', async t=>{
+  const {service,idle,store,open}=setup(t);
+  const other=open();
+  const blocker=new DatabaseSync(store.dbPath);
+  t.after(()=>blocker.close());
+  store.db.exec('PRAGMA busy_timeout=25');
+  let offline=false;
+  const requests=mockGitHub(t,url=>{
+    if(offline) throw Error('offline');
+    return metadata(url,[verifiedAsset]);
+  });
+  service.start();
+  const before=await idle();
+  assert.ok(before.confirmation);
+  offline=true;
+  const request=service.handle({action:'check'});
+  blocker.exec('BEGIN IMMEDIATE');
+  try {
+    await request;
+    await delay(180);
+    const during=await other.status();
+    assert.equal(during.checking,true);
+    assert.equal(during.confirmation,undefined);
+  } finally { blocker.exec('ROLLBACK'); }
+  const after=await idle();
+  assert.equal(requests.length,7);
+  assert.ok(after.items.every(row=>row.stale && row.error && !row.available));
+  assert.equal(after.confirmation,undefined);
+  assert.equal((await other.status()).confirmation,undefined);
+  assert.equal(after.items[2].checkedMs,before.items[2].checkedMs);
+});
+
+test('switching channels after a rate-limited install cannot reenable the paused component',async t=>{
+  const {service,idle}=setup(t);
+  let limited=false;
+  const requests=mockGitHub(t,url=>limited && url.hostname==='api.github.com'
+    ? response({},429,{'retry-after':'100'}) : metadata(url,[verifiedAsset]));
+  service.start();
+  const before=await idle();
+  limited=true;
+  await service.handle({action:'install',components:['supervisor'],confirmation:before.confirmation});
+  const failure=await idle();
+  assert.equal(failure.items[2].phase,'failed');
+  assert.ok(failure.items[2].retryAtMs>Date.now());
+  for(const prerelease of [true,false]) {
+    await service.handle({action:'settings',prerelease});
+    await idle();
+  }
+  const after=await idle();
+  assert.equal(after.items[2].available,false);
+  assert.equal(after.items[2].retryAtMs,after.githubRetryAtMs);
+  assert.equal(after.confirmation,undefined);
+  assert.ok(after.items.slice(0,2).every(i=>!i.stale && !i.retryAtMs));
+  assert.equal(requests.filter(x=>x.includes('/download/')).length,0);
+});
+
+test('a fresh supervisor check clears only its failed install even if the CLI registry is offline',async t=>{
+  const {service,idle}=setup(t);
+  let failedHost='';
+  mockGitHub(t,url=>{
+    if(url.hostname===failedHost)throw Error('offline');
+    return metadata(url,[verifiedAsset]);
+  });
+  service.start();
+  const before=await idle();
+  failedHost='api.github.com';
+  await service.handle({action:'install',components:['supervisor'],confirmation:before.confirmation});
+  const failure=await idle();
+  assert.equal(failure.items[2].phase,'failed');
+  assert.equal(failure.confirmation,undefined);
+  failedHost='registry.npmjs.org';
+  await service.handle({action:'check'});
+  const after=await idle();
+  assert.ok(after.items.slice(0,2).every(i=>i.stale));
+  assert.ok(after.items[2].available && !after.items[2].phase);
+  assert.ok(after.confirmation);
+});
+
+test('a failed offline precheck cannot be cleared by changing the preview preference', async t=>{
+  const {service,store,idle}=setup(t);
+  let online=true;
+  const reqs=mockGitHub(t,url=>{
+    if(!online)throw new Error('offline');
+    return metadata(url,[verifiedAsset]);
+  });
+  service.start();
+  const first=await idle();
+  online=false;
+  const install={action:'install',components:['supervisor'],confirmation:first.confirmation};
+  await service.handle(install);
+  assert.equal((await idle()).items[2].phase,'failed');
+  await service.handle({action:'settings',prerelease:true});
+  await idle();
+  await service.handle({action:'settings',prerelease:false});
+  const returned=await idle();
+  assert.equal(returned.confirmation,undefined);
+  assert.ok(returned.items[2].stale && !returned.items[2].available);
+  await assert.rejects(service.handle(install),/确认/);
+  assert.equal(reqs.filter(url=>url.includes('/download/')).length,0);
+  online=true;
+  await service.handle({action:'check'});
+  const fresh=await idle();
+  assert.ok(fresh.confirmation && !fresh.items[2].stale);
+  assert.equal(store.updateJob(),null);
+});
+
+test('startup retries a busy database once across panels, respecting disabled checks and shutdown', async t=>{
+  const {service,store,open,idle}=setup(t);
+  const other=open();
+  const blocker=new DatabaseSync(store.dbPath);
+  t.after(()=>blocker.close());
+  const reqs=mockGitHub(t,url=>metadata(url,[verifiedAsset]));
+  blocker.exec('BEGIN IMMEDIATE');
+  try {
+    service.start(); service.start(); other.service.start();
+    const pending=await service.handle({action:'status'});
+    assert.equal(pending.checking,true);
+    assert.equal(pending.confirmation,undefined);
+  } finally { blocker.exec('ROLLBACK'); }
+  assert.equal(reqs.length,0);
+  await delay(500);
+  assert.ok((await idle()).items.every(i=>i.latest));
+  assert.equal(reqs.length,4);
+  store.setKV('updates.stable',{});
+  blocker.exec('BEGIN IMMEDIATE');
+  try { service.start(); other.service.start(); }
+  finally { blocker.exec('ROLLBACK'); }
+  await other.service.close();
+  store.setKV('updates.settings',{autoCheck:false,prerelease:false});
+  await delay(300);
+  assert.equal(reqs.length,4);
+  assert.equal(service.startupRetry,undefined);
+  assert.equal(other.service.startupRetry,undefined);
 });

@@ -107,6 +107,12 @@ async function exercisePanel(html, serverVersion, unscoped) {
         ok(snapshot(args.conversation_id || 'A'));
       }
       else if (params.name === 'list_dispatch_conversations') {
+        if (args.dispatch_id) {
+          check(args.scope==='current_chat' && args.dispatch_id==='id-B' && args.conversation_id==='B' && args.cwd===cwd,
+            'Single deletion preview not scoped to the selected task');
+          ok({dispatchId:args.dispatch_id,createdMs:100,turnCount:17,fingerprint:'one-fp-B'});
+          return;
+        }
         if (args.scope === 'current_chat') {
           locals.push(args);
           ok({ conversations:[current(args.conversation_id)], fingerprint:'local-fp-' + args.conversation_id });
@@ -246,12 +252,15 @@ async function exercisePanel(html, serverVersion, unscoped) {
       deletions[0].dispatch_id === 'old-203', 'Single native deletion not tied to preview');
   await waitFor(() => !$(local).disabled, 'new preview after single deletion');
   click('#modal-sessions-close');
-  await flush();
+  // Start a new preview immediately, before the queued modal close event.
   const mainDelete = '#pane-inner [data-delete-task="id-B"]';
   click(mainDelete);
+  dialog().dispatchEvent(new Event('close')); // Force the late-event order deterministically.
+  await waitFor(()=>$(mainDelete).textContent.includes('17 轮'),'main deletion scope');
+  check(deletions.length===1,'Main deletion lacked a second confirmation');
   click(mainDelete);
   await waitFor(() => deletions.length === 2, 'main panel deletion');
-  check(!deletions[1].delete_native, 'Main panel inherited native deletion opt-in');
+  check(!deletions[1].delete_native && deletions[1].preview_fingerprint === 'one-fp-B', 'Main panel did not respect the single preview');
 
   // A pre-Hook input can lack the injected CID. It must not undo a confirmed
   // host switch, even when A and B share the project directory.

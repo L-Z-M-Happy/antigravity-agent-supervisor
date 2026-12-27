@@ -5,6 +5,7 @@ import {
 } from './mcp-app-client.js';
 import { closeWorktreeDialog, reviewWorktree } from './worktree.js';
 import { wireResourceMonitor } from './resource-monitor.js';
+import { relatedSettings } from '../src/settings.js';
 import { wireUpdates } from './updates.js';
 import type { UpdateSnapshot } from '../src/update-types.js';
 import hljs from 'highlight.js/lib/core';
@@ -97,7 +98,24 @@ let awaitingExplicitBinding = false;
 let scopeEpoch = 0;
 // Host focus is a view choice, not a change to the user's saved executor.
 let focusedExecutor: Executor | null = null;
-const drafts = new Map<string, { text: string; attachments: File[]; mode: ComposerMode }>();
+interface ComposerDraft {
+  target: {
+    key: string; scope: string; exec: Executor; id?: string; session?: string;
+    workdir?: string; kind?: DispatchRecord['workspaceKind']; mode?: DispatchRecord['mode'];
+    title: string; policy: string;
+  };
+  text: string;
+  attachments: File[];
+  mode: ComposerMode;
+  delivery: 'queue' | 'steer';
+  requestId?: string;
+  receipt?: { continuation: boolean; readOnly: boolean };
+  error?: string;
+  job?: { reason?: string };
+}
+const drafts = new Map<string, ComposerDraft>();
+const lastDraft = new Map<string, string>();
+let currentDraft: ComposerDraft | null = null;
 let searchQuery = '';
 const HISTORY_PAGE_SIZE = 200;
 const HISTORY_MAX = 100_000;
@@ -119,7 +137,13 @@ let panelClosed = false;
 let effortSaveTimer: number | null = null;
 let settingsSaveTimer: number | null = null;
 let settingsSaveInFlight: Promise<void> | null = null;
-type SettingsJob = { cid: string; payload: Record<string, unknown> };
+type SettingsJob = {
+  cid: string;
+  scope: 'chat' | 'global';
+  base: GlobalDefaults & {updatedMs: number};
+  patch: Partial<GlobalDefaults>;
+};
+let pendingEffort: Partial<GlobalDefaults> | undefined;
 // Keep each conversation's write independent, even when another save is retrying.
 const settingsQueue = new Map<string, SettingsJob>();
 const failedSettings = new Set<string>();
@@ -134,6 +158,7 @@ let showAllConversations = false;
 let globalDeleteNative = false;
 let previewLoading = false;
 let sessionViewEpoch = 0;
+let sessionsDialogActive = false;
 type DispatchPreview = { conversations: DispatchConversation[]; fingerprint: string };
 let dispatchPreview: DispatchPreview | null = null;
 let armedClearScope = '';
@@ -141,10 +166,12 @@ let sessionFeedback: { text: string; tone: 'info' | 'ok' | 'err' } | null = null
 let armedClearKey = '';
 let armedClearTimer: number | null = null;
 let armedDeleteKey = '';
+type SingleDeletePreview = { dispatchId:string; createdMs:number; turnCount:number; fingerprint:string };
+let singleDeletePreview: SingleDeletePreview | undefined;
+let previewingDeleteId = '';
 let armedDeleteTimer: number | null = null;
 let armedRevertKey = '';
 let armedRevertTimer: number | null = null;
-let composerSubmitting = false;
 let composerAttachments: File[] = [];
 let clearingSessions = false;
 const deletingTaskIds = new Set<string>();
@@ -159,11 +186,17 @@ let workspaceDiff: (DiffResult & { dispatchId?: string; workdir: string }) | nul
 let diffRequestVersion = 0;
 const pendingRememberedDirs = new Map<string, string>();
 const confirmingIds = new Set<string>();
-const stagedReverts = new Map<string, { messageId: string; files: string[]; message: string }>();
+type RevertReview = {
+  messageId: string; files: string[]; message: string; staged: boolean; previewFingerprint?: string;
+};
+const stagedReverts = new Map<string, RevertReview & { instanceId?: string }>();
 const pendingOcActions = new Set<string>();
 let quotaFeedback = '';
 let steerDelivery: 'steer' | 'queue' = 'steer';
-let ocCommandArgs = '';
+// Command parameters are scoped to one turn. A search may change the
+// visible fallback without the user ever choosing it as a destination.
+const ocCommandDrafts = new Map<string, string>();
+let ocCommandTarget = '';
 const sessionHistoryCache = new Map<string, SessionTurnMessage[]>();
 const historyLoadingIds = new Set<string>();
 const answeringQuestions = new Set<string>();
@@ -868,11 +901,21 @@ async function ensureUiToken(force = false): Promise<string> {
 async function callTool<T = Record<string, unknown>>(
   name: string,
   args: Record<string, unknown> = {},
+  guard?: () => void,
 ): Promise<{ ok: boolean; data?: T; error?: string }> {
+  // Bind before awaiting the handshake. A token refresh must not retarget
+  // a pending action to a new task with the same caller-supplied ID.
+  if (name !== 'open_supervisor' && !args.expected_instance_id && state) {
+    const id = args.parent_dispatch_id || args.dispatch_id ||
+      (args.question_id && state.pendingQuestions.find(q => q.questionId === args.question_id)?.dispatchId);
+    const task = id ? state.tasks.find(t => t.dispatchId === id) : undefined;
+    if (task?.instanceId) args = { ...args, expected_instance_id:task.instanceId };
+  }
   const invokeOnce = async () => {
     if (!uiSessionToken && name !== 'ui_handshake') {
       if (!await ensureUiToken()) throw new Error(uiHandshakeError || '无法确认服务版本，请重载监管器。');
     }
+    guard?.();
     const wireArgs = uiSessionToken ? { ...args, _ui_token: uiSessionToken } : args;
     const res = await app.callServerTool({ name, arguments: wireArgs });
     const structured = (res as unknown as { structuredContent?: Record<string, unknown> }).structuredContent;
@@ -1005,13 +1048,14 @@ function ensureTaskDetail(task: DispatchRecord | null | undefined): void {
   })
     .then((res) => {
       if (epoch !== scopeEpoch || (pinnedConversationId || state?.conversationId || '') !== cid) return;
+      const live = state?.tasks.find(t => t.dispatchId === taskId);
+      if (!live || !sameTaskInstance(task, live)) return;
       if (!res.ok) {
+        if (res.error?.includes('已删除或替换')) void pollNow(false);
         showActionError(`加载任务详情失败：${res.error || '请稍后重试'}`);
         return;
       }
       if (!res.data || res.data.status === 'missing') return;
-      const live = state?.tasks.find((t) => t.dispatchId === taskId);
-      if (!live) return;
       const applied = applyStreamDelta(live, res.data);
       if (applied && res.data.versions) streamVersionsByTask.set(taskId, res.data.versions);
       if (applied && getSelectedTask()?.dispatchId === taskId && activeTab !== 'native') renderAll(false);
@@ -1021,28 +1065,15 @@ function ensureTaskDetail(task: DispatchRecord | null | undefined): void {
     });
 }
 
-function buildSettingsPayload(scope: 'chat' | 'global', explicitCid?: string): Record<string, unknown> | null {
-  if (!state) return null;
-  const cid = explicitCid || pinnedConversationId || state.conversationId || '';
-  if (!cid) return null;
-  // Server rejects scope=chat on _global; automatically promote to scope=global when in global view.
-  const effectiveScope: 'chat' | 'global' = scope === 'chat' && cid === '_global' ? 'global' : scope;
-  const src = effectiveScope === 'chat' ? state.settings : state.globalDefaults;
+function buildSettingsPayload(job: SettingsJob, patch: Partial<GlobalDefaults>) {
+  const changes = Object.fromEntries(Object.entries(patch).map(([key, value]) =>
+    [key.replace(/[A-Z]/g, c => '_' + c.toLowerCase()), value]));
   return {
-    conversation_id: cid,
-    scope: effectiveScope,
-    executor: src.executor,
-    workspace_mode: src.workspaceMode,
-    codex_policy: src.codexPolicy,
-    codex_model: src.codexModel,
-    codex_effort: src.codexEffort,
-    codex_speed: src.codexSpeed,
-    codex_sandbox: src.codexSandbox,
-    codex_approval: src.codexApproval,
-    opencode_policy: src.opencodePolicy,
-    opencode_model: src.opencodeModel,
-    opencode_variant: src.opencodeVariant,
-    opencode_agent: src.opencodeAgent,
+    conversation_id: job.cid,
+    scope: job.scope,
+    settings_revision: job.base.updatedMs,
+    base_values: Object.fromEntries(relatedSettings(patch).map(k => [k, job.base[k]])),
+    ...changes,
   };
 }
 
@@ -1050,41 +1081,52 @@ function hasPendingChatSettingsSave(): boolean {
   return Boolean(state && settingsQueue.has(state.conversationId));
 }
 
-// A submitted job remains in the queue until accepted or superseded. A new
-// conversation cannot replace another conversation's in-flight write.
 async function drainSettingsQueue(): Promise<void> {
   while (settingsQueue.size) {
     const [key, job] = settingsQueue.entries().next().value!;
-    for (let attempt = 0; attempt < 3 && settingsQueue.get(key) === job; attempt++) {
-      const res = await callTool<{ settings?: ChatSettings; globalDefaults?: GlobalDefaults }>('save_settings', job.payload);
-      if (settingsQueue.get(key) !== job) break;
+    // Edits made while the request is pending go into a separate patch.
+    const patch = job.patch;
+    job.patch = {};
+    const payload = buildSettingsPayload(job, patch);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const res = await callTool<Pick<SupervisorSnapshot,'settings'|'globalDefaults'>>('save_settings', payload);
       const saved = res.data?.settings;
+      const defaults = res.data?.globalDefaults;
       const current = state?.conversationId === job.cid;
       if (res.ok && saved?.conversationId === job.cid && Number.isSafeInteger(saved.updatedMs)) {
-        settingsQueue.delete(key);
+        const result = job.scope === 'global' ? defaults : saved;
+        const pending = Object.keys(job.patch).length > 0;
+        if (!pending) settingsQueue.delete(key);
+        else if (result) {
+          // Only rebase the fields this request changed. An intervening
+          // edit to a different pending field must still trigger a conflict.
+          const expected = {...job.base, ...patch};
+          const unchanged = relatedSettings(job.patch).every(k => expected[k] === result[k]);
+          job.base = unchanged ? {...result} : expected;
+        }
         failedSettings.delete(key);
         savedSettingsVersion++;
-        if (state && current && !hasPendingChatSettingsSave() && effortSaveTimer === null) {
-          state.settings = saved;
+        if (state && defaults && !settingsQueue.has('_global')) state.globalDefaults = defaults;
+        if (state && current && !hasPendingChatSettingsSave()) {
+          state.settings = { ...saved, ...pendingEffort };
           if (!failedSettings.has(job.cid)) clearActionError();
-        }
-        if (state && res.data?.globalDefaults && !settingsQueue.has('_global')) {
-          state.globalDefaults = res.data.globalDefaults;
+          renderAll(false);
         }
         break;
       }
       const message = res.error || '服务未确认配置版本';
-      if (attempt < 2) {
+      if (attempt < 2 && !message.includes('配置冲突')) {
         if (current) showActionError(`配置保存失败：${message}（正在自动重试 ${attempt + 1}/2…）`);
         await new Promise((resolve) => window.setTimeout(resolve, 300 * (attempt + 1)));
       } else {
         settingsQueue.delete(key);
         failedSettings.add(key);
-        if (state && current) {
+        if (state && (current || key === '_global')) {
           showActionError(`配置保存失败：${message}。请重新选择并保存设置。`, 0);
           state.fingerprint = '';
           void pollNow(false);
         }
+        break;
       }
     }
   }
@@ -1105,8 +1147,9 @@ function persistDebouncedEffort(): void {
   if (!state || effortSaveTimer === null) return;
   clearTimeout(effortSaveTimer);
   effortSaveTimer = null;
-  // The slider already changed the correct executor's field in state.settings.
-  applySettingsOptimistic({}, 'chat');
+  const patch = pendingEffort;
+  pendingEffort = undefined;
+  if (patch) applySettingsOptimistic(patch, 'chat');
 }
 
 // Never dispatch with a stale server-side sandbox, agent, or workspace policy.
@@ -1114,13 +1157,18 @@ async function confirmedDispatchSettings(epoch: number): Promise<ChatSettings | 
   if (!state || epoch !== scopeEpoch) return null;
   persistDebouncedEffort();
   const version = settingsEditVersion;
+  const {updatedMs, conversationId, ...expected} = state.settings;
   await flushSettingsSaves();
   if (!state || epoch !== scopeEpoch) return null;
   if (failedSettings.has(state.conversationId)) {
     showActionError('配置未保存，已阻止派单。请重新选择权限或其他设置并保存后再试。', 0);
     return null;
   }
-  if (version !== settingsEditVersion || effortSaveTimer !== null || hasPendingChatSettingsSave()) {
+  // A field merged from a second panel may change the chosen workspace,
+  // executor or permissions. A send in progress must not silently adopt it.
+  const saved = state.settings;
+  if (version !== settingsEditVersion || effortSaveTimer !== null || hasPendingChatSettingsSave() ||
+      (Object.keys(expected) as (keyof GlobalDefaults)[]).some(k => saved[k] !== expected[k])) {
     showActionError('提交期间设置发生变化，请核对配置后重新发送。');
     return null;
   }
@@ -1137,10 +1185,22 @@ function applySettingsOptimistic(
   if (scope === 'chat' && pinnedConversationId && state.conversationId && state.conversationId !== pinnedConversationId) {
     return;
   }
+  if (effortSaveTimer !== null) persistDebouncedEffort();
   const targetCid = scope === 'chat' ? state.conversationId || pinnedConversationId || '' : pinnedConversationId || state.conversationId || '';
   const effectiveScope: 'chat' | 'global' = scope === 'chat' && targetCid === '_global' ? 'global' : scope;
+  const key = effectiveScope === 'chat' ? targetCid : '_global';
+  const base = effectiveScope === 'chat' ? state.settings : state.globalDefaults;
+  const editingDraft = currentDraft && draftTargetMatches(currentDraft, getSelectedTask()) &&
+    currentDraft.target.policy === draftPolicy() && !currentDraft.job;
+  const job: SettingsJob = settingsQueue.get(key) ?? {
+    cid:targetCid, scope:effectiveScope, base:{...base}, patch:{},
+  };
+  Object.assign(job.patch, patch);
+  settingsQueue.set(key, job);
+  settingsEditVersion++;
   if (effectiveScope === 'chat') {
     state.settings = { ...state.settings, ...patch };
+    if (editingDraft && currentDraft && patch.executor === undefined) currentDraft.target.policy = draftPolicy();
   } else {
     state.globalDefaults = { ...state.globalDefaults, ...(patch as Partial<GlobalDefaults>) };
     if (targetCid === '_global') {
@@ -1159,12 +1219,6 @@ function applySettingsOptimistic(
     if (activeTab === 'native') renderNativeTab($('#pane-inner'));
   }
 
-  const payload = buildSettingsPayload(effectiveScope, targetCid);
-  if (payload && targetCid) {
-    const key = effectiveScope === 'chat' ? targetCid : '_global';
-    settingsQueue.set(key, { cid: targetCid, payload });
-    settingsEditVersion++;
-  }
   if (settingsSaveTimer !== null) clearTimeout(settingsSaveTimer);
   settingsSaveTimer = window.setTimeout(() => {
     settingsSaveTimer = null;
@@ -1174,6 +1228,7 @@ function applySettingsOptimistic(
 
 async function openFileInAntigravity(workdir: string, relPath: string): Promise<void> {
   if (!workdir || !relPath) return;
+  const epoch = scopeEpoch;
   // Prevent untrusted diff paths from escaping the task's workdir via absolute paths, drive letters, or '..' segments.
   if (
     !relPath ||
@@ -1202,9 +1257,9 @@ async function openFileInAntigravity(workdir: string, relPath: string): Promise<
       },
       passthrough as never,
     )) as { isError?: boolean } | undefined;
-    if (res?.isError) showActionError(`当前视图不支持直接打开文件预览：${full}`);
+    if (epoch === scopeEpoch && res?.isError) showActionError(`当前视图不支持直接打开文件预览：${full}`);
   } catch {
-    showActionError(`无法自动打开文件预览，请手动查看：${full}`);
+    if (epoch === scopeEpoch) showActionError(`无法自动打开文件预览，请手动查看：${full}`);
   }
 }
 
@@ -1356,7 +1411,7 @@ function paintEffortSlider(animatePop = false): void {
 
 function isResumableTask(task: DispatchRecord | null | undefined): boolean {
   return Boolean(
-    task && !task.external && task.status !== 'pending' && (task.status === 'running' || Boolean(task.nativeSessionId)),
+    task && !task.external && task.workspaceKind !== 'discarded' && task.status !== 'pending' && (task.status === 'running' || Boolean(task.nativeSessionId)),
   );
 }
 
@@ -1365,8 +1420,245 @@ function hasReadOnlyMode(task: DispatchRecord | null): boolean {
     (composerMode === 'auto' && task?.mode === 'read-only' && (task.status === 'running' || isResumableTask(task)));
 }
 
+function draftScope(): string {
+  return JSON.stringify([state?.conversationId, state?.activeCwd]);
+}
+
+function draftKey(exec: Executor, task: DispatchRecord | null): string {
+  return JSON.stringify([draftScope(), exec, task?.dispatchId || '', task?.createdMs, task?.instanceId]);
+}
+
+function sameTaskInstance(task: DispatchRecord, other: DispatchRecord): boolean {
+  return task.dispatchId === other.dispatchId && task.instanceId === other.instanceId && task.createdMs === other.createdMs;
+}
+
+function commandKey(task: DispatchRecord | null): string {
+  if (!task || task.executor !== 'opencode' || !task.nativeSessionId) return '';
+  return JSON.stringify([draftKey('opencode', task), task.nativeSessionId, task.workdir, task.workspaceKind, task.mode]);
+}
+
+function commandTargetChanged(task: DispatchRecord | null): boolean {
+  return Boolean(task && ((ocCommandTarget && ocCommandTarget !== commandKey(task)) ||
+    (getSelectedId('opencode') && getSelectedId('opencode') !== task.dispatchId)));
+}
+
+function draftPolicy(): string {
+  const s = state!.settings;
+  return JSON.stringify([s.workspaceMode, ...(activeExecutor() === 'codex'
+    ? [s.codexSandbox, s.codexApproval] : [s.opencodeAgent])]);
+}
+
+// Bind on the first edit, before a search, poll or host focus change can move the target.
+// A new edit gets its own identity. A late acknowledgement can only consume its own draft.
+function recordDraft(): void {
+  if (!state) return;
+  const text = $<HTMLTextAreaElement>('#composer-input').value;
+  if (!text && !composerAttachments.length) {
+    currentDraft = null;
+    return;
+  }
+  const task = getSelectedTask();
+  const exec = activeExecutor();
+  const target = currentDraft?.target || {
+    key: draftKey(exec, task), scope: draftScope(), exec, id: task?.dispatchId,
+    session: task?.nativeSessionId, kind: task?.workspaceKind, workdir: task?.workdir,
+    mode: task?.mode, title: task?.title || '新任务', policy: draftPolicy(),
+  };
+  currentDraft = { target, text, attachments: composerAttachments, mode: composerMode, delivery: steerDelivery };
+}
+
+function resetEditor(): void {
+  currentDraft = null;
+  const input = $<HTMLTextAreaElement>('#composer-input');
+  input.value = '';
+  input.style.height = '34px';
+  composerMode = 'auto';
+  steerDelivery = 'steer';
+  $('#composer-upload').textContent = '';
+  clearComposerAttachments();
+  showComposerError();
+  renderComposerAttachments();
+}
+
+function parkDraft(remember = false): void {
+  if (state && !currentDraft && $<HTMLTextAreaElement>('#composer-input').value) recordDraft();
+  if (currentDraft) {
+    const {key, scope} = currentDraft.target;
+    if (currentDraft.job) currentDraft.job.reason = '提交期间切换了任务，草稿已保留。';
+    drafts.set(key, currentDraft);
+    if (remember) lastDraft.set(scope, key);
+  }
+  if (!remember) resetEditor();
+}
+
+function restoreDraft(draft: ComposerDraft): void {
+  drafts.delete(draft.target.key);
+  currentDraft = draft;
+  const input = $<HTMLTextAreaElement>('#composer-input');
+  input.value = draft.text;
+  input.style.height = Math.min(112, Math.max(34, input.scrollHeight)) + 'px';
+  composerMode = draft.mode;
+  steerDelivery = draft.delivery;
+  composerAttachments = draft.attachments;
+  renderComposerAttachments();
+  showComposerError(draft.error);
+}
+
+function forgetParkedDraft(draft: ComposerDraft): void {
+  const {key, scope} = draft.target;
+  if (drafts.get(key) !== draft) return;
+  drafts.delete(key);
+  if (lastDraft.get(scope) === key) lastDraft.delete(scope);
+}
+
+// A successful dispatch may appear before the RPC acknowledgement, or after
+// a timeout. A new edit has a different request ID and cannot be consumed.
+function reconcileSentDrafts(): void {
+  if (!state) return;
+  for (const draft of [currentDraft, ...drafts.values()]) {
+    if (!draft?.requestId || !draft.receipt || draft.target.scope !== draftScope()) continue;
+    const task = state.tasks.find(t => t.dispatchId === draft.requestId);
+    if (!task || task.executor !== draft.target.exec || (draft.receipt.readOnly && task.mode !== 'read-only')) continue;
+    if (draft.receipt.continuation) {
+      if (!task.parentDispatchId || task.nativeSessionId !== draft.target.session ||
+          task.workdir !== draft.target.workdir) continue;
+    } else if (task.parentDispatchId || task.sourceCwd !== state.activeCwd) continue;
+    const prompt = draft.text.trim() || '请查看本条消息中的附件。';
+    if (task.prompt !== prompt && !(task.summaryOnly && Array.from(task.prompt).length === 400 && prompt.startsWith(task.prompt))) continue;
+    const names = task.attachmentNames || [];
+    if (names.length !== draft.attachments.length || names.some((n, i) => n !== draft.attachments[i].name)) continue;
+    forgetParkedDraft(draft);
+    if (draft === currentDraft) {
+      if (draftTargetMatches(draft, getSelectedTask())) setSelectedId(task.dispatchId, draft.target.exec);
+      resetEditor();
+    }
+  }
+}
+
+// History/search pages can omit a task without deleting it. Only detach files
+// on explicit removal or after our own confirmed session deletion succeeds.
+function draftAttachmentRelease(tasks: DispatchRecord[]): () => void {
+  const keys = new Set(tasks.flatMap(t => t.executor ? [draftKey(t.executor, t)] : []));
+  const affected = [...drafts.values(), currentDraft].filter((draft): draft is ComposerDraft =>
+    !!draft && !draft.job && !!draft.attachments.length && keys.has(draft.target.key));
+  return () => {
+    for (const draft of affected) {
+      if (draft.job || (currentDraft !== draft && drafts.get(draft.target.key) !== draft)) continue;
+      draft.requestId = undefined;
+      draft.receipt = undefined;
+      draft.attachments = [];
+      if (currentDraft === draft) {
+        if (!draft.text) resetEditor();
+        else {
+          clearComposerAttachments();
+          renderComposerAttachments();
+        }
+      } else if (!draft.text) forgetParkedDraft(draft);
+    }
+    renderParkedDrafts();
+  };
+}
+
+function renderParkedDrafts(): void {
+  const box = $<HTMLDetailsElement>('#composer-drafts');
+  const list = box.querySelector<HTMLElement>('.parked-drafts')!;
+  const scope = draftScope();
+  const local = [...drafts.values()].filter(d => state && d.target.scope === scope);
+  box.hidden = !local.length;
+  if (!local.length) box.open = false;
+  const bytes = local.reduce((n,d) => n + d.attachments.reduce((a,f) => a + f.size, 0), 0);
+  box.querySelector('summary')!.textContent = local.length
+    ? `当前对话草稿 · ${local.length} 份` + (bytes ? ' · 附件 ' + fmtBytes(bytes) : '') : '';
+  list.replaceChildren();
+  if (!box.open) return;
+  for (const draft of local) {
+    const row = document.createElement('div');
+    row.className = 'sess-row';
+    const info = document.createElement('div');
+    info.className = 'sess-row-info';
+    const title = document.createElement('strong');
+    title.className = 'sess-row-title';
+    title.textContent = (draft.target.exec === 'opencode' ? 'OpenCode' : 'Codex') + ' · ' + draft.target.title;
+    const details = document.createElement('div');
+    details.className = 'sess-note';
+    details.textContent = [draft.text.slice(0, 60), ...draft.attachments.map(f => f.name)].filter(Boolean).join(' · ');
+    info.append(title,details);
+    const restore = document.createElement('button');
+    restore.type = 'button';
+    restore.className = 'btn sm subtle';
+    restore.textContent = '取回';
+    restore.disabled = !!draft.job || !!currentDraft;
+    if (currentDraft) restore.title = '请先保存或清空当前输入';
+    const valid = () => scope === draftScope() && drafts.get(draft.target.key) === draft && !draft.job;
+    restore.onclick = () => {
+      if (currentDraft || !valid()) return;
+      box.open = false;
+      const original = state?.tasks.find(t => t.executor === draft.target.exec &&
+        draft.target.key === draftKey(draft.target.exec, t));
+      if (original) {
+        focusedExecutor = draft.target.exec;
+        setSelectedId(original.dispatchId, draft.target.exec);
+      }
+      restoreDraft(draft);
+      renderAll(false);
+    };
+    const discard = document.createElement('button');
+    discard.type = 'button';
+    discard.className = 'btn sm danger';
+    discard.textContent = draft.job ? '提交中' : '丢弃';
+    discard.disabled = !!draft.job;
+    let armed = false;
+    discard.onclick = () => {
+      if (!valid()) return;
+      if (!armed) {
+        armed = true;
+        discard.textContent = '确认丢弃？';
+        return;
+      }
+      forgetParkedDraft(draft);
+      showComposerError();
+      renderParkedDrafts();
+    };
+    row.append(info,restore,discard);
+    list.append(row);
+  }
+}
+
+function selectTask(id: string): void {
+  if (id !== getSelectedTask()?.dispatchId || currentDraft && id !== currentDraft.target.id) parkDraft();
+  setSelectedId(id);
+  if (activeExecutor() === 'opencode') ocCommandTarget = '';
+}
+
+function draftTargetMatches(d: ComposerDraft, task: DispatchRecord | null): boolean {
+  const t = d.target;
+  return t.key === draftKey(activeExecutor(), task) && t.kind === task?.workspaceKind &&
+    t.workdir === task?.workdir && t.mode === task?.mode && (!t.session || t.session === task?.nativeSessionId);
+}
+
+function composerBlock(task: DispatchRecord | null): string {
+  if (!state) return '';
+  if (currentDraft) {
+    if (!draftTargetMatches(currentDraft, task)) {
+      return '原草稿属于「' + currentDraft.target.title + '」。发送已暂停，请返回原任务或另建只读审查。';
+    }
+    if (currentDraft.target.policy !== draftPolicy()) return '草稿的权限、工作区或 Agent 设置已变化，请核对后继续。';
+  }
+  if (composerMode === 'auto' && task?.revertPending) return '本会话有未处理的回滚。请先在代码审查中核对。';
+  if (composerMode === 'auto' && task?.workspaceKind === 'discarded') return '原工作树已清理。请选择其他任务，或切换到新会话。';
+  if (composerMode === 'auto' && task?.mode === 'read-only' && !isResumableTask(task)) {
+    return '原只读任务没有可续聊的会话，请切换到新建只读审查。';
+  }
+  if (composerMode === 'auto' && task && stoppingTaskIds.has(task.dispatchId)) return '正在停止，已暂停发送。';
+  return '';
+}
+
 function renderComposerControls(): void {
   if (!state) return;
+  if (!currentDraft) {
+    const parked = drafts.get(draftKey(activeExecutor(), getSelectedTask()));
+    if (parked) restoreDraft(parked);
+  }
   const exec = activeExecutor();
   const st = state.settings;
   const cx = state.executors.codex;
@@ -1396,7 +1688,7 @@ function renderComposerControls(): void {
   // Sync Effort Slider stops with active model (never clobber thumb position mid-drag)
   if (!sliderDragging) {
     sliderStops = currentModelEfforts(exec);
-    const currentLevel = exec === 'codex' ? st.codexEffort || '' : st.opencodeVariant || '';
+    const currentLevel = exec === 'codex' ? pendingEffort?.codexEffort ?? st.codexEffort : pendingEffort?.opencodeVariant ?? st.opencodeVariant;
     const idx = sliderStops.indexOf(currentLevel);
     sliderIndex = idx >= 0 ? idx : 0;
     paintEffortSlider(false);
@@ -1424,7 +1716,7 @@ function renderComposerControls(): void {
   const modeBtn = document.getElementById('btn-composer-mode');
   const modeLbl = document.getElementById('composer-mode-label');
   const hasResumable = isResumableTask(task);
-  if (!hasResumable && composerMode === 'new-write') composerMode = 'auto';
+  const discarded = task?.workspaceKind === 'discarded';
   if (modeBtn && modeLbl) {
     if (composerMode === 'new-write') {
       modeBtn.className = 'inline-trigger mode-trigger is-new';
@@ -1434,6 +1726,10 @@ function renderComposerControls(): void {
       modeBtn.className = 'inline-trigger mode-trigger is-ro';
       modeLbl.textContent = '◎ 只读审查';
       modeBtn.title = '新建只读审查。再次点击可切回默认模式。';
+    } else if (discarded) {
+      modeBtn.className = 'inline-trigger mode-trigger';
+      modeLbl.textContent = '已清理';
+      modeBtn.title = '工作树已清理，点击切换到新会话。';
     } else {
       modeBtn.className = 'inline-trigger mode-trigger';
       modeLbl.textContent = hasResumable ? (readOnlyMode ? '只读续聊' : '续聊') : '新任务';
@@ -1496,6 +1792,20 @@ function syncComposerActionButtons(): void {
   const task = getSelectedTask(exec);
   const stoppable = Boolean(task && (task.status === 'running' || task.status === 'pending'));
   const hasDraft = Boolean(input.value.trim() || composerAttachments.length);
+  const busy = Boolean(currentDraft?.job);
+  renderParkedDrafts();
+  const block = composerBlock(task);
+  input.readOnly = busy;
+  sendBtn.disabled = busy || !!block;
+  $<HTMLButtonElement>('#composer-attach').disabled = busy;
+  $<HTMLButtonElement>('#btn-composer-mode').disabled = busy;
+  $<HTMLButtonElement>('#btn-steer-delivery').disabled = busy;
+  $('#composer-guard').hidden = !block;
+  $('#composer-guard-text').textContent = block;
+  $('#composer-review').hidden = busy || !block || !currentDraft ||
+    (draftTargetMatches(currentDraft, task) && currentDraft.target.policy === draftPolicy());
+  $('#composer-review').textContent = currentDraft && draftTargetMatches(currentDraft, task)
+    ? '确认使用当前设置' : '改为新建只读审查';
 
   if (!stoppable || !task) {
     stopBtn.hidden = true;
@@ -1505,7 +1815,7 @@ function syncComposerActionButtons(): void {
     return;
   }
 
-  const isStopping = task.status === 'running' && stoppingTaskIds.has(task.dispatchId);
+  const isStopping = stoppingTaskIds.has(task.dispatchId);
   stopBtn.hidden = false;
   stopBtn.disabled = isStopping;
   stopBtn.dataset.stopId = task.dispatchId;
@@ -1576,10 +1886,10 @@ function renderComposerAttachments(): void {
     const remove = document.createElement('button');
     remove.type = 'button';
     remove.textContent = '×';
-    remove.disabled = composerSubmitting;
+    remove.disabled = !!currentDraft?.job;
     remove.setAttribute('aria-label', '移除附件 ' + file.name);
     remove.addEventListener('click', () => {
-      if (composerSubmitting) return;
+      if (currentDraft?.job) return;
       const [removed] = composerAttachments.splice(index, 1);
       if (removed) {
         const preview = composerPreviewUrls.get(removed);
@@ -1592,6 +1902,7 @@ function renderComposerAttachments(): void {
           composerPreviewUrls.delete(removed);
         }
       }
+      recordDraft();
       showComposerError();
       renderComposerAttachments();
       $<HTMLTextAreaElement>('#composer-input').focus();
@@ -1603,7 +1914,7 @@ function renderComposerAttachments(): void {
 }
 
 function addComposerAttachments(files: File[]): void {
-  if (composerSubmitting || !files.length) return;
+  if (!state || currentDraft?.job || !files.length) return;
   const next = [...composerAttachments];
   let totalBytes = next.reduce((sum, f) => sum + (f.size || 0), 0);
   let retained = 0;
@@ -1625,13 +1936,16 @@ function addComposerAttachments(files: File[]): void {
       break;
     }
     if (retained + totalBytes + file.size > MAX_DRAFT_ATTACHMENT_BYTES) {
-      errors.push('本面板各对话的草稿附件合计最多 80 MiB。请先发送或移除已有附件。');
+      errors.push('本面板各对话的草稿附件合计最多 80 MiB。请在对应对话中管理草稿或移除附件。');
       break;
     }
     next.push(file);
     totalBytes += file.size;
   }
-  composerAttachments = next;
+  if (composerAttachments.length !== next.length) {
+    composerAttachments = next;
+    recordDraft();
+  }
   showComposerError(errors.join('；'));
   renderComposerAttachments();
   $<HTMLTextAreaElement>('#composer-input').focus();
@@ -1655,14 +1969,11 @@ async function encodeChunk(file: File, start: number, end: number): Promise<stri
 async function prepareAttachments(
   files: File[],
   scope: { conversation_id: string; cwd: string },
-  epoch: number,
+  checkScope: () => void,
   staged: Set<string>,
 ): Promise<AttachmentUpload[]> {
   const total = files.reduce((sum, file) => sum + file.size, 0);
   const uploads: AttachmentUpload[] = [];
-  const checkScope = () => {
-    if (epoch !== scopeEpoch || panelClosed) throw new Error('已取消跨对话的上传。');
-  };
   let sent = 0;
   for (const file of files) {
     checkScope();
@@ -1679,7 +1990,7 @@ async function prepareAttachments(
       const final = end === file.size;
       const res = await callTool<{ uploadId: string; offset: number; complete: boolean }>('stage_attachment', {
         ...scope, action: 'append', upload_id: uploadId, name, offset, data, final,
-      });
+      }, checkScope);
       if (!res.ok || !res.data?.uploadId) throw new Error(res.error || '附件上传失败，请重试。');
       staged.add(res.data.uploadId);
       checkScope();
@@ -1984,7 +2295,29 @@ function renderCompactRing(extraClass = ''): string {
   return `<span class="compact-ring${extraClass ? ` ${extraClass}` : ''}" aria-hidden="true">${COMPACT_RING_SVG}</span>`;
 }
 
+// Compression targets the newest turn even when the user opened a historical one.
+// Keep the temporary spinner separate from cached turn data and revision numbers.
+const pendingCompactions = new Set<string>();
+function compactionKey(task: DispatchRecord): string {
+  return JSON.stringify([task.conversationId, task.executor, task.nativeSessionId || task.dispatchId]);
+}
+
+function compressionView(task: DispatchRecord): DispatchRecord {
+  if (!task.nativeSessionId) return task;
+  const pending = pendingCompactions.has(compactionKey(task));
+  const latest = state?.tasks.find(t => t.executor === task.executor && t.nativeSessionId === task.nativeSessionId &&
+    (t.compactingState === 'running' || t.compactingState === 'queued')) ||
+    state?.tasks.find(t => t.executor === task.executor && t.nativeSessionId === task.nativeSessionId) || task;
+  if (!pending && latest === task) return task;
+  return {
+    ...task,
+    compactingState: pending ? 'running' : latest.compactingState,
+    compactingError: pending ? '' : latest.compactingError,
+  };
+}
+
 function renderContextMeter(task: DispatchRecord): string {
+  task = compressionView(task);
   const ctx = task.contextUsage;
   const used = ctx?.usedTokens || 0;
   const limit = ctx?.limitTokens || 0;
@@ -1993,7 +2326,8 @@ function renderContextMeter(task: DispatchRecord): string {
   const cacheHit = ctx && (ctx.cacheRead || 0) > 0 && used > 0 ? ` · 缓存 ${Math.round(((ctx.cacheRead || 0) / used) * 100)}%` : '';
   const compactCount = ctx?.compactions ? ` · 压缩×${ctx.compactions}` : '';
 
-  const canCompact = Boolean(task.nativeSessionId && !task.external && (task.executor === 'codex' || task.executor === 'opencode'));
+  const canCompact = Boolean(task.workspaceKind !== 'discarded' && task.nativeSessionId && !task.external &&
+    (task.executor === 'codex' || task.executor === 'opencode'));
   const isCompacting = task.compactingState === 'running';
   let compactBtn = '';
   if (canCompact) {
@@ -2012,7 +2346,7 @@ function renderContextMeter(task: DispatchRecord): string {
       <span>上下文 <strong>${used > 0 ? `${fmtTokens(used)}${limit > 0 ? ` / ${fmtTokens(limit)}` : ''}${pct != null ? ` (${pct}%)` : ''}` : '待上报'}</strong>${cacheHit}${compactCount}</span>
       <span style="display:inline-flex;gap:5px">
         ${compactBtn}
-        ${task.nativeSessionId && !task.external ? `<button type="button" class="btn sm subtle" data-fork="${esc(task.dispatchId)}" ${isCompacting || task.compactingState === 'queued' ? 'disabled title="请等待压缩结束再分叉"' : ''}>分叉</button>` : ''}
+        ${canCompact ? `<button type="button" class="btn sm subtle" data-fork="${esc(task.dispatchId)}" ${isCompacting || task.compactingState === 'queued' ? 'disabled title="请等待压缩结束再分叉"' : ''}>分叉</button>` : ''}
       </span>
     </div>
     ${pct != null ? `<div class="ctx-bar"><div class="ctx-bar-fill ${fillCls}" style="width:${Math.min(100, Math.max(2, pct))}%"></div></div>` : ''}
@@ -2063,6 +2397,16 @@ function renderQuestionField(field: QuestionField, id: string): string {
   </div>`;
 }
 
+function questionKey(q: PendingQuestion): string {
+  return JSON.stringify([q.conversationId, q.dispatchId, q.questionId, q.createdMs]);
+}
+
+function questionSignature(exec: Executor): string {
+  return JSON.stringify(state?.pendingQuestions.filter(q => q.executor === exec).map(q => [
+    questionKey(q), q.status, q.otherWindow, stoppingTaskIds.has(q.dispatchId), questionErrors.get(q.questionId),
+  ]));
+}
+
 function renderQuestionCard(q: PendingQuestion): string {
   const qErr = questionErrors.get(q.questionId);
   const id = esc(q.questionId);
@@ -2071,12 +2415,16 @@ function renderQuestionCard(q: PendingQuestion): string {
     `<button type="button" class="btn sm ${['decline', 'reject', 'cancel'].includes(o.value) ? 'danger' : 'primary'}"
       data-q-reply="${id}" data-q-val="${esc(o.value)}" title="${esc(o.description)}">${esc(o.label)}</button>`,
   ).join('');
-  const replying = answeringQuestions.has(q.questionId);
+  const owner = state?.tasks.find(t => t.dispatchId === q.dispatchId);
+  const stopping = stoppingTaskIds.has(q.dispatchId);
+  const replying = answeringQuestions.has(questionKey(q)) || q.otherWindow || stopping;
   return `<div class="alert-card" data-question-id="${id}">
     <div class="alert-title">${esc(q.title)} <span class="badge yellow">${q.executor === 'codex' ? 'Codex' : 'OpenCode'}</span></div>
+    <div class="alert-body">派单 · ${esc(owner?.title)} <code>${esc(q.dispatchId)}</code>${owner?.workdir ? '<br>目录 · ' + esc(owner.workdir) : ''}</div>
     <div class="alert-body">${esc(q.prompt)}</div>
     ${renderApprovalDiff(q)}
-    <fieldset class="q-controls" data-answer-fields="${id}" ${replying ? 'disabled' : ''}>
+    ${q.otherWindow ? '<div class="alert-body">请在发起任务的窗口中答复。</div>' : stopping ? '<div class="alert-body">正在停止，已暂停答复。</div>' : ''}
+    <fieldset class="q-controls" data-request-key="${esc(questionKey(q))}" data-answer-fields="${id}" ${replying ? 'disabled' : ''}>
       ${fields.length
         ? `${fields.map(f => renderQuestionField(f, q.questionId)).join('')}
            <div class="action-row"><button type="button" class="btn sm primary" data-qf-submit="${id}">提交回答</button></div>`
@@ -2119,8 +2467,11 @@ function collectFormAnswers(q: PendingQuestion, controls: HTMLFieldSetElement): 
 
 async function answerQuestion(q: PendingQuestion, controls: HTMLFieldSetElement, reply?: string): Promise<void> {
   const qid = q.questionId;
-  if (!state || answeringQuestions.has(qid)) return;
-  const epoch = scopeEpoch;
+  const key = questionKey(q);
+  if (!state || q.otherWindow || stoppingTaskIds.has(q.dispatchId) || answeringQuestions.has(key)) return;
+  const cwd = state.activeCwd;
+  const current = () => state?.activeCwd === cwd && state.conversationId === q.conversationId &&
+    state.pendingQuestions.some(item => questionKey(item) === key && item.status === 'open');
   let answers: string | Record<string, string[]>;
   try {
     answers = reply ?? collectFormAnswers(q, controls);
@@ -2130,7 +2481,7 @@ async function answerQuestion(q: PendingQuestion, controls: HTMLFieldSetElement,
     renderTasksTabPreservingScroll();
     return;
   }
-  answeringQuestions.add(qid);
+  answeringQuestions.add(key);
   controls.disabled = true;
   try {
     const res = await callTool('reply_question', {
@@ -2138,8 +2489,10 @@ async function answerQuestion(q: PendingQuestion, controls: HTMLFieldSetElement,
       answers,
       conversation_id: state.conversationId,
       cwd: state.activeCwd,
+    }, () => {
+      if (!current() || stoppingTaskIds.has(q.dispatchId)) throw new Error('问题状态已变化，已暂停发送。');
     });
-    if (epoch !== scopeEpoch) return;
+    if (!current()) return;
     if (res.ok) {
       controls.replaceChildren();
       questionErrors.delete(qid);
@@ -2156,12 +2509,9 @@ async function answerQuestion(q: PendingQuestion, controls: HTMLFieldSetElement,
     state.fingerprint = '';
     await pollNow(false);
   } finally {
-    answeringQuestions.delete(qid);
-    controls.disabled = false;
-    if (epoch === scopeEpoch) {
-      const current = document.querySelector<HTMLFieldSetElement>(`[data-answer-fields="${CSS.escape(qid)}"]`);
-      if (current) current.disabled = false;
-    }
+    answeringQuestions.delete(key);
+    // A host switch may have replaced the entire fieldset while the answer was in flight.
+    if (current() && activeTab === 'tasks') renderTasksTabPreservingScroll();
   }
 }
 
@@ -2585,6 +2935,7 @@ function paintCompactingUi(task: DispatchRecord): void {
 }
 
 function renderTaskProgress(task: DispatchRecord, nowMs = Date.now()): string {
+  task = compressionView(task);
   const info = computeTaskProgress(task, nowMs);
   const isCompacting = info.stageKey === 'compacting';
   const isActive = task.status === 'running' || isCompacting || task.compactingState === 'queued';
@@ -2615,6 +2966,7 @@ function renderTaskProgress(task: DispatchRecord, nowMs = Date.now()): string {
 }
 
 function patchLiveProgressDom(task: DispatchRecord): void {
+  task = compressionView(task);
   const host = document.getElementById('live-progress-host');
   if (!host) return;
   const info = computeTaskProgress(task, Date.now());
@@ -2818,8 +3170,10 @@ function renderTasksTab(container: HTMLElement): void {
     for (const fields of previousAnswers) {
       const key = fields.dataset.answerFields;
       if (!key) continue;
-      const target = container.querySelector(`[data-answer-fields="${CSS.escape(key)}"]`);
-      target?.replaceWith(fields);
+      const target = container.querySelector<HTMLFieldSetElement>(`[data-answer-fields="${CSS.escape(key)}"]`);
+      if (!target || target.dataset.requestKey !== fields.dataset.requestKey) continue;
+      fields.disabled = target.disabled;
+      target.replaceWith(fields);
     }
   };
   const questionsHtml = (state.pendingQuestions || [])
@@ -2850,7 +3204,7 @@ function renderTasksTab(container: HTMLElement): void {
     task.executor === 'opencode' ? `OpenCode${task.opencodeAgent ? ` (${task.opencodeAgent})` : ''}` : 'Codex',
     task.model ? task.model.split('/').pop()! : 'CLI 默认',
     task.effort || '默认思考',
-    task.workspaceKind === 'worktree' ? 'Worktree' : '原地',
+    task.workspaceKind === 'worktree' ? 'Worktree' : task.workspaceKind === 'discarded' ? 'Worktree 已清理' : '原地',
   ];
   if (task.executor === 'codex' && (task.codexSandbox !== 'inherit' || task.codexApproval !== 'inherit')) {
     const taskPerm = describeCodexPermission(task.codexSandbox, task.codexApproval);
@@ -2864,6 +3218,9 @@ function renderTasksTab(container: HTMLElement): void {
        <button type="button" class="btn sm danger" data-wt-act="preview_discard" data-wt-id="${esc(task.dispatchId)}">清理 Worktree</button>`
     : '';
 
+  const confirmingDelete = singleDeletePreview?.dispatchId === task.dispatchId && armedDeleteKey === task.dispatchId;
+  const deleting = deletingTaskIds.has(task.dispatchId);
+  const checkingDelete = previewingDeleteId === task.dispatchId;
   const heroHtml = `<section class="card">
     <div class="hero-head">
       <h2 class="hero-title">${esc(task.title)}</h2>
@@ -2880,6 +3237,7 @@ function renderTasksTab(container: HTMLElement): void {
       }
     </div>
     ${task.diffWarning ? `<div class="diff-warning" role="alert">${esc(task.diffWarning)}</div>` : ''}
+    ${task.workspaceKind === 'discarded' ? '<div class="diff-warning">原工作树已清理，仅保留历史记录。请核对目录后新建会话。</div>' : ''}
     <div id="live-progress-host">${renderTaskProgress(task, nowMs)}</div>
     <div id="live-ctx-host" data-ctx-sig="${esc(contextMeterSig(task))}">${renderContextMeter(task)}</div>
     <div class="action-row">
@@ -2888,7 +3246,7 @@ function renderTasksTab(container: HTMLElement): void {
       ${task.status === 'running' ? `<button type="button" class="btn sm danger" data-cancel-task="${esc(task.dispatchId)}" ${stoppingTaskIds.has(task.dispatchId) ? 'disabled' : ''}>${stoppingTaskIds.has(task.dispatchId) ? '停止中…' : '中止'}</button>` : ''}
       ${
         task.status !== 'running'
-          ? `<button type="button" class="btn sm ${armedDeleteKey === task.dispatchId ? 'danger' : 'subtle'}" data-delete-task="${esc(task.dispatchId)}" title="仅删除本会话所有轮次的监管器记录及附件副本，保留原生会话和工作树">${armedDeleteKey === task.dispatchId ? '确认删除整段记录？' : '删除记录'}</button>`
+          ? `<button type="button" class="btn sm ${confirmingDelete ? 'danger' : 'subtle'}" data-delete-task="${esc(task.dispatchId)}" ${checkingDelete || deleting ? 'disabled' : ''} title="仅删除本会话所有轮次的监管器记录及附件副本，保留原生会话和工作树">${deleting ? '删除中…' : checkingDelete ? '正在核对…' : confirmingDelete ? '确认删除整段 ' + singleDeletePreview!.turnCount + ' 轮记录及草稿附件？' : '删除记录'}</button>`
           : ''
       }
       ${task.workdir ? `<span style="font-size:11px;color:var(--ink-3);font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%" title="${esc(task.workdir)}">${esc(task.workdir.split('/').slice(-2).join('/'))}</span>` : ''}
@@ -2995,14 +3353,12 @@ function renderTasksTab(container: HTMLElement): void {
   restoreControls();
   renderedTaskId = task.dispatchId;
   renderedTaskStatus = task.status;
-  renderedQuestionSig = (state.pendingQuestions || [])
-    .filter((q) => q.executor === exec)
-    .map((q) => `${q.questionId}:${q.status}:${questionErrors.get(q.questionId) || ''}`)
-    .join(',');
+  renderedQuestionSig = questionSignature(exec);
   renderedHeroSig = computeTaskHeroSig(exec, task);
 }
 
 function contextMeterSig(task: DispatchRecord): string {
+  task = compressionView(task);
   const c = task.contextUsage;
   return [
     task.dispatchId,
@@ -3021,13 +3377,16 @@ function contextMeterSig(task: DispatchRecord): string {
 function computeTaskHeroSig(exec: Executor, task: DispatchRecord): string {
   const pendingIds = (state?.tasks || [])
     .filter((t) => t.status === 'pending')
-    .map((t) => [t.dispatchId, t.revision, t.needsWorkspaceConfirmation, t.sourceCwd].join(':'))
+    .map((t) => [t.dispatchId, t.instanceId, t.revision, t.needsWorkspaceConfirmation, t.sourceCwd].join(':'))
     .join(',');
   const groupSig = groupedVisibleTasks(exec)
     .map((g) => `${g.task.dispatchId}:${g.turnCount}:${g.task.status}`)
     .join(',');
   return [
     pendingIds,
+    task.instanceId, task.createdMs,
+    pendingIds && state?.executors.codex.available,
+    pendingIds && state?.executors.opencode.available,
     groupSig,
     state?.hasMore,
     task.summaryOnly ? 'sum' : 'full',
@@ -3234,13 +3593,15 @@ function renderDiffLines(patch: string, filePath = ''): string {
     .join('');
 }
 
-function isOcSessionBusy(task: DispatchRecord): boolean {
+function isOcSessionBusy(task: DispatchRecord, resolvingRevert = false): boolean {
   if (pendingOcActions.has(task.nativeSessionId)) return true;
+  if (!resolvingRevert && state?.tasks.some(t => t.revertPending && t.nativeSessionId === task.nativeSessionId)) return true;
   return Boolean(state?.tasks.some(t => t.executor === 'opencode' && t.nativeSessionId === task.nativeSessionId &&
     (t.status === 'running' || t.compactingState === 'running' || t.compactingState === 'queued')));
 }
 
 function currentWorkspaceDiff(task: DispatchRecord | null): typeof workspaceDiff {
+  if (task?.workspaceKind === 'discarded') return null;
   return workspaceDiff && workspaceDiff.dispatchId === task?.dispatchId &&
     workspaceDiff.workdir === (task?.workdir || state?.activeCwd) ? workspaceDiff : null;
 }
@@ -3257,6 +3618,7 @@ async function loadDiff(task: DispatchRecord | null, workspace: boolean): Promis
   });
   const current = getSelectedTask();
   if (epoch !== scopeEpoch || version !== diffRequestVersion || current?.dispatchId !== task?.dispatchId ||
+      (task && current && !sameTaskInstance(task, current)) ||
       workdir !== (current?.workdir || state.activeCwd)) return;
   if (!res.ok || !res.data?.files) {
     showActionError(`刷新 Diff 失败：${res.error || '未知错误'}`);
@@ -3274,6 +3636,19 @@ async function loadDiff(task: DispatchRecord | null, workspace: boolean): Promis
   renderAll(false);
 }
 
+function visibleDiffs(files: DiffFile[]) {
+  const q = diffFilter.trim().toLowerCase();
+  return q ? files.filter(f => f.path.toLowerCase().includes(q) || f.oldPath?.toLowerCase().includes(q)) : files;
+}
+
+function patchCopyWarning(file: DiffFile): string {
+  if (file.truncated || !file.patch) return '预览不完整';
+  // Older stored snapshots and native patches may have no copyUnavailable flag.
+  if (file.copyUnavailable === 'binary' || /^Binary files .* differ$/m.test(file.patch)) return '二进制摘要';
+  if (file.copyUnavailable === 'encoding' || file.patch.includes('\uFFFD')) return '编码未确认';
+  return '';
+}
+
 function buildDiffCardsHtml(task: DispatchRecord | null, filtered: DiffFile[]): string {
   const workspace = currentWorkspaceDiff(task);
   const warning = workspace ? workspace.warning : task?.diffWarning;
@@ -3285,7 +3660,7 @@ function buildDiffCardsHtml(task: DispatchRecord | null, filtered: DiffFile[]): 
       : workspace ? '当前工作区暂无变更' : '本轮暂无代码变更';
     return `<div class="empty-state"><h4>${message}</h4></div>`;
   }
-  const openDir = task?.workdir || state?.activeCwd || '';
+  const openDir = task?.workspaceKind === 'discarded' ? '' : task?.workdir || state?.activeCwd || '';
   return filtered
     .map((f, idx) => {
       const km =
@@ -3297,6 +3672,7 @@ function buildDiffCardsHtml(task: DispatchRecord | null, filtered: DiffFile[]): 
               ? { text: 'R', cls: 'yellow' }
               : { text: 'M', cls: 'blue' };
       const diffKey = `diff:${task?.dispatchId || '_ws'}:${f.path}`;
+      const unavailable = patchCopyWarning(f);
       const isOpen = diffExpandAll ? !userClosedDiffKeys.has(diffKey) : userOpenKeys.has(diffKey);
       return `<details class="diff-file-card" data-diff-key="${esc(diffKey)}" ${isOpen ? 'open' : ''}>
         <summary class="diff-file-head">
@@ -3304,7 +3680,7 @@ function buildDiffCardsHtml(task: DispatchRecord | null, filtered: DiffFile[]): 
           <span class="diff-file-path" title="${esc(f.path)}">${esc(f.oldPath ? `${f.oldPath} → ${f.path}` : f.path)}</span>
           <span class="badge green">+${f.additions}</span>
           <span class="badge red">-${f.deletions}</span>
-          ${f.truncated ? '<span class="badge yellow">预览不完整</span>' : `<button type="button" class="btn sm subtle" data-copy-patch="${idx}">复制</button>`}
+          ${unavailable ? `<span class="badge yellow" title="此预览不能用作文本补丁">${unavailable}</span>` : `<button type="button" class="btn sm subtle" data-copy-patch="${idx}">复制</button>`}
           ${openDir ? `<button type="button" class="btn sm subtle" data-open-file="${esc(f.path)}">打开</button>` : ''}
         </summary>
         <div class="diff-code">${renderDiffLines(f.patch, f.path)}</div>
@@ -3324,9 +3700,7 @@ function renderDiffTab(container: HTMLElement, cardsOnly = false): void {
   const diffs = workspace?.files ?? task?.diffs ?? [];
   const warning = (workspace ? workspace.warning : task?.diffWarning) ||
     (diffs.some(f => f.truncated) ? '部分文件的补丁预览不完整，请在工作目录核对原文件。' : '');
-  const filtered = diffFilter.trim()
-    ? diffs.filter((d) => d.path.toLowerCase().includes(diffFilter.trim().toLowerCase()))
-    : diffs;
+  const filtered = visibleDiffs(diffs);
   const totalAdd = filtered.reduce((a, f) => a + f.additions, 0);
   const totalDel = filtered.reduce((a, f) => a + f.deletions, 0);
 
@@ -3344,15 +3718,21 @@ function renderDiffTab(container: HTMLElement, cardsOnly = false): void {
     }
   }
 
-  const staged = task ? stagedReverts.get(task.dispatchId) : undefined;
-  const revertCommitKey = task && staged ? JSON.stringify([task.dispatchId, staged.messageId]) : '';
-  const busy = task && isOcSessionBusy(task);
-  const ocRevert = task?.executor === 'opencode' && task.nativeSessionId && task.mode !== 'read-only'
-    ? `<button type="button" class="btn sm subtle" data-oc-act="revert_stage" ${busy ? 'disabled' : ''}>暂存回滚</button>
-       <button type="button" class="btn sm subtle" data-oc-act="revert_clear" ${busy ? 'disabled' : ''}>取消暂存</button>
-       <button type="button" class="btn sm ${staged && armedRevertKey === revertCommitKey ? 'danger-solid' : 'danger'}"
-         data-oc-act="revert_commit" data-oc-key="${esc(revertCommitKey)}" ${!staged || busy ? 'disabled' : ''}>${staged && armedRevertKey === revertCommitKey ? '确认提交回滚？' : '提交回滚'}</button>`
+  const saved = task && stagedReverts.get(task.dispatchId);
+  const review = saved && saved.instanceId === task?.instanceId && saved.messageId === task?.nativeTurnId &&
+    saved.staged === Boolean(task?.revertPending) ? saved : undefined;
+  const busy = task && isOcSessionBusy(task,true);
+  const ocRevert = task?.executor === 'opencode' && task.nativeSessionId && task.mode !== 'read-only' && task.workspaceKind !== 'discarded'
+    ? `<button type="button" class="btn sm subtle" data-oc-act="revert_preview" ${busy || !task.nativeTurnId ? 'disabled' : ''}>${
+      !task.nativeTurnId ? '本轮无回滚目标' : task.revertPending ? '核对暂存状态' : '预览回滚'}</button>`
     : '';
+  const decision = (act:string, label:string, confirm:string) => {
+    if (!task || !review?.previewFingerprint) return '';
+    const key = JSON.stringify([task.dispatchId,act,review.previewFingerprint]);
+    const armed = armedRevertKey === key;
+    return `<button type="button" data-oc-act="${act}" data-oc-key="${esc(key)}"
+      class="btn sm ${armed ? 'danger-solid' : 'danger'}" ${busy ? 'disabled' : ''}>${armed ? confirm : label}</button>`;
+  };
   const wtApply =
     task?.workspaceKind === 'worktree' && task.status !== 'running'
       ? `<button type="button" class="btn sm primary" data-wt-act="preview" data-wt-id="${esc(task.dispatchId)}">预览合回</button>`
@@ -3361,7 +3741,7 @@ function renderDiffTab(container: HTMLElement, cardsOnly = false): void {
   const toolbar = `<div class="card">
     <div class="diff-toolbar">
       <strong>${workspace || !task ? '当前工作区' : task.status === 'running' ? '本轮变更' : '本轮结束快照'}</strong>
-      ${task && task.workspaceKind !== 'plain' ? `<button type="button" class="btn sm subtle" id="btn-diff-scope">${workspace ? '查看本轮变更' : '查看当前工作区'}</button>` : ''}
+      ${task && task.workspaceKind !== 'plain' && task.workspaceKind !== 'discarded' ? `<button type="button" class="btn sm subtle" id="btn-diff-scope">${workspace ? '查看本轮变更' : '查看当前工作区'}</button>` : ''}
     </div>
     <div class="diff-toolbar">
       <span class="badge blue" id="diff-cnt-files">${filtered.length} 文件</span>
@@ -3374,12 +3754,17 @@ function renderDiffTab(container: HTMLElement, cardsOnly = false): void {
       ${ocRevert}
     </div>
     ${warning ? `<div class="diff-warning" role="alert">${esc(warning)}</div>` : ''}
-    ${staged ? `<div class="diff-warning" role="status">
-      <strong>请核对回滚目标</strong>
-      <div class="alert-body">${esc(staged.message)}</div>
-      <div>消息 ID <code>${esc(staged.messageId)}</code></div>
-      <div class="alert-body">${staged.files.length ? '涉及文件：\n' + staged.files.map(esc).join('\n') : '原生服务未列出文件，请先在工作目录中确认。'}</div>
-    </div>` : ''}
+    ${review ? `<div class="diff-warning" role="status">
+      <strong>${review.staged ? '已暂存回滚，目录受保护' : review.previewFingerprint ? '回滚预览，尚未修改文件' : '回滚状态'}</strong>
+      <div class="alert-body">${esc(review.message)}</div>
+      <div class="alert-body">工作目录 <code>${esc(task!.workdir)}</code></div>
+      <div>消息 ID <code>${esc(review.messageId)}</code></div>
+      ${review.files.length ? `<div class="alert-body">涉及文件（${review.files.length}）\n${review.files.map(esc).join('\n')}</div>` : ''}
+      <div class="action-row">${review.staged
+        ? decision('revert_clear','取消暂存','确认恢复文件？') +
+          (review.files.length ? decision('revert_commit','提交回滚','确认移除本轮消息？') : '')
+        : decision('revert_stage','暂存回滚','确认立即回滚文件？')}</div>
+    </div>` : task?.revertPending ? '<div class="diff-warning" role="alert">此会话有待核对的回滚。文件可能已经改变，请先核对暂存状态。</div>' : ''}
   </div>`;
 
   container.innerHTML = `${toolbar}<div id="diff-cards-host">${buildDiffCardsHtml(task, filtered)}</div>`;
@@ -3463,8 +3848,11 @@ function renderNativeTab(container: HTMLElement): void {
   const oc = state.executors.opencode;
   const caps = state.opencodeCapabilities;
   const task = getSelectedTask();
-  const isOcSession = task?.executor === 'opencode' && task.nativeSessionId;
-  const hasOcSession = isOcSession && !isOcSessionBusy(task);
+  const isOcSession = task?.executor === 'opencode' && task.workspaceKind !== 'discarded' && task.nativeSessionId;
+  const commandTarget = commandKey(task);
+  const targetChanged = isOcSession && commandTargetChanged(task);
+  const hasOcSession = isOcSession && !targetChanged && !isOcSessionBusy(task);
+  const commandArgs = ocCommandDrafts.get(commandTarget) || '';
   const st7 = state.opencodeStats7d;
 
   const modelTableHtml =
@@ -3565,8 +3953,10 @@ function renderNativeTab(container: HTMLElement): void {
     ${toolTableHtml}
 
     <section class="card">
-      <div style="font-size:12px;font-weight:700;margin-bottom:7px">OpenCode 原生斜杠命令${hasOcSession ? '' : isOcSession ? '（请等待当前轮次结束）' : '（选中 OpenCode 会话可用）'}</div>
-      <input type="text" class="search-input" id="oc-cmd-args" style="margin-bottom:8px" placeholder="可选命令参数（如目标文件或说明）…" value="${esc(ocCommandArgs)}" ${hasOcSession ? '' : 'disabled'} />
+      <div style="font-size:12px;font-weight:700;margin-bottom:7px">OpenCode 原生斜杠命令${hasOcSession || targetChanged ? '' : isOcSession ? '（请等待当前轮次结束）' : '（选中 OpenCode 会话可用）'}</div>
+      ${isOcSession ? `<div class="sess-note sess-path">${esc(task.title)} · ${task.mode === 'read-only' ? '只读' : '可写'}<br>${esc(task.workdir)}</div>` : ''}
+      ${targetChanged ? '<div class="diff-warning">命令目标已变化。请返回原任务，或核对上方目录后切换。 <button type="button" class="btn sm subtle" data-use-command-target>切换到此任务</button></div>' : ''}
+      <input type="text" class="search-input" id="oc-cmd-args" style="margin-bottom:8px" placeholder="可选命令参数（如目标文件或说明）…" value="${esc(commandArgs)}" ${hasOcSession ? '' : 'disabled'} />
       <div class="tag-cloud">
         ${caps.commands.map((c) => `<button type="button" class="btn sm subtle" data-run-oc-cmd="${esc(c.name)}" title="${esc(c.description || '')}" ${hasOcSession ? '' : 'disabled'}>/${esc(c.name)}</button>`).join('') || '<span style="font-size:11.5px;color:var(--ink-3)">暂无命令</span>'}
       </div>
@@ -3585,6 +3975,8 @@ function renderNativeTab(container: HTMLElement): void {
 
 function disarmSessionActions(): void {
   armedClearKey = armedClearScope = armedDeleteKey = '';
+  singleDeletePreview = undefined;
+  previewingDeleteId = '';
   if (armedClearTimer) clearTimeout(armedClearTimer);
   if (armedDeleteTimer) clearTimeout(armedDeleteTimer);
   armedClearTimer = armedDeleteTimer = null;
@@ -3592,6 +3984,7 @@ function disarmSessionActions(): void {
 
 function resetSessionView(): void {
   sessionViewEpoch++;
+  sessionsDialogActive = $<HTMLDialogElement>('#modal-sessions').open;
   disarmSessionActions();
   showAllConversations = globalDeleteNative = sessionDeleteNative = previewLoading = false;
   dispatchPreview = null;
@@ -3678,7 +4071,7 @@ function renderSessionsModal(): void {
         </div>
         ${t.cwd !== cwd ? `<div class="sess-note sess-path" title="${esc(t.cwd)}">${esc(t.cwd)}</div>` : ''}
       </div>
-      <button type="button" class="btn sm ${armed ? 'danger' : 'subtle'}" data-delete-task="${esc(t.dispatchId)}" ${running || busy ? 'disabled' : ''}>${running ? '保留' : deleting ? '删除中…' : armed ? `确认删除 ${t.turnCount} 轮？` : '删除'}</button>
+      <button type="button" class="btn sm ${armed ? 'danger' : 'subtle'}" data-delete-task="${esc(t.dispatchId)}" ${running || busy ? 'disabled' : ''}>${running ? '保留' : deleting ? '删除中…' : armed ? `确认删除 ${t.turnCount} 轮及草稿附件？` : '删除'}</button>
     </div>`;
   }).join('');
   const expanded = new Set(Array.from(body.querySelectorAll<HTMLDetailsElement>('details[open]'), d => d.dataset.cid));
@@ -3718,6 +4111,7 @@ function renderSessionsModal(): void {
       <small>仅限本插件创建且未被保留记录引用的会话。反重力聊天和 Worktree 文件仍会保留。</small></span>
     </label>
     ${dispatchPreview && allSessions.length ? `<div class="sess-note ${removable.length ? 'warn' : ''}">${notice}</div>` : ''}
+    ${removable.length ? '<div class="sess-note">同时移除本面板中对应任务的未发送附件，保留草稿文字和原始文件。</div>' : ''}
     <div class="sess-actions">
       ${global
         ? clearBtn('all_dispatches', '清除所有派单对话')
@@ -3740,10 +4134,7 @@ function renderAll(allowInPlace = false): void {
 
   const exec = activeExecutor();
   const task = getSelectedTask(exec);
-  const qSig = (state.pendingQuestions || [])
-    .filter((q) => q.executor === exec)
-    .map((q) => `${q.questionId}:${q.status}:${questionErrors.get(q.questionId) || ''}`)
-    .join(',');
+  const qSig = questionSignature(exec);
 
   // Zero-flicker fast path: works for BOTH running AND completed tasks whose structural hero/pending/questions did not change!
   if (
@@ -3778,15 +4169,10 @@ function renderAll(allowInPlace = false): void {
 
 function switchPanelScope(cid: string, cwd: string, suspend = false): void {
   if (!suspend && cid === pinnedConversationId && cwd === pinnedCwd) return;
-  const input = $<HTMLTextAreaElement>('#composer-input');
   if (state) {
     persistDebouncedEffort();
     void flushSettingsSaves();
-    if (input.value || composerAttachments.length) {
-      drafts.set(JSON.stringify([state.conversationId, state.activeCwd]), {
-        text: input.value, attachments: composerAttachments, mode: composerMode,
-      });
-    }
+    parkDraft(true);
   }
   scopeEpoch++;
   if (pollTimer) clearTimeout(pollTimer);
@@ -3802,7 +4188,7 @@ function switchPanelScope(cid: string, cwd: string, suspend = false): void {
   diffRequestVersion++;
   pendingRememberedDirs.clear();
   stagedReverts.clear();
-  searchQuery = diffFilter = ocCommandArgs = '';
+  searchQuery = diffFilter = ocCommandTarget = '';
   renderedTaskId = renderedTaskStatus = renderedQuestionSig = renderedHeroSig = '';
   armedRevertKey = '';
   closeWorktreeDialog();
@@ -3819,15 +4205,8 @@ function switchPanelScope(cid: string, cwd: string, suspend = false): void {
   $<HTMLDialogElement>('#modal-quota').close();
   $<HTMLDialogElement>('#modal-resources').close();
   $<HTMLDialogElement>('#modal-updates').close();
-  $('#composer-upload').textContent = '';
   resetSessionView();
-  input.value = '';
-  input.style.height = '34px';
-  composerMode = 'auto';
-  clearComposerAttachments();
-  renderComposerAttachments();
-  showComposerError();
-  syncComposerActionButtons();
+  resetEditor();
   $('.composer-dock').hidden = true;
   $<HTMLInputElement>('#side-search').value = '';
   for (const id of ['side-list', 'turn-jump-popover', 'composer-popover', 'cnt-codex', 'cnt-opencode']) {
@@ -3864,6 +4243,7 @@ function applySnapshot(incoming: SupervisorSnapshot, applyFocus = false): void {
   }
   const firstSnapshot = !state;
   const preserveSettings = state && (hasPendingChatSettingsSave() || effortSaveTimer !== null) ? state.settings : null;
+  const preserveDefaults = state && settingsQueue.has('_global') ? state.globalDefaults : null;
   const prevTasksById = state ? new Map(state.tasks.map((t) => [t.dispatchId, t])) : null;
   const tasks = incoming.tasks.filter((t) => cid !== '_global' && t.conversationId === cid && !t.external);
   const ids = new Set(tasks.map((t) => t.dispatchId));
@@ -3872,24 +4252,22 @@ function applySnapshot(incoming: SupervisorSnapshot, applyFocus = false): void {
     pendingQuestions: incoming.pendingQuestions.filter((q) => q.conversationId === cid && ids.has(q.dispatchId)),
   };
   $('.composer-dock').hidden = cid === '_global';
-  if (firstSnapshot) {
-    const key = JSON.stringify([cid, incoming.activeCwd]);
-    const draft = drafts.get(key);
-    if (draft) {
-      drafts.delete(key);
-      $<HTMLTextAreaElement>('#composer-input').value = draft.text;
-      composerAttachments = draft.attachments;
-      composerMode = draft.mode;
-      renderComposerAttachments();
-    }
-  }
   // Prevent a slower poll_state from regressing ANY task behind tickStream's newer revision (including terminal states)!
   for (let i = 0; i < state.tasks.length; i++) {
     const next = state.tasks[i];
     const prev = prevTasksById?.get(next.dispatchId);
+    if (prev && !sameTaskInstance(next, prev)) {
+      streamVersionsByTask.delete(next.dispatchId);
+      sessionHistoryCache.delete(next.dispatchId);
+      pendingRememberedDirs.delete(next.dispatchId);
+      stoppingTaskIds.delete(next.dispatchId);
+      if (workspaceDiff?.dispatchId === next.dispatchId) workspaceDiff = null;
+      if (armedDeleteKey === next.dispatchId) disarmSessionActions();
+      continue;
+    }
     const prevNewer = Boolean(
       prev &&
-        !prev.summaryOnly &&
+        !prev.summaryOnly && prev.revertPending === next.revertPending &&
         (prev.revision > next.revision ||
           (next.summaryOnly && next.executor && getSelectedId(next.executor) === next.dispatchId &&
             prev.revision === next.revision) ||
@@ -3917,12 +4295,13 @@ function applySnapshot(incoming: SupervisorSnapshot, applyFocus = false): void {
   // Clear stopping markers once backend confirms a task has actually left 'running' state
   for (const sid of Array.from(stoppingTaskIds)) {
     const matched = state.tasks.find((t) => t.dispatchId === sid);
-    if (!matched || matched.status !== 'running') stoppingTaskIds.delete(sid);
+    if (matched && !['running', 'pending'].includes(matched.status)) stoppingTaskIds.delete(sid);
   }
   const openQIds = new Set((state.pendingQuestions || []).filter((q) => q.status === 'open').map((q) => q.questionId));
   for (const qid of Array.from(questionErrors.keys())) {
     if (!openQIds.has(qid)) questionErrors.delete(qid);
   }
+  if (preserveDefaults) state.globalDefaults = preserveDefaults;
   if (preserveSettings) {
     state.settings = preserveSettings;
   }
@@ -3938,6 +4317,20 @@ function applySnapshot(incoming: SupervisorSnapshot, applyFocus = false): void {
       if (applyFocus || !getSelectedId(focused.executor)) {
         setSelectedId(focused.dispatchId, focused.executor);
       }
+    }
+  }
+  reconcileSentDrafts();
+  if (firstSnapshot) {
+    const scope = draftScope();
+    const draft = drafts.get(lastDraft.get(scope) || '');
+    lastDraft.delete(scope);
+    // A new dispatch receipt explicitly selects that task. Its parked draft,
+    // if any, will be restored by renderComposerControls.
+    if (draft && !('receipt' in incoming)) {
+      const target = draft.target;
+      focusedExecutor = target.exec === state.settings.executor ? null : target.exec;
+      setSelectedId(target.id || '', target.exec);
+      restoreDraft(draft);
     }
   }
   renderAll(true);
@@ -4004,11 +4397,16 @@ async function tickStream(): Promise<void> {
     });
 
     if (epoch !== scopeEpoch || streamTarget !== taskId) return;
+    if (!res.ok && res.error?.includes('已删除或替换')) {
+      stopStreamLoop();
+      void pollNow(false);
+      return;
+    }
     unchangedTicks = res.ok && res.data?.changed ? 0 : Math.min(8, unchangedTicks + 1);
     if (res.ok && res.data && res.data.changed) {
       // Re-resolve live task from latest state in case applySnapshot replaced state mid-request
       const liveTask = state?.tasks.find((t) => t.dispatchId === taskId);
-      if (!liveTask || getSelectedTask()?.dispatchId !== taskId) return;
+      if (!liveTask || !sameTaskInstance(task, liveTask) || getSelectedTask()?.dispatchId !== taskId) return;
       const d = res.data;
       const prevStatus = liveTask.status;
       const applied = applyStreamDelta(liveTask, d);
@@ -4047,7 +4445,7 @@ function scheduleNextPoll(): void {
   if (pollTimer) clearTimeout(pollTimer);
   if (panelClosed || document.hidden || awaitingExplicitBinding) return;
   const tasks = state?.tasks || [];
-  const hasCompacting = tasks.some((t) => t.compactingState === 'running' || t.compactingState === 'queued');
+  const hasCompacting = pendingCompactions.size > 0 || tasks.some((t) => t.compactingState === 'running' || t.compactingState === 'queued');
   const hasActive = tasks.some((t) => t.status === 'running' || t.status === 'pending');
   // Compaction is driven by polling for idle tasks, so refresh faster while a ring/spinner is active.
   const delay = hasCompacting ? 800 : hasActive ? 2500 : 4500;
@@ -4154,33 +4552,18 @@ function wireEffortSlider(): void {
     paintEffortSlider(changed);
 
     const level = sliderStops[sliderIndex] || '';
-    const exec = activeExecutor();
-    if (state) {
-      if (exec === 'codex') state.settings.codexEffort = level;
-      else state.settings.opencodeVariant = level;
-    }
-
-    if (effortSaveTimer !== null) {
-      clearTimeout(effortSaveTimer);
-      effortSaveTimer = null;
-    }
-    const persist = () => {
-      effortSaveTimer = null;
-      if (exec === 'codex') applySettingsOptimistic({ codexEffort: level }, 'chat');
-      else applySettingsOptimistic({ opencodeVariant: level }, 'chat');
-    };
-    if (immediateSave) persist();
-    else effortSaveTimer = window.setTimeout(persist, 160);
+    if (!state) return;
+    if (effortSaveTimer !== null) clearTimeout(effortSaveTimer);
+    pendingEffort = activeExecutor() === 'codex' ? {codexEffort:level} : {opencodeVariant:level};
+    effortSaveTimer = window.setTimeout(persistDebouncedEffort, 160);
+    if (immediateSave) persistDebouncedEffort();
   };
 
   track.addEventListener('pointerdown', (ev) => {
     sliderDragging = true;
     wrap.classList.add('dragging');
     track.setPointerCapture(ev.pointerId);
-    if (effortSaveTimer !== null) {
-      clearTimeout(effortSaveTimer);
-      effortSaveTimer = null;
-    }
+    persistDebouncedEffort();
     const nextIdx = indexFromClientX(ev.clientX);
     const changed = nextIdx !== sliderIndex;
     sliderIndex = nextIdx;
@@ -4264,6 +4647,7 @@ function wireEvents() {
     $(id).addEventListener('click', (ev) => {
       const target = (ev.currentTarget as HTMLButtonElement).dataset.exec as Executor;
       closePopover();
+      if (target !== activeExecutor()) parkDraft();
       applySettingsOptimistic({ executor: target }, 'chat', `已切换为 ${target === 'codex' ? 'Codex' : 'OpenCode'}`);
       const targetEmpty =
         state &&
@@ -4317,14 +4701,22 @@ function wireEvents() {
     closeTaskPicker();
     resetSessionView();
     sessionsDialog.showModal();
+    sessionsDialogActive = true;
     // Ignore history search and paging here. This is the server's exact deletion scope.
     void loadDispatchPreview();
   });
-  sessionsDialog.addEventListener('close', () => {
-    if (!sessionsDialog.open) resetSessionView();
-  });
-  $('#modal-sessions-close').addEventListener('click', () => sessionsDialog.close());
-  $('#modal-sessions-ok').addEventListener('click', () => sessionsDialog.close());
+  // Native close events can arrive after the next click. Clear the old
+  // modal's preview now, without invalidating a later quick-delete request.
+  const closeSessions = () => {
+    if (sessionsDialog.open) sessionsDialog.close();
+    if (!sessionsDialogActive) return;
+    resetSessionView();
+    renderAll(false);
+  };
+  sessionsDialog.addEventListener('close', () => { if (!sessionsDialog.open) closeSessions(); });
+  sessionsDialog.addEventListener('cancel', ev => { ev.preventDefault(); closeSessions(); });
+  $('#modal-sessions-close').addEventListener('click', closeSessions);
+  $('#modal-sessions-ok').addEventListener('click', closeSessions);
   $('#modal-sessions-refresh').addEventListener('click', () => {
     if (clearingSessions) return;
     sessionFeedback = null;
@@ -4392,16 +4784,18 @@ function wireEvents() {
   });
   $('#btn-steer-delivery').addEventListener('click', () => {
     steerDelivery = steerDelivery === 'steer' ? 'queue' : 'steer';
+    recordDraft();
     renderComposerControls();
   });
   $('#btn-composer-mode').addEventListener('click', () => {
     const task = getSelectedTask();
-    const hasResumable = isResumableTask(task);
+    const hasResumable = isResumableTask(task) || task?.workspaceKind === 'discarded';
     if (hasResumable) {
       composerMode = composerMode === 'auto' ? 'new-write' : composerMode === 'new-write' ? 'new-readonly' : 'auto';
     } else {
       composerMode = composerMode === 'new-readonly' ? 'auto' : 'new-readonly';
     }
+    recordDraft();
     renderComposerControls();
     $<HTMLTextAreaElement>('#composer-input').focus();
   });
@@ -4530,7 +4924,7 @@ function wireEvents() {
     const pickSessBtn = target.closest<HTMLButtonElement>('[data-pick-session]');
     if (pickSessBtn?.dataset.pickSession) {
       taskPickerOpen = false;
-      setSelectedId(pickSessBtn.dataset.pickSession);
+      selectTask(pickSessBtn.dataset.pickSession);
       renderAll(false);
       return;
     }
@@ -4543,7 +4937,7 @@ function wireEvents() {
       const idx = Number(jumpBtn.dataset.jumpTurnIdx || 0);
       closeTurnJump();
       if (kind === 'dispatch') {
-        setSelectedId(did);
+        selectTask(did);
         renderAll(false);
       } else {
         selectedExtTurnById.set(did, idx);
@@ -4696,7 +5090,7 @@ function wireEvents() {
     // Select task
     const selBtn = target.closest<HTMLButtonElement>('[data-select-task]');
     if (selBtn?.dataset.selectTask) {
-      setSelectedId(selBtn.dataset.selectTask);
+      selectTask(selBtn.dataset.selectTask);
       renderAll();
       return;
     }
@@ -4717,13 +5111,13 @@ function wireEvents() {
         const settings = await confirmedDispatchSettings(epoch);
         if (!settings || epoch !== scopeEpoch) return;
         const pending = state.tasks.find(t => t.dispatchId === id && t.status === 'pending');
-        if (!pending || pending.createdMs !== task.createdMs || (pending.sourceCwd || pending.workdir) !== targetCwd ||
+        if (!pending || pending.instanceId !== task.instanceId || pending.createdMs !== task.createdMs || (pending.sourceCwd || pending.workdir) !== targetCwd ||
             pending.needsWorkspaceConfirmation !== task.needsWorkspaceConfirmation) {
           showActionError('待确认任务已变更，请刷新并核对实际工作目录。');
           return;
         }
         const res = await callTool('confirm_pending', {
-          dispatch_id: id,
+          dispatch_id: id, expected_instance_id:task.instanceId,
           executor,
           conversation_id: state.conversationId,
           cwd: state.activeCwd,
@@ -4747,53 +5141,44 @@ function wireEvents() {
     }
     const cancelBtn = target.closest<HTMLButtonElement>('[data-cancel-task]');
     if (cancelBtn?.dataset.cancelTask) {
-      const stopId = cancelBtn.dataset.cancelTask;
-      if (stoppingTaskIds.has(stopId)) return;
-      const epoch = scopeEpoch;
-      stoppingTaskIds.add(stopId);
-      cancelBtn.disabled = true;
-      cancelBtn.textContent = '停止中…';
-      syncComposerActionButtons();
-      const res = await callTool<{ ok?: boolean; status?: string; stopping?: boolean }>('cancel_task', {
-        dispatch_id: stopId,
-        conversation_id: pinnedConversationId || state?.conversationId || '',
-        cwd: pinnedCwd || state?.activeCwd || '',
-      });
-      if (epoch !== scopeEpoch) return;
-      if (res.ok) {
-        clearActionError();
-        const confirmed = Boolean(res.data?.status && res.data.status !== 'running');
-        if (confirmed) {
-          stoppingTaskIds.delete(stopId);
-          const hit = state?.tasks.find((t) => t.dispatchId === stopId);
-          if (hit) hit.status = res.data!.status as DispatchRecord['status'];
-        }
-        renderAll(false);
-        if (state) state.fingerprint = '';
-        await pollNow(false);
-        syncStreamLoop();
-      } else {
-        stoppingTaskIds.delete(stopId);
-        showActionError(`停止任务失败：${res.error || '未知错误'}`);
-        renderAll(false);
-      }
+      await stopTask(cancelBtn.dataset.cancelTask);
       return;
     }
     const delBtn = target.closest<HTMLButtonElement>('[data-delete-task]');
     if (delBtn?.dataset.deleteTask) {
       const targetId = delBtn.dataset.deleteTask;
-      if (!state || showAllConversations || deletingTaskIds.has(targetId) || clearingSessions) return;
+      if (!state || showAllConversations || deletingTaskIds.has(targetId) || clearingSessions || previewingDeleteId) return;
       const inDialog = sessionsDialog.open && sessionsDialog.contains(delBtn);
       if (sessionsDialog.open && (!inDialog || !dispatchPreview)) return;
+      if (!inDialog && getSelectedTask()?.dispatchId !== targetId) return;
       const epoch = scopeEpoch;
       const viewEpoch = sessionViewEpoch;
       // Require two-step confirmation for single-task deletion just like bulk clear & worktree actions.
-      if (armedDeleteKey !== targetId) {
+      if (armedDeleteKey !== targetId || (!inDialog && !singleDeletePreview)) {
         disarmSessionActions();
+        if (!inDialog) {
+          previewingDeleteId = targetId;
+          renderAll(false);
+          const res = await callTool<SingleDeletePreview>('list_dispatch_conversations', {
+            scope: 'current_chat', dispatch_id: targetId, conversation_id: state.conversationId, cwd: state.activeCwd,
+          });
+          if (epoch !== scopeEpoch || viewEpoch !== sessionViewEpoch || previewingDeleteId !== targetId) return;
+          previewingDeleteId = '';
+          const selected = getSelectedTask();
+          if (selected?.dispatchId !== targetId) return renderAll(false);
+          const data = res.data;
+          if (!res.ok || !data?.fingerprint || data.dispatchId !== targetId || data.createdMs !== selected.createdMs ||
+              !Number.isSafeInteger(data.turnCount) || data.turnCount < 1) {
+            showActionError(res.error || '无法确认删除范围，请刷新后重试。');
+            return renderAll(false);
+          }
+          singleDeletePreview = data;
+        }
         armedDeleteKey = targetId;
         if (armedDeleteTimer) clearTimeout(armedDeleteTimer);
         armedDeleteTimer = window.setTimeout(() => {
           armedDeleteKey = '';
+          singleDeletePreview = undefined;
           armedDeleteTimer = null;
           renderAll(false);
           if ($<HTMLDialogElement>('#modal-sessions').open) renderSessionsModal();
@@ -4802,11 +5187,13 @@ function wireEvents() {
         if ($<HTMLDialogElement>('#modal-sessions').open) renderSessionsModal();
         return;
       }
-      armedDeleteKey = '';
-      if (armedDeleteTimer) {
-        clearTimeout(armedDeleteTimer);
-        armedDeleteTimer = null;
-      }
+      const confirmed = inDialog ? dispatchPreview?.fingerprint : singleDeletePreview?.fingerprint;
+      disarmSessionActions();
+      if (!confirmed) return;
+      const selected = state.tasks.find(t => t.dispatchId === targetId);
+      const releaseDrafts = draftAttachmentRelease(state.tasks.filter(t =>
+        t.dispatchId === targetId || (selected?.nativeSessionId && selected.executor === t.executor &&
+          t.nativeSessionId === selected.nativeSessionId)));
       deletingTaskIds.add(targetId);
       delBtn.disabled = true;
       sessionFeedback = { text: '正在删除会话…', tone: 'info' };
@@ -4816,10 +5203,11 @@ function wireEvents() {
           dispatch_id: targetId,
           cleanup_worktree: false,
           delete_native: inDialog && sessionDeleteNative,
-          preview_fingerprint: inDialog ? dispatchPreview?.fingerprint : undefined,
+          preview_fingerprint: confirmed,
           conversation_id: pinnedConversationId || state?.conversationId || '',
           cwd: pinnedCwd || state?.activeCwd || '',
         });
+        if (res.ok && res.data?.ok !== false) releaseDrafts();
         if (scopeEpoch !== epoch) return;
         if (viewEpoch !== sessionViewEpoch) {
           state.fingerprint = '';
@@ -4855,6 +5243,7 @@ function wireEvents() {
       } finally {
         deletingTaskIds.delete(targetId);
         delBtn.disabled = false;
+        if (!inDialog && scopeEpoch === epoch) renderAll(false);
         if ($<HTMLDialogElement>('#modal-sessions').open) renderSessionsModal();
       }
       return;
@@ -4896,11 +5285,20 @@ function wireEvents() {
         cwd: state.activeCwd,
         preview_fingerprint: dispatchPreview.fingerprint,
       };
+      const deleting = new Set(dispatchPreview.conversations
+        .filter(c => c.conversationId === state?.conversationId)
+        .flatMap(c => c.sessions.filter(t => !t.busy && t.status !== 'running' &&
+          (key !== 'exec' || t.executor === args.executor)).map(t => t.dispatchId)));
+      const deletingSessions = new Set(state.tasks.filter(t => deleting.has(t.dispatchId) && t.nativeSessionId)
+        .map(t => JSON.stringify([t.executor, t.nativeSessionId])));
+      const releaseDrafts = draftAttachmentRelease(state.tasks.filter(t => deleting.has(t.dispatchId) ||
+        deletingSessions.has(JSON.stringify([t.executor, t.nativeSessionId]))));
       clearingSessions = true;
       sessionFeedback = { text: '正在清理派单记录…', tone: 'info' };
       renderSessionsModal();
       try {
         const res = await callTool<{ message?: string; failed?: string[] }>('clear_sessions', args);
+        if (res.ok && !res.data?.failed?.length) releaseDrafts();
         if (state) state.fingerprint = '';
         void pollNow(false);
         if (epoch !== sessionViewEpoch || !sessionsDialog.open) return;
@@ -4922,15 +5320,11 @@ function wireEvents() {
       const compactDid = cmpBtn.dataset.compact;
       const compactAction = cmpBtn.dataset.caction || 'start';
       const compactTask = state?.tasks.find((t) => t.dispatchId === compactDid);
-      if (compactTask) {
-        // Optimistically paint the circular progress ring immediately for both Codex and OpenCode.
-        compactTask.compactingState =
-          compactAction === 'cancel' ? 'idle' : compactAction === 'queue' ? 'queued' : 'running';
-        compactTask.compactingError = '';
-        if (state) state.fingerprint = '';
-        paintCompactingUi(compactTask);
-      }
-      cmpBtn.disabled = true;
+      if (!compactTask) return;
+      const key = compactionKey(compactTask);
+      if (pendingCompactions.has(key)) return;
+      pendingCompactions.add(key);
+      paintCompactingUi(compactTask);
       try {
         const res = await callTool('compact_context', {
           dispatch_id: compactDid,
@@ -4946,7 +5340,9 @@ function wireEvents() {
         if (state) state.fingerprint = '';
         await pollNow(false);
       } finally {
-        cmpBtn.disabled = false;
+        pendingCompactions.delete(key);
+        const current = getSelectedTask();
+        if (current && compactionKey(current) === key) paintCompactingUi(current);
       }
       return;
     }
@@ -5065,13 +5461,12 @@ function wireEvents() {
       ev.stopPropagation();
       const t = getSelectedTask();
       const sourceDiffs = currentWorkspaceDiff(t)?.files ?? t?.diffs ?? [];
-      const filtered = diffFilter.trim()
-        ? sourceDiffs.filter((d) => d.path.toLowerCase().includes(diffFilter.trim().toLowerCase()))
-        : sourceDiffs;
+      const filtered = visibleDiffs(sourceDiffs);
       const item = filtered[Number(copyPatchBtn.dataset.copyPatch)];
-      if (item?.patch) {
+      if (item && !patchCopyWarning(item)) {
+        const epoch = scopeEpoch;
         const ok = await copyText(item.patch);
-        if (!ok) showActionError(`复制 ${item.path} 的 Diff 失败`);
+        if (!ok && scopeEpoch === epoch) showActionError(`复制 ${item.path} 的 Diff 失败`);
       }
       return;
     }
@@ -5108,13 +5503,16 @@ function wireEvents() {
     const ocActBtn = target.closest<HTMLButtonElement>('[data-oc-act]');
     if (ocActBtn?.dataset.ocAct) {
       const t = getSelectedTask();
-      if (!state || !t || t.executor !== 'opencode' || !t.nativeSessionId || isOcSessionBusy(t)) return;
+      if (!state || !t || t.executor !== 'opencode' || !t.nativeSessionId || !t.nativeTurnId ||
+          t.mode === 'read-only' || t.workspaceKind === 'discarded' || isOcSessionBusy(t,true)) return;
       const epoch = scopeEpoch;
       const act = ocActBtn.dataset.ocAct;
       const preview = stagedReverts.get(t.dispatchId);
-      if (act === 'revert_commit') {
-        if (!preview) return;
-        const key = JSON.stringify([t.dispatchId, preview.messageId]);
+      const modifying = act !== 'revert_preview';
+      if (modifying) {
+        if (!preview?.previewFingerprint || preview.instanceId !== t.instanceId || preview.messageId !== t.nativeTurnId ||
+            preview.staged !== Boolean(t.revertPending) || preview.staged !== (act !== 'revert_stage')) return;
+        const key = JSON.stringify([t.dispatchId,act,preview.previewFingerprint]);
         if (ocActBtn.dataset.ocKey !== key) return;
         if (armedRevertKey !== key) {
           armedRevertKey = key;
@@ -5132,32 +5530,25 @@ function wireEvents() {
       pendingOcActions.add(t.nativeSessionId);
       renderDiffTab($('#pane-inner'));
       try {
-        const res = await callTool<{ message?: string; messageId?: string; files?: string[] }>('run_opencode_action', {
-          dispatch_id: t.dispatchId,
-          action: act,
-          expected_message_id: act === 'revert_commit' ? preview!.messageId : undefined,
-          conversation_id: state.conversationId,
-          cwd: state.activeCwd,
+        const res = await callTool<RevertReview>('run_opencode_action', {
+          dispatch_id: t.dispatchId, expected_instance_id:t.instanceId, action:act,
+          expected_message_id: modifying ? preview!.messageId : undefined,
+          preview_fingerprint: modifying ? preview!.previewFingerprint : undefined,
+          conversation_id: state.conversationId, cwd: state.activeCwd,
         });
         if (epoch !== scopeEpoch) return;
         stagedReverts.delete(t.dispatchId);
-        if (!res.ok) {
-          showActionError(`OpenCode 操作失败：${res.error || '未知错误'}`);
-          return;
+        const selected = getSelectedTask();
+        const same = selected?.dispatchId === t.dispatchId && selected.instanceId === t.instanceId;
+        const data = res.data;
+        if (!res.ok || !data || data.messageId !== t.nativeTurnId || !Array.isArray(data.files) ||
+            typeof data.staged !== 'boolean' || ((data.staged || data.files.length) && !data.previewFingerprint)) {
+          if (same) showActionError('OpenCode 操作未完成：' + (res.error || '请重新核对暂存状态。'),0);
+        } else {
+          if (same) clearActionError();
+          stagedReverts.set(t.dispatchId, {...data,instanceId:t.instanceId});
         }
-        clearActionError();
-        if (act === 'revert_stage') {
-          if (!res.data?.messageId) {
-            showActionError('未获得回滚目标，禁止提交。请取消暂存后重试。');
-            return;
-          }
-          stagedReverts.set(t.dispatchId, {
-            messageId: res.data.messageId,
-            files: res.data.files || [],
-            message: res.data.message || '',
-          });
-        }
-        if (currentWorkspaceDiff(t) || act === 'revert_commit') await loadDiff(t, true);
+        if (res.ok && modifying && same && activeTab === 'diff') await loadDiff(t,true);
         if (epoch !== scopeEpoch) return;
         state.fingerprint = '';
         await pollNow(false);
@@ -5167,35 +5558,52 @@ function wireEvents() {
       }
       return;
     }
+    if (target.closest('[data-use-command-target]')) {
+      const task = getSelectedTask();
+      if (state && task?.executor === 'opencode') {
+        selectTask(task.dispatchId);
+        renderAll(false);
+      }
+      return;
+    }
     const ocCmdBtn = target.closest<HTMLButtonElement>('[data-run-oc-cmd]');
     if (ocCmdBtn?.dataset.runOcCmd) {
       const t = getSelectedTask();
-      if (!state || !t || t.executor !== 'opencode' || !t.nativeSessionId || isOcSessionBusy(t)) return;
+      if (!state || !t || t.executor !== 'opencode' || !t.nativeSessionId || t.workspaceKind === 'discarded' ||
+          isOcSessionBusy(t) || commandTargetChanged(t)) return;
       const epoch = scopeEpoch;
       const cmdName = ocCmdBtn.dataset.runOcCmd;
-      const commandArgs = ocCommandArgs.trim();
+      const binding = commandKey(t);
+      const args = ocCommandDrafts.get(binding);
+      const onTarget = () => epoch === scopeEpoch && activeTab === 'native' &&
+        commandKey(getSelectedTask()) === binding && !commandTargetChanged(getSelectedTask());
       pendingOcActions.add(t.nativeSessionId);
       renderNativeTab($('#pane-inner'));
       try {
         const settings = await confirmedDispatchSettings(epoch);
-        if (!settings || epoch !== scopeEpoch || getSelectedTask()?.dispatchId !== t.dispatchId) return;
+        if (!settings || !onTarget()) return;
         const res = await callTool<{ childDispatchId?: string }>('run_opencode_action', {
           dispatch_id: t.dispatchId,
+          expected_instance_id: t.instanceId,
           action: 'command',
           command_name: cmdName,
-          command_args: commandArgs,
+          command_args: args?.trim() || '',
           conversation_id: state.conversationId,
           cwd: state.activeCwd,
           settings_revision: settings.updatedMs,
+        }, () => {
+          if (!onTarget() || ocCommandDrafts.get(binding) !== args || state?.settings.updatedMs !== settings.updatedMs) {
+            throw new Error('命令目标或设置已变化，请核对后重试。');
+          }
         });
-        if (epoch !== scopeEpoch) return;
         if (!res.ok || !res.data?.childDispatchId) {
-          showActionError(`执行 /${cmdName} 失败：${res.error || '没有收到派单回执'}`);
+          if (onTarget()) showActionError(`执行 /${cmdName} 失败：${res.error || '没有收到派单回执'}`);
           return;
         }
+        if (ocCommandDrafts.get(binding) === args) ocCommandDrafts.delete(binding);
+        if (ocCommandTarget === binding) ocCommandTarget = '';
+        if (!onTarget()) return;
         clearActionError();
-        ocCommandArgs = '';
-        stagedReverts.delete(t.dispatchId);
         focusedExecutor = 'opencode';
         setSelectedId(res.data.childDispatchId, 'opencode');
         $('#tab-tasks').click();
@@ -5241,7 +5649,12 @@ function wireEvents() {
       modelSearch = (t as HTMLInputElement).value;
       renderPopover(true);
     } else if (t.id === 'oc-cmd-args') {
-      ocCommandArgs = (t as HTMLInputElement).value;
+      const key = commandKey(getSelectedTask());
+      if (!key || (t as HTMLInputElement).disabled || commandTargetChanged(getSelectedTask())) return;
+      const args = (t as HTMLInputElement).value;
+      if (args) ocCommandDrafts.set(key, args);
+      else ocCommandDrafts.delete(key);
+      ocCommandTarget = args ? key : '';
     } else if (t.dataset.qfInput) {
       const host = t.closest<HTMLElement>('[data-qf-id]');
       const q = state?.pendingQuestions.find(item => item.questionId === t.dataset.qfInput);
@@ -5254,7 +5667,25 @@ function wireEvents() {
 
   // Auto-grow composer textarea smoothly & toggle Stop/Send ChatGPT-style in real time
   const compInput = $<HTMLTextAreaElement>('#composer-input');
+  $('#composer-drafts').addEventListener('toggle', renderParkedDrafts);
+  $('#composer-review').addEventListener('click', () => {
+    if (!state || !currentDraft || currentDraft.job) return;
+    if (draftTargetMatches(currentDraft, getSelectedTask())) {
+      currentDraft.target.policy = draftPolicy();
+    } else {
+      if (drafts.has(draftKey(activeExecutor(), getSelectedTask()))) {
+        showComposerError('当前任务已有另一份草稿，请先处理该草稿。');
+        return;
+      }
+      // Only explicit opt-in can retarget an orphaned draft, and then only as read-only.
+      currentDraft = null;
+      composerMode = 'new-readonly';
+      recordDraft();
+    }
+    renderComposerControls();
+  });
   compInput.addEventListener('input', () => {
+    recordDraft();
     compInput.style.height = '34px';
     compInput.style.height = `${Math.min(112, Math.max(34, compInput.scrollHeight))}px`;
     syncComposerActionButtons();
@@ -5263,10 +5694,30 @@ function wireEvents() {
   const composerCard = $('#composer-card');
   const fileInput = $<HTMLInputElement>('#composer-file');
   const attachButton = $<HTMLButtonElement>('#composer-attach');
-  attachButton.addEventListener('click', () => fileInput.click());
+  // A system file chooser may outlive the panel's current conversation.
+  // Drop a late selection without exposing even its filenames in the new view.
+  let pickerTarget: string | undefined;
+  const pickerBinding = () => {
+    const task = getSelectedTask();
+    return state && !panelClosed ? JSON.stringify([scopeEpoch, draftKey(activeExecutor(), task),
+      task?.nativeSessionId, task?.workdir, task?.mode, composerMode, draftPolicy()]) : '';
+  };
+  attachButton.addEventListener('click', () => {
+    if (!state || currentDraft?.job || pickerTarget) return;
+    pickerTarget = pickerBinding();
+    fileInput.click();
+  });
+  fileInput.addEventListener('cancel', () => { pickerTarget = undefined; });
   fileInput.addEventListener('change', () => {
-    addComposerAttachments(Array.from(fileInput.files || []));
+    const target = pickerTarget;
+    pickerTarget = undefined;
+    const files = Array.from(fileInput.files || []);
     fileInput.value = '';
+    if (target !== undefined && target !== pickerBinding()) {
+      if (state && !currentDraft?.job) showComposerError('选择文件期间目标已变化，未添加附件。请在目标任务中重新选择。');
+      return;
+    }
+    addComposerAttachments(files);
   });
   compInput.addEventListener('paste', (event) => {
     const clipboard = event.clipboardData;
@@ -5287,7 +5738,7 @@ function wireEvents() {
   document.addEventListener('dragover', (event) => {
     if (!isFileDrag(event) || !event.dataTransfer) return;
     event.preventDefault();
-    const overComposer = !composerSubmitting && event.target instanceof Node && composerCard.contains(event.target);
+    const overComposer = !currentDraft?.job && event.target instanceof Node && composerCard.contains(event.target);
     composerCard.classList.toggle('is-dragging', overComposer);
     event.dataTransfer.dropEffect = overComposer ? 'copy' : 'none';
   });
@@ -5304,201 +5755,168 @@ function wireEvents() {
     addComposerAttachments(Array.from(event.dataTransfer.files));
   });
 
-  // Prominent bottom Stop button (ChatGPT / Codex style; stays in "停止中…" until executor confirms)
-  $('#composer-stop').addEventListener('click', async () => {
-    const stopBtn = $<HTMLButtonElement>('#composer-stop');
-    const stopId = stopBtn.dataset.stopId;
-    if (!stopId || stoppingTaskIds.has(stopId)) return;
-    const epoch = scopeEpoch;
-    stoppingTaskIds.add(stopId);
-    syncComposerActionButtons();
-    renderAll(false);
-    try {
-      const res = await callTool<{ ok?: boolean; status?: string; stopping?: boolean }>('cancel_task', {
-        dispatch_id: stopId,
-        conversation_id: pinnedConversationId || state?.conversationId || '',
-        cwd: pinnedCwd || state?.activeCwd || '',
-      });
-      if (epoch !== scopeEpoch) return;
-      if (res.ok) {
-        clearActionError();
-        const confirmed = Boolean(res.data?.status && res.data.status !== 'running');
-        if (confirmed) {
-          stoppingTaskIds.delete(stopId);
-          const hit = state?.tasks.find((t) => t.dispatchId === stopId);
-          if (hit) hit.status = res.data!.status as DispatchRecord['status'];
-        }
-        renderAll(false);
-        if (state) state.fingerprint = '';
-        await pollNow(false);
-        syncStreamLoop();
-      } else {
-        stoppingTaskIds.delete(stopId);
-        showActionError(`停止任务失败：${res.error || '未知错误'}`);
-        renderAll(false);
+  async function stopTask(stopId: string): Promise<void> {
+    if (!state || !stopId || stoppingTaskIds.has(stopId)) return;
+    const task = state.tasks.find(t => t.dispatchId === stopId);
+    if (!task || !['pending', 'running'].includes(task.status)) return;
+    const scope = draftScope();
+    // The terminal snapshot may already have cleared the stop marker when a slow
+    // upload completes. Invalidate the pending submission itself as well.
+    for (const draft of [currentDraft, ...drafts.values()]) {
+      if (draft?.job && draft.target.id === stopId && draft.mode === 'auto') {
+        draft.job.reason = '已请求停止，未发送的草稿已保留。';
       }
-    } catch (err) {
-      if (epoch !== scopeEpoch) return;
-      stoppingTaskIds.delete(stopId);
-      showActionError(`停止任务失败：${err instanceof Error ? err.message : String(err)}`);
-      renderAll(false);
-    } finally {
-      syncComposerActionButtons();
     }
+    stoppingTaskIds.add(stopId);
+    renderAll(false);
+    const res = await callTool<{ status?: DispatchRecord['status']; stopping?: boolean }>('cancel_task', {
+      dispatch_id: stopId, conversation_id: state.conversationId, cwd: state.activeCwd,
+    });
+    const status = res.data?.status;
+    if (!res.ok || status !== 'running') stoppingTaskIds.delete(stopId);
+    if (panelClosed || scope !== draftScope()) return;
+    const hit = state.tasks.find(t => sameTaskInstance(t, task));
+    if (!hit) return;
+    if (!res.ok || !status) {
+      showActionError('停止任务失败：' + (res.error || '未收到停止确认，请重试。'));
+      renderAll(false);
+      return;
+    }
+    clearActionError();
+    if (status !== 'running') hit.status = status;
+    renderAll(false);
+    state.fingerprint = '';
+    await pollNow(false);
+  }
+
+  $('#composer-stop').addEventListener('click', () => {
+    void stopTask($('#composer-stop').dataset.stopId || '');
   });
 
-  // Send composer (always enforces live bottom-bar model & thinking effort)
   const submitComposer = async () => {
-    if (composerSubmitting) return;
+    if (currentDraft?.job || panelClosed) return;
     const text = compInput.value.trim();
     if (!text && !composerAttachments.length) return;
-    if (!state) {
-      showComposerError('面板正在初始化，请等待加载完成后再发送。');
+    if (!state || awaitingExplicitBinding || state.conversationId === '_global' ||
+        (pinnedConversationId && state.conversationId !== pinnedConversationId)) {
+      showComposerError('正在绑定对话，请等会话列表刷新后再发送。');
       return;
     }
-    if (pinnedConversationId && state.conversationId !== pinnedConversationId) {
-      showComposerError('正在切换对话，请等会话列表刷新后再发送。');
-      return;
-    }
+    if (!currentDraft || currentDraft.text !== compInput.value) recordDraft();
+    const draft = currentDraft;
+    if (!draft) return;
     const epoch = scopeEpoch;
-    const boundCid = state.conversationId;
-    const boundCwd = state.activeCwd;
-    const draftKey = JSON.stringify([boundCid, boundCwd]);
-    const uploadScope = { conversation_id: boundCid, cwd: boundCwd };
-    const staged = new Set<string>();
+    const exec = activeExecutor();
+    const task = getSelectedTask(exec);
+    const status = task?.status;
     const mode = composerMode;
-    if (boundCid === '_global') return;
-    composerSubmitting = true;
-    const sendBtn = $<HTMLButtonElement>('#composer-send');
-    sendBtn.disabled = true;
-    attachButton.disabled = true;
-    compInput.readOnly = true;
+    const block = composerBlock(task);
+    if (block) { showComposerError(block); return; }
+    const scope = { conversation_id: state.conversationId, cwd: state.activeCwd };
+    const staged = new Set<string>();
+    const job: NonNullable<ComposerDraft['job']> = draft.job = {};
+    draft.error = '';
     showComposerError();
     renderComposerAttachments();
     closePopover();
     try {
-      const exec = activeExecutor();
-      const task = getSelectedTask(exec);
-
       const st = await confirmedDispatchSettings(epoch);
-      if (!st) {
-        if (epoch === scopeEpoch) showComposerError('未发送。请检查设置后重试，草稿已保留。');
-        return;
-      }
+      if (!st) throw new Error('未发送。请检查设置后重试，草稿已保留。');
       const settingsVersion = settingsEditVersion;
-      const liveModel =
-        exec === 'codex'
-          ? st?.codexPolicy === 'custom'
-            ? st.codexModel || ''
-            : ''
-          : st?.opencodePolicy === 'custom'
-            ? st.opencodeModel || ''
-            : '';
-      // Index 0 ("默认") intentionally maps to '' (never fall back to stale unsupported effort!)
-      const liveEffort = sliderStops[sliderIndex] ?? '';
-      const liveSpeed = exec === 'codex' ? st?.codexSpeed : undefined;
-
-      let res;
-      const delivery = steerDelivery;
-      const attachments = composerAttachments.length
-        ? await prepareAttachments([...composerAttachments], uploadScope, epoch, staged)
+      const guard = () => {
+        const selected = getSelectedTask();
+        if (job.reason) throw new Error(job.reason);
+        if (epoch !== scopeEpoch || panelClosed || !state || currentDraft !== draft ||
+            mode !== composerMode || status !== selected?.status || !draftTargetMatches(draft, selected) ||
+            composerBlock(selected) || settingsVersion !== settingsEditVersion || effortSaveTimer !== null ||
+            st.updatedMs !== state.settings.updatedMs || exec !== activeExecutor()) {
+          throw new Error('提交期间任务或设置发生变化，已暂停发送并保留草稿。');
+        }
+      };
+      guard();
+      const model = exec === 'codex'
+        ? st.codexPolicy === 'custom' ? st.codexModel || '' : ''
+        : st.opencodePolicy === 'custom' ? st.opencodeModel || '' : '';
+      const effort = sliderStops[sliderIndex] ?? '';
+      const attachments = draft.attachments.length
+        ? await prepareAttachments(draft.attachments, scope, guard, staged)
         : undefined;
-      if (epoch !== scopeEpoch) return;
-      if (settingsVersion !== settingsEditVersion || effortSaveTimer !== null ||
-          st.updatedMs !== state.settings.updatedMs || exec !== activeExecutor()) {
-        showComposerError('提交期间执行器或设置发生变化，请检查后重新发送。');
-        return;
-      }
-      const forceNew = mode === 'new-write' || mode === 'new-readonly';
-      const newTaskMode = mode === 'new-readonly' ? 'read-only' : 'write';
-      if (!forceNew && task && task.status === 'running') {
+      guard();
+      const common = { ...scope, settings_revision: st.updatedMs, attachments, notify_parent: false };
+      let res;
+      if (mode === 'auto' && task && status === 'running') {
         if (exec === 'codex' && task.mode !== 'read-only' && st.codexSandbox === 'read-only') {
-          showComposerError('当前轮次仍有写权限。请等待结束后再续聊，或切换到新建只读审查。');
-          return;
+          throw new Error('当前轮次仍有写权限。请等待结束后再续聊，或切换到新建只读审查。');
         }
         res = await callTool<{ childDispatchId?: string }>('steer_task', {
-          dispatch_id: task.dispatchId,
-          conversation_id: boundCid,
-          cwd: boundCwd,
-          settings_revision: st.updatedMs,
-          message: text,
-          attachments,
-          delivery_mode: task.executor === 'opencode' ? delivery : 'steer',
-          fallback: 'continue',
-          notify_parent: false,
-        });
-        if (epoch === scopeEpoch && res.ok && res.data?.childDispatchId) setSelectedId(res.data.childDispatchId, exec);
-      } else if (!forceNew && isResumableTask(task) && task!.status !== 'running') {
-        res = await callTool<{ receipt?: { dispatchId?: string } }>('continue_task', {
-          parent_dispatch_id: task!.dispatchId,
-          conversation_id: boundCid,
-          cwd: boundCwd,
-          settings_revision: st.updatedMs,
-          reply: text,
-          attachments,
-          model: liveModel,
-          effort: liveEffort,
-          codex_speed: liveSpeed,
-          notify_parent: false,
-        });
-        if (epoch === scopeEpoch && res.ok && res.data?.receipt?.dispatchId) setSelectedId(res.data.receipt.dispatchId, exec);
+          ...common, dispatch_id: task.dispatchId, message: text,
+          expected_instance_id: task.instanceId,
+          delivery_mode: exec === 'opencode' ? draft.delivery : 'steer', fallback: 'continue',
+        }, guard);
       } else {
-        res = await callTool<{ receipt?: { dispatchId?: string } }>('open_supervisor', {
-          conversation_id: boundCid,
-          prompt: text,
-          attachments,
-          cwd: boundCwd,
-          settings_revision: st.updatedMs,
-          executor: exec,
-          mode: newTaskMode,
-          model: liveModel,
-          effort: liveEffort,
-          codex_speed: liveSpeed,
-          notify_parent: false,
-        });
-        if (epoch === scopeEpoch && res.ok && res.data?.receipt?.dispatchId) setSelectedId(res.data.receipt.dispatchId, exec);
+        // Retry an unacknowledged request using the exact same dispatch ID.
+        draft.requestId ??= 'ui-' + Array.from(crypto.getRandomValues(new Uint8Array(16)),
+          byte => byte.toString(16).padStart(2, '0')).join('');
+        const request = {
+          ...common, dispatch_id: draft.requestId, model, effort,
+          codex_speed: exec === 'codex' ? st.codexSpeed : undefined,
+        };
+        type Result = { receipt?: { dispatchId?: string } };
+        draft.receipt = {
+          continuation: mode === 'auto' && isResumableTask(task),
+          readOnly: mode === 'new-readonly' || (mode === 'auto' && task?.mode === 'read-only') ||
+            (exec === 'codex' && st.codexSandbox === 'read-only'),
+        };
+        res = draft.receipt.continuation && task
+          ? await callTool<Result>('continue_task', {
+              ...request, parent_dispatch_id: task.dispatchId, expected_instance_id: task.instanceId, reply: text,
+            }, guard)
+          : await callTool<Result>('open_supervisor', {
+              ...request, prompt: text, executor: exec, mode: mode === 'new-readonly' ? 'read-only' : 'write',
+            }, guard);
       }
-      if (epoch !== scopeEpoch) {
-        if (res.ok) drafts.delete(draftKey);
-        return;
-      }
-      if (res.ok) {
-        compInput.value = '';
-        compInput.style.height = '34px';
-        clearComposerAttachments();
-        composerMode = 'auto';
-        renderComposerAttachments();
+      if (!res.ok) throw new Error(res.error || '发送失败');
+      forgetParkedDraft(draft);
+      if (currentDraft !== draft) return;
+      const sameTarget = draftTargetMatches(draft, getSelectedTask());
+      resetEditor();
+      if (sameTarget && epoch === scopeEpoch) {
+        const data = res.data as { childDispatchId?: string; receipt?: { dispatchId?: string } } | undefined;
+        const next = data?.childDispatchId || data?.receipt?.dispatchId;
+        if (next) setSelectedId(next, exec);
         activeTab = 'tasks';
-        document.querySelectorAll<HTMLButtonElement>('.nav-tab').forEach((b) => {
+        document.querySelectorAll<HTMLButtonElement>('.nav-tab').forEach(b => {
           const on = b.dataset.tab === 'tasks';
           b.classList.toggle('active', on);
           b.setAttribute('aria-selected', String(on));
         });
-        renderAll(false);
         clearActionError();
-        if (state) state.fingerprint = '';
-        await pollNow(false);
-      } else {
-        showComposerError(res.error || '发送失败');
       }
+      renderAll(false);
+      state.fingerprint = '';
+      await pollNow(false);
     } catch (error) {
-      if (epoch === scopeEpoch) showComposerError(error instanceof Error ? error.message : '发送失败');
-    } finally {
-      $('#composer-upload').textContent = '';
-      for (const upload_id of staged) {
-        void callTool('stage_attachment', { ...uploadScope, action: 'discard', upload_id });
+      draft.error = error instanceof Error ? error.message : '发送失败';
+      if (currentDraft === draft) showComposerError(draft.error);
+      if (epoch === scopeEpoch && draft.requestId && draft.receipt && currentDraft === draft && state) {
+        state.fingerprint = '';
+        void pollNow(false);
       }
-      composerSubmitting = false;
-      sendBtn.disabled = false;
-      attachButton.disabled = false;
-      compInput.readOnly = false;
-      renderComposerAttachments();
+    } finally {
+      for (const upload_id of staged) {
+        void callTool('stage_attachment', { ...scope, action: 'discard', upload_id });
+      }
+      draft.job = undefined;
+      if (currentDraft === draft) {
+        $('#composer-upload').textContent = '';
+        renderComposerAttachments();
+      } else if (draft.target.scope === draftScope()) renderParkedDrafts();
     }
   };
 
   $('#composer-send').addEventListener('click', () => void submitComposer());
   compInput.addEventListener('keydown', (ev) => {
-    if (ev.isComposing || ev.keyCode === 229 || composerSubmitting) return;
+    if (ev.isComposing || ev.keyCode === 229 || currentDraft?.job) return;
     if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
       ev.preventDefault();
       void submitComposer();
@@ -5540,7 +5958,11 @@ function wireEvents() {
     clearInterval(ticker);
     $<HTMLDialogElement>('#modal-resources').close();
     clearComposerAttachments();
+    currentDraft = null;
     drafts.clear();
+    renderParkedDrafts();
+    ocCommandDrafts.clear();
+    lastDraft.clear();
   };
   return updates;
 }
@@ -5616,8 +6038,8 @@ async function boot(): Promise<void> {
     if ('conversationId' in context || 'conversation_id' in context) {
       hostContextId = typeof cid === 'string' && cid.trim() ? cid.trim() : '_global';
       bindHost(hostContextId, cwd);
-    } else if (cwd && hostContextId && cwd !== pinnedCwd) {
-      bindHost(hostContextId, cwd);
+    } else if (cwd && cwd !== pinnedCwd && !awaitingExplicitBinding && (hostContextId || pinnedConversationId)) {
+      bindHost(hostContextId || pinnedConversationId, cwd);
     }
   }
   app.onhostcontextchanged = syncHostContext;

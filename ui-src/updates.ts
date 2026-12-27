@@ -30,12 +30,21 @@ function releaseLink(item: UpdateItem) {
 }
 
 function isUpgrade(item: UpdateItem) {
-  return Boolean(item.current && item.latest && validVersion(item.current) && validVersion(item.latest) &&
+  return Boolean(!item.stale && !item.retryAtMs && !item.error &&
+    item.current && item.latest && validVersion(item.current) && validVersion(item.latest) &&
     compareVersions(item.latest,item.current) > 0 && item.available);
+}
+
+function localTime(ms: number) {
+  const date = new Date(ms);
+  const day = date.toDateString() === new Date().toDateString() ? '' :
+    date.toLocaleDateString('zh-CN', {month:'numeric',day:'numeric'}) + ' ';
+  return day + date.toLocaleTimeString('zh-CN', {hour12:false});
 }
 
 function status(item: UpdateItem) {
   if (item.phase) return phases[item.phase];
+  if (item.stale || item.retryAtMs) return item.latest ? '上次结果' : '待核实';
   if (item.error) return '检查失败';
   if (!item.current) return item.source === '未安装' ? '未安装' : '版本未核实';
   if (isUpgrade(item)) return '有更新';
@@ -67,18 +76,37 @@ export function wireUpdates(
   const auto = get<HTMLInputElement>('updates-auto');
   const prerelease = get<HTMLInputElement>('updates-prerelease');
   const feedback = get('updates-feedback');
+  const warning = el('div','updates-warning');
+  warning.id = 'updates-limit';
+  warning.hidden = true;
+  get('updates-status').after(warning);
   let snapshot: UpdateSnapshot | undefined;
   let selection: { components: UpdateComponent[]; confirmation: string } | undefined;
   let pending: Action | undefined;
   let ready = false;
   let disposed = false;
   let timer: number | undefined;
+  let retryTimer: number | undefined;
   let revision = 0;
   let startupRetry = true;
 
   function notice(message: string) {
     feedback.textContent = message;
     feedback.hidden = !message;
+  }
+
+  // The API reset can be much later than the manual refresh cooldown. Never
+  // block a fresh check of other available sources just because GitHub is busy.
+  function checkControl(free: boolean, checking: boolean) {
+    clearTimeout(retryTimer);
+    const remaining = (snapshot?.retryAtMs || 0) - Date.now();
+    check.disabled = !free || remaining > 0;
+    check.textContent = checking ? '检查中…' : remaining <= 0 ? '检查更新' :
+      remaining <= 60_000 ? Math.ceil(remaining/1000) + ' 秒后重试' : Math.ceil(remaining/60_000) + ' 分钟后重试';
+    if (remaining > 0 && free && dialog.open && !document.hidden && !disposed) {
+      const unit = remaining <= 60_000 ? 1000 : 60_000;
+      retryTimer = window.setTimeout(() => checkControl(free, checking), remaining % unit || unit);
+    }
   }
 
   function canInstall(item: UpdateItem) {
@@ -127,16 +155,19 @@ export function wireUpdates(
       if (!item) return;
       const label = status(item);
       badge.textContent = label;
-      badge.dataset.tone = item.phase === 'failed' || item.error ? 'error' :
+      badge.dataset.tone = item.phase === 'failed' || (item.error && !item.retryAtMs && !item.stale) ? 'error' :
         item.phase === 'success' || label === '已是最新' ? 'ok' : isUpgrade(item) ? 'available' : '';
       version.textContent = versions(item);
       source.textContent = item.source === '未安装' ? '' : item.source || '安装来源未确认';
-      if (item.checkedMs) source.title = '检查时间 ' + new Date(item.checkedMs).toLocaleString('zh-CN');
+      if (item.checkedMs) source.title = '上次成功检查 ' + new Date(item.checkedMs).toLocaleString('zh-CN');
       else source.removeAttribute('title');
       const guidance = item.phase === 'failed' ? '请先检查更新，核实本机版本后再决定是否重试。' : '';
-      reason.textContent = [...new Set([item.message, item.error, item.blocked, guidance].filter(Boolean))].join('\n');
+      const previous = item.stale && item.latest ? '上次查到 ' + item.latest +
+        (item.checkedMs ? ' · ' + localTime(item.checkedMs) : '') : '';
+      const details = item.retryAtMs ? [] : [item.warning, item.error];
+      reason.textContent = [...new Set([item.message, previous, ...details, item.blocked, guidance].filter(Boolean))].join('\n');
       reason.hidden = !reason.textContent;
-      reason.classList.toggle('error', Boolean(item.error || item.phase === 'failed'));
+      reason.classList.toggle('error', badge.dataset.tone === 'error');
       update.disabled = !enabled || !canInstall(item);
       update.hidden = !isUpgrade(item) || item.phase === 'installing' || item.phase === 'queued';
       update.setAttribute('aria-label', '更新 ' + names[id]);
@@ -155,6 +186,8 @@ export function wireUpdates(
   function render() {
     const list = items();
     const available = list.filter(i => i.phase !== 'success' && isUpgrade(i)).length;
+    const unconfirmed = list.filter(i => i.stale || i.retryAtMs);
+    const retryAt = Math.max(0,...list.map(i => i.retryAtMs || 0));
     const count = list.filter(canInstall).length;
     const updating = pending === 'install' || snapshot?.installing;
     const checking = pending === 'check' || snapshot?.checking;
@@ -164,8 +197,9 @@ export function wireUpdates(
       !snapshot ? pending ? '正在读取组件状态…' : '未获取组件状态' :
       list.some(i => i.phase === 'failed') ? '更新未全部完成，请查看失败原因' :
       available ? available + ' 个组件有新版本' :
-      list.some(i => i.phase === 'success') ? '更新完成' :
-      list.some(i => i.error) ? '部分组件检查失败' :
+      list.some(i => i.phase === 'success') ? unconfirmed.length ? '安装成功，暂未核实最新版本' : '更新完成' :
+      unconfirmed.length ? (unconfirmed.length === list.length ? '暂未核实最新版本' : '部分组件待核实') :
+      list.some(i => i.error) ? (list.every(i => i.error) ? '暂时无法检查更新' : '部分组件检查失败') :
       list.some(i => !i.current && i.source !== '未安装') ? '部分组件的版本未核实' :
       list.some(i => i.latest) ? '暂无可用更新' : '尚未检查更新';
     get('updates-dot').hidden = available === 0;
@@ -174,6 +208,12 @@ export function wireUpdates(
     if (!dialog.open) return;
     get('updates-status').textContent = summary + (snapshot?.message ? '\n' + snapshot.message : '');
     get('updates-status').classList.toggle('busy', !!updating || !!checking);
+    const github = (snapshot?.githubRetryAtMs || 0) > 0;
+    const deadline = Math.max(snapshot?.githubRetryAtMs || 0,retryAt);
+    warning.textContent = !retryAt || updating || checking ? '' : deadline > Date.now()
+      ? (github ? 'GitHub' : '版本服务') + ' 暂时限制了检查请求，预计 ' + localTime(deadline) + ' 后可重试。已安装版本不受影响。'
+      : '可以重新检查更新了。';
+    warning.hidden = !warning.textContent;
     const latest = Math.max(0, ...list.map(i => i.checkedMs || 0));
     get('updates-checked').textContent = latest ? '上次检查 ' + new Date(latest).toLocaleString('zh-CN', {
       month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', hour12:false,
@@ -183,8 +223,7 @@ export function wireUpdates(
       prerelease.checked = snapshot.prerelease;
     }
     auto.disabled = prerelease.disabled = !ready || !free;
-    check.disabled = !free;
-    check.textContent = checking ? '检查中…' : '检查更新';
+    checkControl(free,Boolean(checking));
     all.disabled = !enabled || !count;
     all.textContent = count ? '全部更新 (' + count + ')' : '全部更新';
     for (const [id, display] of cards) display(list.find(item => item.component === id), enabled);
@@ -292,12 +331,14 @@ export function wireUpdates(
   button('updates-close').onclick = () => dialog.close();
   dialog.addEventListener('close', () => {
     if (dialog.open) return;
+    clearTimeout(retryTimer);
     selection = undefined;
     for (const notes of dialog.querySelectorAll('details')) notes.open = false;
     schedule();
   });
   document.addEventListener('visibilitychange', () => {
     clearTimeout(timer);
+    clearTimeout(retryTimer);
     if (document.hidden) {
       selection = undefined;
       ready = false;
@@ -311,6 +352,7 @@ export function wireUpdates(
     dispose: () => {
       disposed = true;
       clearTimeout(timer);
+      clearTimeout(retryTimer);
       dialog.close();
     },
   };

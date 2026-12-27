@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -6,6 +7,8 @@ import { pathToFileURL } from 'node:url';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { ProcessManager } from './process-manager.js';
+import type { RevertFile, RevertState } from './opencode-revert.js';
+import { InspectionCache } from './inspection-cache.js';
 import { RESOURCE_MODES, type ResourceMode } from './types.js';
 import { countPatchStats, resolveExecutableAsync } from './workspace.js';
 import { appendFileReferences, type StoredAttachment } from './attachments.js';
@@ -80,6 +83,7 @@ export interface OpenCodeTurnOptions {
 
 type NativeMessage = {
   id?: string;
+  sessionID?: string;
   type?: string;
   time?: { created?: number };
   timeCreated?: number;
@@ -89,7 +93,7 @@ type NativeMessage = {
 };
 
 type NativeRule = { action: string; resource: string; effect: 'allow' | 'deny' | 'ask' };
-type NativeRevert = { messageID: string; files?: Array<{ file: string }> };
+type NativeRevert = { messageID: string; snapshot?: string; files?: RevertFile[] };
 type NativeSession = {
   id?: string;
   time?: { idle?: number; busy?: number };
@@ -445,6 +449,10 @@ export class OpenCodeBridge {
   readonly processes = new ProcessManager('opencode');
   private cliProbe: Promise<{ path: string | null; version: string | null }> | null = null;
   private readonly requests = new Set<http.ClientRequest>();
+  private readonly turns = new Set<ActiveOpenCodeTurn>();
+  private readonly compactions = new Set<string>();
+  private readonly unresolvedStops = new Set<string>();
+  private shutdownJob?: Promise<void>;
   private resourceMode: ResourceMode = 'balanced';
   private idleSince?: { wall: number; monotonic: number };
   private idleDeadlineMs?: number;
@@ -459,8 +467,10 @@ export class OpenCodeBridge {
   private sseReconnectTimer: NodeJS.Timeout | null = null;
   private sessionListeners = new Map<string, Set<ActiveSessionListener>>();
   private inspectDirectory = '';
-  private cachedInspect: OpenCodeInspectResult | null = null;
-  private inspectInFlight: Promise<OpenCodeInspectResult> | null = null;
+  private readonly inspections = new InspectionCache<OpenCodeInspectResult>();
+  private get inspectInFlight(): boolean { return this.inspections.busy; }
+  private get cachedInspect() { return this.inspections.get(this.inspectDirectory); }
+  private set cachedInspect(value: OpenCodeInspectResult | undefined) { this.inspections.set(this.inspectDirectory, value); }
   private statsCache: { stats7d: OpenCodeUsageStats | null; statsToday: OpenCodeUsageStats | null; fetchedAtMs: number } | null =
     null;
   private warmedDirs = new Set<string>();
@@ -512,10 +522,7 @@ export class OpenCodeBridge {
 
   invalidateAfterUpdate(): void {
     this.clearDeferredBg();
-    this.inspectGen++;
-    this.inspectInFlight = null;
-    this.inspectBackoffUntilMs = 0;
-    this.cachedInspect = null;
+    this.inspections.clear();
     this.cliPathCache = null;
     this.statsCache = null;
     this.modelContextMap.clear();
@@ -575,13 +582,14 @@ export class OpenCodeBridge {
     }
   }
 
-  private persistCache(): void {
+  private persistCache(directory = this.inspectDirectory): void {
     const file = this.cacheFile();
-    if (!file || !this.cachedInspect) return;
+    const value = this.inspections.get(directory);
+    if (!file || !value) return;
     try {
       fs.mkdirSync(this.cacheDir, { recursive: true });
       const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ ...this.cachedInspect, directory: this.inspectDirectory }), { mode: 0o600 });
+      fs.writeFileSync(tmp, JSON.stringify({ ...value, directory }), { mode: 0o600 });
       fs.renameSync(tmp, file);
     } catch {
       // cache is best-effort only
@@ -589,7 +597,7 @@ export class OpenCodeBridge {
   }
 
   async detectCliAsync(force = false): Promise<{ path: string | null; version: string | null }> {
-    if (this.processes.closing) throw new Error('OpenCode 桥接服务正在关闭。');
+    if (this.shutdownJob || this.processes.closing) throw new Error('OpenCode 桥接服务正在关闭。');
     if (this.cliProbe) return this.cliProbe;
     const cached = this.cliPathCache;
     if (!force && cached && Date.now() - cached.checkedMs < 30_000) {
@@ -608,7 +616,7 @@ export class OpenCodeBridge {
     const cliPath = await resolveExecutableAsync('opencode', process.env.AGENT_SUPERVISOR_OPENCODE_PATH, [
       path.join(os.homedir(), '.opencode', 'bin', 'opencode'),
     ]);
-    if (this.processes.closing) throw new Error('OpenCode 桥接服务正在关闭。');
+    if (this.shutdownJob || this.processes.closing) throw new Error('OpenCode 桥接服务正在关闭。');
     let version = cached && cached.path === cliPath ? cached.version : null;
     if (cliPath && !version) {
       const res = await this.processes.execFile(
@@ -633,7 +641,7 @@ export class OpenCodeBridge {
   }
 
   private beginDaemonOp(isWork = true, passive = false): () => void {
-    if (this.processes.closing) throw new Error('OpenCode 桥接服务正在关闭。');
+    if (this.shutdownJob || this.processes.closing) throw new Error('OpenCode 桥接服务正在关闭。');
     this.activeDaemonOps++;
     if (isWork) this.daemonUsedForWork = true;
     if (!passive) this.idleSince = undefined;
@@ -707,8 +715,51 @@ export class OpenCodeBridge {
     void this.shutdownAndWait().catch(() => {});
   }
 
-  async shutdownAndWait(timeoutMs = 1500): Promise<void> {
+  shutdownAndWait(timeoutMs = 1500): Promise<void> {
+    return this.shutdownJob ??= this.drain(timeoutMs);
+  }
+
+  stopUnconfirmed(dispatchId: string): boolean {
+    return this.unresolvedStops.has(dispatchId);
+  }
+
+  private async drain(timeoutMs: number): Promise<void> {
+    // Killing serve first can leave a busy native session indefinitely.
+    // Use only the handles started by this instance. Keep the daemon alive
+    // for interrupt + inbox reconciliation, with one shared deadline.
+    this.clearDeferredBg();
+    if (this.turns.size || this.compactions.size) {
+      const active = [...this.turns];
+      const stops: Promise<unknown>[] = active.map(turn => turn.interrupt());
+      for (const id of this.compactions) {
+        if (!active.some(turn => turn.sessionId === id)) {
+          stops.push(this.apiRequest('POST', `/api/session/${encodeURIComponent(id)}/interrupt`, {}, 1000));
+        }
+      }
+      const stopping = Promise.allSettled(stops);
+      // A prompt POST can be accepted while its connection stalls. Give
+      // the receipt a short grace period, then stop waiting for that POST
+      // so the native interrupt and inbox cancellation can still run.
+      const abortPosts = setTimeout(() => {
+        for (const request of this.requests) {
+          if (request.method === 'POST' && /\/(prompt|command)$/.test(request.path)) {
+            request.destroy(new Error('监管器正在关闭，提交结果待核实。'));
+          }
+        }
+      }, Math.min(200, Math.floor(timeoutMs / 4)));
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([stopping, new Promise<void>(resolve => {
+          timer = setTimeout(resolve, Math.min(timeoutMs, 1500));
+        })]);
+      } finally {
+        clearTimeout(timer);
+        clearTimeout(abortPosts);
+      }
+      for (const turn of this.turns) this.unresolvedStops.add(turn.dispatchId);
+    }
     const closed = this.processes.shutdownAndWait(timeoutMs);
+    this.inspections.clear();
     this.disconnect();
     await closed;
     this.endSessions('session.execution.interrupted', '监管器正在关闭。');
@@ -725,7 +776,7 @@ export class OpenCodeBridge {
   }
 
   private ensureServer(): Promise<void> {
-    if (this.processes.closing) return Promise.reject(new Error('OpenCode 桥接服务正在关闭。'));
+    if (this.shutdownJob || this.processes.closing) return Promise.reject(new Error('OpenCode 桥接服务正在关闭。'));
     if (this.isServerAlive()) return Promise.resolve();
     if (this.serverReadyPromise) return this.serverReadyPromise;
 
@@ -743,7 +794,7 @@ export class OpenCodeBridge {
   private async startServer(): Promise<void> {
     if (this.stopping) await this.stopping;
     const cli = await this.detectCliAsync();
-    if (this.processes.closing) throw new Error('OpenCode 桥接服务正在关闭。');
+    if (this.shutdownJob || this.processes.closing) throw new Error('OpenCode 桥接服务正在关闭。');
     if (!cli.path) throw new Error('未检测到本机 OpenCode CLI，请先安装 opencode。');
 
     await new Promise<void>((resolve, reject) => {
@@ -922,6 +973,7 @@ export class OpenCodeBridge {
 
   private sendPrompt(
     sessionId: string,
+    id: string,
     message: string,
     delivery: 'steer' | 'queue',
     attachments: StoredAttachment[] = [],
@@ -931,6 +983,7 @@ export class OpenCodeBridge {
       .filter(({ kind }) => kind !== 'file')
       .map(({ name, path }) => ({ name, uri: pathToFileURL(path).href }));
     return this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/prompt`, {
+      id,
       text,
       delivery,
       ...(files.length ? { files } : {}),
@@ -1065,8 +1118,6 @@ export class OpenCodeBridge {
 
   private statsInFlight: Promise<void> | null = null;
   private statsAttemptMs = 0;
-  private inspectBackoffUntilMs = 0;
-  private inspectGen = 0;
 
   private async fetchStats(
     proc: ChildProcessWithoutNullStreams, days: 7 | 0, now: Date,
@@ -1140,44 +1191,21 @@ export class OpenCodeBridge {
   }
 
 
-  private commitInspectResult(res: OpenCodeInspectResult, force: boolean, gen: number): OpenCodeInspectResult {
-    // Discard stale background inspect results if a newer force/refresh inspect has already started!
-    if (gen < this.inspectGen) {
-      return res;
-    }
-    const prev = this.cachedInspect;
-    const isTransientError = Boolean(res.status.error && res.status.available);
-    if (isTransientError) {
-      this.inspectBackoffUntilMs = Date.now() + 30_000;
-      if (prev && !prev.status.error && (prev.models.length > 0 || prev.capabilities.agents.length > 0)) {
-        return force ? { ...prev, status: { ...prev.status, error: res.status.error } } : prev;
+  private inspectDirectoryNow(directory: string, force: boolean): Promise<OpenCodeInspectResult> {
+    return this.inspections.refresh(directory, force, () => this.runInspect(directory, force), result => {
+      if (this.statsCache) {
+        result = { ...result, stats7d: this.statsCache.stats7d, statsToday: this.statsCache.statsToday };
       }
-      return { ...res, fetchedAtMs: 0 };
-    }
-    this.inspectBackoffUntilMs = 0;
-    if (this.statsCache) {
-      res = { ...res, stats7d: this.statsCache.stats7d, statsToday: this.statsCache.statsToday };
-    }
-    this.cachedInspect = res;
-    this.persistCache();
-    this.onCacheUpdated?.();
-    return res;
+      this.inspections.set(directory, result);
+      this.persistCache(directory);
+      this.onCacheUpdated?.();
+      return result;
+    }).finally(() => this.scheduleIdleShutdownIfIdle());
   }
 
-  private startBackgroundInspect(cwd: string): void {
-    if (this.processes.closing) return;
-    if (this.inspectDirectory !== path.resolve(cwd || os.homedir())) return;
-    if (this.inspectInFlight) return;
-    if (Date.now() < this.inspectBackoffUntilMs) return;
-    const gen = ++this.inspectGen;
-    const bg = this.runInspect(cwd, false)
-      .then((res) => this.commitInspectResult(res, false, gen))
-      .catch(() => this.cachedInspect as OpenCodeInspectResult)
-      .finally(() => {
-        if (this.inspectInFlight === bg) this.inspectInFlight = null;
-        this.scheduleIdleShutdownIfIdle();
-      });
-    this.inspectInFlight = bg;
+  private startBackgroundInspect(directory: string): void {
+    if (this.processes.closing || !this.inspections.canRefresh(directory)) return;
+    void this.inspectDirectoryNow(directory, false).catch(() => {});
   }
 
   private clearDeferredBg(): void {
@@ -1202,26 +1230,22 @@ export class OpenCodeBridge {
     force = false,
     opts: { backgroundOnly?: boolean; skipRefresh?: boolean } = {},
   ): Promise<OpenCodeInspectResult> {
-    if (this.processes.closing) throw new Error('OpenCode 桥接服务正在关闭。');
+    if (this.shutdownJob || this.processes.closing) throw new Error('OpenCode 桥接服务正在关闭。');
     const directory = path.resolve(cwd || os.homedir());
     if (directory !== this.inspectDirectory) {
       this.inspectDirectory = directory;
-      this.clearDeferredBg();
-      this.inspectGen++;
-      this.inspectBackoffUntilMs = 0;
-      this.inspectInFlight = null;
-      this.cachedInspect = null;
-      this.hydrateCache();
+      if (!this.cachedInspect) this.hydrateCache();
     }
     const staleTtlMs = 1_800_000; // 30 min for static model/agent/command catalog
     const now = Date.now();
-    const age = this.cachedInspect ? now - this.cachedInspect.fetchedAtMs : Infinity;
+    const cached = this.cachedInspect;
+    const age = cached ? now - cached.fetchedAtMs : Infinity;
     if (force) {
       this.clearDeferredBg();
     }
-    if (!force && this.cachedInspect) {
+    if (!force && cached) {
       const hasCachedCatalog =
-        this.cachedInspect.models.length > 0 || this.cachedInspect.capabilities.agents.length > 0;
+        cached.models.length > 0 || cached.capabilities.agents.length > 0;
       if (!opts.skipRefresh) {
         if (this.resourceMode === 'performance') this.refreshStatsBackground(false);
         // Never wake a cold OpenCode daemon solely from opening/polling the side pane when a valid
@@ -1230,29 +1254,28 @@ export class OpenCodeBridge {
         if (
           (!hasCachedCatalog || this.isServerAlive()) &&
           age >= staleTtlMs &&
-          now >= this.inspectBackoffUntilMs &&
-          !this.inspectInFlight
+          this.inspections.canRefresh(directory)
         ) {
           this.scheduleDeferredBg(1500, () => {
-            const curAge = this.cachedInspect ? Date.now() - this.cachedInspect.fetchedAtMs : Infinity;
+            const current = this.inspections.get(directory);
+            const curAge = current ? Date.now() - current.fetchedAtMs : Infinity;
             const curHasCatalog = Boolean(
-              this.cachedInspect &&
-                (this.cachedInspect.models.length > 0 || this.cachedInspect.capabilities.agents.length > 0),
+              current && (current.models.length > 0 || current.capabilities.agents.length > 0),
             );
             if (
               (!curHasCatalog || this.isServerAlive()) &&
-              curAge >= staleTtlMs &&
-              Date.now() >= this.inspectBackoffUntilMs
+              curAge >= staleTtlMs
             ) {
-              this.startBackgroundInspect(cwd);
+              this.startBackgroundInspect(directory);
             }
           });
         }
       }
-      return this.cachedInspect;
+      return this.statsCache ?
+        { ...cached, stats7d: this.statsCache.stats7d, statsToday: this.statsCache.statsToday } : cached;
     }
 
-    if (!force && !this.cachedInspect && (opts.skipRefresh || opts.backgroundOnly)) {
+    if (!force && !cached && (opts.skipRefresh || opts.backgroundOnly)) {
       const cli = await this.detectCliAsync(false);
       const cfgExtra = readOpenCodeConfigModels();
       const emptyCaps: OpenCodeCapabilities = {
@@ -1262,9 +1285,9 @@ export class OpenCodeBridge {
         mcps: [],
         plugins: cfgExtra.plugins,
       };
-      if (cli.path && !opts.skipRefresh && now >= this.inspectBackoffUntilMs && !this.inspectInFlight) {
-        this.startBackgroundInspect(cwd);
-      }
+      const loaded = this.inspections.get(directory);
+      if (loaded) return loaded;
+      if (cli.path && !opts.skipRefresh) this.startBackgroundInspect(directory);
       return {
         status: {
           available: Boolean(cli.path),
@@ -1281,17 +1304,7 @@ export class OpenCodeBridge {
       };
     }
 
-    if (!force && this.inspectInFlight) return this.inspectInFlight;
-
-    const gen = ++this.inspectGen;
-    const job = this.runInspect(cwd, force).then(res => this.commitInspectResult(res, force, gen));
-    this.inspectInFlight = job;
-    try {
-      return await job;
-    } finally {
-      if (this.inspectInFlight === job) this.inspectInFlight = null;
-      this.scheduleIdleShutdownIfIdle();
-    }
+    return this.inspectDirectoryNow(directory, force);
   }
 
   /** Refresh usage stats after a completed OpenCode turn without spawning an idle daemon or re-fetching all 8 endpoints. */
@@ -1322,12 +1335,13 @@ export class OpenCodeBridge {
             }
           }
         }
-        if (windows.length > 0 && this.cachedInspect && this.inspectDirectory === safeDir) {
-          this.cachedInspect = {
-            ...this.cachedInspect,
+        const cached = this.inspections.get(safeDir);
+        if (windows.length > 0 && cached) {
+          this.inspections.set(safeDir, {
+            ...cached,
             quota: { plan: 'OpenCode', windows, updatedMs: Date.now(), source: 'api' },
-          };
-          this.persistCache();
+          });
+          this.persistCache(safeDir);
           this.onCacheUpdated?.();
         }
       })
@@ -1627,10 +1641,36 @@ export class OpenCodeBridge {
     }
   }
 
+  private async readInbox(sessionId: string): Promise<NativeMessage[]> {
+    const inbox = await this.apiRequest<{ data?: NativeMessage[] }>('GET',
+      `/api/session/${encodeURIComponent(sessionId)}/inbox`, undefined, 4000);
+    if (!Array.isArray(inbox?.data)) throw new Error('无法核实 OpenCode 收件箱。');
+    return inbox.data;
+  }
+
+  // Resuming a session or compacting it can wake old native inbox entries.
+  // A previous process may also have died with an unapplied revert or a stale
+  // busy timestamp. Never force-clear these states or interrupt another owner.
+  private async verifyContinuation(sessionId: string, workdir?: string, allowActive = false): Promise<NativeSession> {
+    const session = await this.readSession(sessionId);
+    if (workdir) verifyLocation(session, workdir);
+    if (session.revert) throw new Error('OpenCode 原生会话仍有暂存回滚，请在原任务的 Diff 页核对回滚状态。');
+    if (busyTime(session) > idleTime(session) &&
+        !(allowActive && [...this.turns].some(turn => turn.sessionId === sessionId))) {
+      throw new Error('OpenCode 原生会话仍在运行或上次停止未获确认。请核对原生状态，或在新会话中继续。');
+    }
+    if ((await this.readInbox(sessionId)).length) {
+      throw new Error('OpenCode 原生会话仍有未送达的消息，已暂停操作。请核对原生收件箱，或新建会话。');
+    }
+    if (this.shutdownJob || this.processes.closing) throw new Error('OpenCode 桥接服务正在关闭。');
+    return session;
+  }
+
   async compactSession(sessionId: string): Promise<void> {
     const releaseOp = this.beginDaemonOp(true);
     try {
       await this.ensureServer();
+      await this.verifyContinuation(sessionId, undefined, true);
       await this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/compact`, { delivery: 'steer' });
     } finally {
       releaseOp();
@@ -1653,6 +1693,7 @@ export class OpenCodeBridge {
     let haveBaselineMessage = false;
     try {
       await this.ensureServer();
+      await this.verifyContinuation(sessionId, undefined, true);
       baselineUsage = await this.getSessionContextUsage(sessionId, { allowSpawn: false }).catch(() => null);
       try {
         const res = await this.apiRequest<{ data?: Array<Record<string, unknown>> }>(
@@ -1670,6 +1711,10 @@ export class OpenCodeBridge {
     } catch (err) {
       releaseOp();
       throw err;
+    }
+    if (this.shutdownJob || this.processes.closing) {
+      releaseOp();
+      throw new Error('OpenCode 桥接服务正在关闭。');
     }
     const baselineCompactions = baselineUsage?.compactions;
     const requestStartedAt = Date.now();
@@ -1692,6 +1737,7 @@ export class OpenCodeBridge {
     let listener: ActiveSessionListener | null = null;
 
     const cleanup = () => {
+      this.compactions.delete(sessionId);
       if (timeoutTimer) {
         clearTimeout(timeoutTimer);
         timeoutTimer = null;
@@ -1800,6 +1846,7 @@ export class OpenCodeBridge {
       })();
     }, 2500);
 
+    this.compactions.add(sessionId);
     try {
       await this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/compact`, { delivery: 'steer' });
     } catch (err) {
@@ -1834,6 +1881,7 @@ export class OpenCodeBridge {
     const releaseOp = this.beginDaemonOp(true);
     try {
       await this.ensureServer();
+      await this.verifyContinuation(sessionId);
       const res = await this.apiRequest<{ data?: { id?: string } }>(
         'POST',
         `/api/session/${encodeURIComponent(sessionId)}/fork`,
@@ -1866,43 +1914,60 @@ export class OpenCodeBridge {
 
   async revertSession(
     sessionId: string,
-    action: 'stage' | 'commit' | 'clear',
-    messageId?: string,
-    workdir?: string,
-  ): Promise<{ messageId: string; files: string[] }> {
+    action: 'preview' | 'stage' | 'commit' | 'clear',
+    messageId: string,
+    workdir: string,
+    authorize?: (state: RevertState) => void,
+  ): Promise<RevertState> {
     const releaseOp = this.beginDaemonOp(true);
     try {
       await this.ensureServer();
-      const base = `/api/session/${encodeURIComponent(sessionId)}/revert`;
-      const session = await this.readSession(sessionId);
-      if (workdir) verifyLocation(session, workdir);
-      if (busyTime(session) > idleTime(session)) throw new Error('原生会话仍在运行，无法回滚。');
-      if (action === 'clear') {
-        await this.apiRequest('DELETE', base);
-        return { messageId: '', files: [] };
+      const root = '/api/session/' + encodeURIComponent(sessionId);
+      const check = async () => {
+        const session = await this.readSession(sessionId);
+        verifyLocation(session, workdir);
+        if (busyTime(session) > idleTime(session)) throw new Error('原生会话仍在运行，无法回滚。');
+        return session;
+      };
+      const state = (revert: NativeRevert): RevertState => {
+        if (revert.messageID !== messageId) throw new Error('OpenCode 暂存目标已变化，请核对原生会话。');
+        if (!Array.isArray(revert.files)) throw new Error('无法确认 OpenCode 暂存的文件范围，请先核对原生会话。');
+        return {staged:true, messageId, snapshot:revert.snapshot, changes:revert.files};
+      };
+      const initial = await check();
+      if (this.shutdownJob || this.processes.closing) throw new Error('OpenCode 桥接服务正在关闭。');
+      if ((await this.readInbox(sessionId)).length) throw new Error('原生会话仍有排队消息，已暂停回滚。');
+      if (!messageId) throw new Error('缺少本轮用户消息，无法核对暂存回滚范围。');
+      const latest = await this.latestMessage(sessionId,'user');
+      if (latest?.id !== messageId) {
+        // A commit whose response was lost may already have removed that message.
+        if (action === 'preview' && !initial.revert) return {messageId:'',staged:false,changes:[]};
+        throw new Error('所选轮次已不是 OpenCode 最新一轮，请先核对最新消息。');
       }
-      const latest = await this.latestMessage(sessionId, 'user');
-      const target = latest?.id;
-      if (!target) throw new Error('找不到可回滚的 OpenCode 用户消息。');
-      if (messageId && messageId !== target) {
-        throw new Error('所选轮次已不是 OpenCode 最新一轮，已拒绝回滚。请先核对最新消息。');
+      let changes: RevertFile[] = [];
+      if (!initial.revert && (action === 'preview' || action === 'stage')) {
+        const diff = await this.apiRequest<{data?:RevertFile[]}>('GET',root+'/diff?from='+encodeURIComponent(messageId));
+        if (!Array.isArray(diff?.data)) throw new Error('无法核对 OpenCode 本轮文件清单。');
+        changes = diff.data;
       }
-      let revert = session.revert;
-      if (action === 'commit') {
-        if (!messageId || revert?.messageID !== messageId) {
-          throw new Error('OpenCode 暂存的回滚目标已变化，请重新暂存并确认。');
-        }
-        await this.apiRequest('POST', `${base}/commit`, {});
+      // Read native stage identity again after the history/diff round trips.
+      const current = await check();
+      if (Boolean(current.revert) !== Boolean(initial.revert)) throw new Error('回滚状态已变化，请重新核对。');
+      const view = current.revert ? state(current.revert) : {messageId,staged:false,changes};
+      if (action === 'preview') return view;
+      if (!authorize || view.staged !== (action !== 'stage')) throw new Error('暂存状态已变化，请先重新预览并确认。');
+      if (this.shutdownJob || this.processes.closing) throw new Error('OpenCode 桥接服务正在关闭。');
+      authorize(view);
+      if (action === 'stage') {
+        await this.apiRequest('POST',root+'/revert/stage',{messageID:messageId,files:true});
+      } else if (action === 'clear') {
+        await this.apiRequest('DELETE',root+'/revert');
       } else {
-        const staged = await this.apiRequest<{ data?: NativeRevert }>('POST', `${base}/stage`, {
-          messageID: target, files: true,
-        });
-        revert = staged?.data;
-        if (revert?.messageID !== target) {
-          throw new Error('无法确认 OpenCode 返回的暂存目标，请核对原生会话，暂勿提交。');
-        }
+        await this.apiRequest('POST',root+'/revert/commit',{});
       }
-      return { messageId: target, files: (revert.files || []).map((item) => item.file).filter(Boolean) };
+      const after = await check();
+      if (Boolean(after.revert) !== (action === 'stage')) throw new Error('原生回滚状态未确认，请重新核对。');
+      return after.revert ? state(after.revert) : {messageId,staged:false,changes:[]};
     } finally {
       releaseOp();
     }
@@ -1933,6 +1998,27 @@ export class OpenCodeBridge {
     let consecutiveReconcileErrors = 0;
     let promptSentMs = 0;
     let unconfirmedSince = 0;
+    // A session can emit one terminal event for each delivery. Keep the
+    // workspace until the newest input is visible in history and drains.
+    // OpenCode delivers steers before queued inputs, regardless of POST order.
+    // Keep only receipt IDs, never prompt/attachment payloads, for cancellation.
+    const accepted = new Set<string>();
+    // Preallocate a native message ID before POST. OpenCode persists this
+    // client ID even when the response is lost. Text and timestamps alone
+    // are never proof of ownership for cancelling an inbox entry.
+    let pendingPromptId = '';
+    const submitPrompt = async (message: string, delivery: 'steer' | 'queue', files?: StoredAttachment[]) => {
+      pendingPromptId = 'msg_' + randomUUID().replaceAll('-', '');
+      const receipt = await this.sendPrompt(sessionId, pendingPromptId, message, delivery, files);
+      const id = recordPromptReceipt(receipt);
+      pendingPromptId = '';
+      return id;
+    };
+    let followUp: { sent: number; id: string; queue: boolean; started: boolean } | undefined;
+    let activity = 0;
+    const stale = (revision: number) => finished || !!submitting || revision !== activity;
+    const responding = new Set<string>();
+    let questionRevision = 0;
     let prevTimeIdle = 0;
     let priorLastAssistantId = '';
     let sawBusySincePrompt = false;
@@ -2083,6 +2169,7 @@ export class OpenCodeBridge {
     };
 
     const reconcilePendingQuestions = async (targetSessionId: string): Promise<boolean> => {
+      const observed = questionRevision;
       try {
         const [permRes, formRes] = await Promise.all([
           this.apiRequest<{ data?: Array<Record<string, unknown>> }>(
@@ -2099,7 +2186,7 @@ export class OpenCodeBridge {
           ),
         ]);
         if (finished) return true;
-        if (!Array.isArray(permRes?.data) || !Array.isArray(formRes?.data)) return false;
+        if (questionRevision !== observed || !Array.isArray(permRes?.data) || !Array.isArray(formRes?.data)) return false;
         const perms = permRes!.data;
         const permIds = new Set<string>();
         for (const item of perms) {
@@ -2140,8 +2227,8 @@ export class OpenCodeBridge {
         openForms.clear();
         return;
       }
-      const perms = Array.from(openPermissions.values());
-      const forms = Array.from(openForms.values());
+      const perms = [...openPermissions].filter(([id]) => !responding.has(id)).map(([,id]) => id);
+      const forms = [...openForms].filter(([id]) => !responding.has(id)).map(([,info]) => info);
       openPermissions.clear();
       openForms.clear();
       await Promise.allSettled([
@@ -2204,20 +2291,16 @@ export class OpenCodeBridge {
     };
 
     const finish = async (status: 'completed' | 'aborted' | 'failed', errMsg = '', fromEvent = false) => {
-      if (submitting) await submitting.catch(() => {});
+      if (submitting && !this.processes.closing) await submitting.catch(() => {});
       if (finished) return;
-      if (fromEvent && unconfirmedSince && this.isServerAlive()) {
-        // A replayed SSE terminal marker may describe the previous request.
-        // The new input could be awaiting delivery or already writing files.
-        try {
-          if ((await readInbox()).length) return;
-          const state = await this.readSession(sessionId);
-          if (finished || busyTime(state) > idleTime(state) || idleTime(state) < unconfirmedSince) return;
-        } catch {
-          return; // keep polling, or let process close resolve the turn
-        }
+      if (fromEvent && !this.processes.closing && (followUp || unconfirmedSince) && this.isServerAlive()) {
+        // SSE can replay a prior completion even after another prompt was
+        // accepted. An actual daemon exit still unwinds through endSessions.
+        await checkDelivery(activity, status).catch(() => {});
+        return;
       }
       finished = true;
+      this.turns.delete(turn);
       detach();
       try {
         if (unconfirmedSince) callbacks.onEvent({
@@ -2229,7 +2312,7 @@ export class OpenCodeBridge {
         if (!this.processes.closing && (openPermissions.size > 0 || openForms.size > 0)) {
           await cleanupPendingOnDaemon(status === 'aborted' ? 'Interrupted by user' : 'Task finished', 1500);
         }
-        const serverAlive = this.isServerAlive();
+        const serverAlive = !this.processes.closing && this.isServerAlive();
         if (sessionId && serverAlive && promptSentMs) {
           // A dropped tail can leave a non-empty but partial buffer. Reconcile
           // against a fresh assistant message even when some deltas arrived.
@@ -2290,6 +2373,7 @@ export class OpenCodeBridge {
       // Ignore late frames from a prior prompt (including after SSE reconnect).
       const assistantId = String(data.assistantMessageID || '');
       if ((assistantId && assistantId === priorLastAssistantId) || (evt.created && Number(evt.created) < promptSentMs)) return;
+      if (type.startsWith('permission.') || type.startsWith('form.')) questionRevision++;
       if (type === 'session.text.delta' || type === 'session.text.ended') {
         const ordinal = typeof data.ordinal === 'number' ? data.ordinal : legacyOrdinal;
         const parts = textMessages.get(assistantId) || new Map<number, { text: string; complete: boolean }>();
@@ -2487,8 +2571,14 @@ export class OpenCodeBridge {
         if (openForms.delete(qid)) callbacks.onQuestionResolved(qid);
       } else if (type === 'session.inbox.enqueued') {
         const item = data.item as { type?: string; id?: string } | undefined;
-        if (item?.type === 'user') recordQueuedMessage({ id: item.id || String(data.inboxID || '') });
+        // A delayed inbox frame must not replace the latest HTTP receipt.
+        const id = item?.id || String(data.inboxID || '');
+        if (item?.type === 'user' && !followUp && !lastQueuedId && (!pendingPromptId || id === pendingPromptId)) {
+          recordQueuedMessage({ id });
+        }
       } else if (type === 'session.execution.started' || type === 'session.busy') {
+        activity++;
+        if (followUp) followUp.started = true;
         sawBusySincePrompt = true;
       } else if (type === 'session.execution.succeeded') {
         void finish('completed', '', true);
@@ -2505,17 +2595,20 @@ export class OpenCodeBridge {
       }
     };
 
-    const evaluateIdle = async (session: NativeSession): Promise<boolean> => {
+    const evaluateIdle = async (session: NativeSession, revision: number, event?: 'completed' | 'aborted' | 'failed'): Promise<boolean> => {
+      if (stale(revision)) return false;
       const idle = idleTime(session);
       const busy = busyTime(session);
       if (busy >= promptSentMs && busy > prevTimeIdle) sawBusySincePrompt = true;
-      if (idle < busy || idle <= prevTimeIdle || idle < Math.max(promptSentMs, unconfirmedSince)) return false;
+      const since = Math.max(promptSentMs, unconfirmedSince, followUp?.sent || 0);
+      if (!Number.isFinite(idle) || !Number.isFinite(busy) || idle < busy || idle <= prevTimeIdle || idle < since) return false;
       let outcome = session.outcome || session.idleOutcome || session.idle_outcome;
       if (!outcome) {
         const marker = await this.latestMessage(sessionId, 'idle').catch(() => undefined);
-        if (marker && messageTime(marker) >= promptSentMs) outcome = marker.outcome;
+        if (marker && messageTime(marker) >= since) outcome = marker.outcome;
       }
-      if (finished) return true;
+      if (stale(revision)) return false;
+      if (!outcome && event) outcome = event === 'aborted' ? 'interrupted' : event;
       if (outcome === 'interrupted') void finish('aborted');
       else if (outcome === 'failed') void finish('failed', 'OpenCode 执行未成功');
       else if (outcome === 'succeeded' || outcome === 'completed') void finish('completed');
@@ -2525,41 +2618,77 @@ export class OpenCodeBridge {
 
     // Query only the original session, never replay a POST to find out whether
     // it was accepted. An older idle timestamp cannot acknowledge this turn.
-    const readInbox = async () => {
-      const inbox = await this.apiRequest<{ data?: NativeMessage[] }>('GET',
-        `/api/session/${encodeURIComponent(sessionId)}/inbox`, undefined, 4000);
-      if (!Array.isArray(inbox?.data)) throw new Error('无法核实 OpenCode 收件箱。');
-      return inbox.data;
+    const checkDelivery = async (revision: number, event?: 'completed' | 'aborted' | 'failed') => {
+      const target = followUp;
+      const inbox = await this.readInbox(sessionId);
+      if (stale(revision)) return;
+      if (inbox.length) {
+        if (unconfirmedSince) {
+          const user = inbox.find(m => m.type === 'user' && (pendingPromptId
+            ? m.id === pendingPromptId : messageTime(m) >= unconfirmedSince));
+          if (user) recordQueuedMessage(user);
+        }
+        return;
+      }
+      const user = await this.latestMessage(sessionId, 'user');
+      if (stale(revision)) return;
+      // Read idle *after* the queue and history, never reuse a snapshot
+      // fetched before a pending prompt may have started writing.
+      const session = await this.readSession(sessionId);
+      if (stale(revision) || busyTime(session) > idleTime(session)) return;
+      const outcome = session.outcome || session.idleOutcome || session.idle_outcome;
+      const interrupted = outcome === 'interrupted' || (!outcome && event === 'aborted');
+      if (!interrupted && (openPermissions.size || openForms.size)) return;
+      if (!interrupted && pendingPromptId && user?.id !== pendingPromptId) return;
+      if (target && !interrupted) {
+        if (!user?.id || messageTime(user) > idleTime(session)) return;
+        if (!target.id) {
+          if (messageTime(user) < target.sent || accepted.has(user.id)) return;
+        } else if (user.id !== target.id) {
+          // A later steer may already be in history with the earlier queued
+          // input delivered last. Prove *both* belong to this dispatch.
+          if (!accepted.has(user.id) || messageTime(user) < target.sent) return;
+          const prior = await this.apiRequest<{data?: NativeMessage}>('GET',
+            `/api/session/${encodeURIComponent(sessionId)}/message/${encodeURIComponent(target.id)}`);
+          if (stale(revision) || prior?.data?.type !== 'user' || prior.data.id !== target.id ||
+              messageTime(prior.data) > messageTime(user)) return;
+        }
+        // An empty inbox by itself can be the hand-off between executions.
+        // A steer may be consumed in the current execution, but a queued
+        // delivery needs evidence of the next execution or its response.
+        if (target.queue && !target.started && busyTime(session) < target.sent && outcome !== 'failed') {
+          const answer = await this.latestMessage(sessionId, 'assistant');
+          if (stale(revision) || !answer || messageTime(answer) < Math.max(messageTime(user), target.sent)) return;
+        }
+      }
+      if (user?.id && (accepted.has(user.id) || user.id === pendingPromptId ||
+          (unconfirmedSince && !pendingPromptId && messageTime(user) >= unconfirmedSince))) {
+        recordQueuedMessage(user);
+      }
+      await evaluateIdle(session, revision, event);
     };
 
     const poll = async () => {
       if (finished || !sessionId || pollInFlight || submitting || this.processes.closing) return;
+      const revision = activity;
       pollInFlight = true;
       try {
         const session = await this.readSession(sessionId);
         const reconciled = await reconcilePendingQuestions(sessionId);
-        if (finished) return;
+        if (stale(revision)) return;
         consecutiveReconcileErrors = reconciled ? 0 : consecutiveReconcileErrors + 1;
         if ((openPermissions.size || openForms.size) && consecutiveReconcileErrors < 3) return;
-        if (unconfirmedSince) {
-          const inbox = await readInbox();
-          const user = inbox.find(m => m.type === 'user' && messageTime(m) >= unconfirmedSince)
-            ?? await this.latestMessage(sessionId, 'user').catch(() => undefined);
-          if (finished) return;
-          if (user && messageTime(user) >= unconfirmedSince) recordQueuedMessage(user);
-          if (inbox.length || !reconciled || openPermissions.size || openForms.size) return;
-          // The inbox may have drained since readSession(). Require another
-          // snapshot after it drains, even if a prior turn had a known outcome.
-          await evaluateIdle(await this.readSession(sessionId));
+        if (unconfirmedSince || followUp) {
+          if (reconciled && busyTime(session) <= idleTime(session)) await checkDelivery(revision);
           return;
         }
-        if (await evaluateIdle(session)) return;
+        if (await evaluateIdle(session, revision) || stale(revision)) return;
         // /command returns 204 for both synchronous commands and queued prompts.
         // An empty inbox and two quiet polls distinguish immediate commands
         // from model work. Never treat a busy session or unknown inbox as done.
         if (opts.slashCommand && !sawBusySincePrompt && reconciled && busyTime(session) <= idleTime(session)) {
-          const inbox = await readInbox();
-          if (finished || sawBusySincePrompt) return;
+          const inbox = await this.readInbox(sessionId);
+          if (stale(revision) || sawBusySincePrompt) return;
           if (inbox.length === 0) {
             if (++commandQuietPolls >= 2) {
               textBuf ||= 'OpenCode 已接受该命令，未产生新的模型轮次。';
@@ -2586,7 +2715,9 @@ export class OpenCodeBridge {
       if (!res?.data?.id || (res.data.sessionID && res.data.sessionID !== sessionId)) {
         throw new Error('未收到有效的 OpenCode 提交确认。');
       }
+      accepted.add(res.data.id);
       recordQueuedMessage(res.data);
+      return res.data.id;
     };
 
     void (async () => {
@@ -2607,11 +2738,9 @@ export class OpenCodeBridge {
         if (finished) return;
         const q = new URLSearchParams({ 'location[directory]': opts.workdir }).toString();
         const root = `/api/session/${encodeURIComponent(sessionId)}`;
-        const previous = sessionId ? await this.readSession(sessionId) : undefined;
+        const previous = sessionId ? await this.verifyContinuation(sessionId, opts.workdir) : undefined;
         if (finished) return;
         if (previous) {
-          verifyLocation(previous, opts.workdir);
-          if (busyTime(previous) > idleTime(previous)) throw new Error('OpenCode 原生会话仍在运行，无法续跑。');
           prevTimeIdle = idleTime(previous);
           priorLastAssistantId = (await this.latestMessage(sessionId, 'assistant'))?.id || '';
         }
@@ -2677,7 +2806,7 @@ export class OpenCodeBridge {
           ? this.apiRequest<void>('POST', `/api/session/${encodeURIComponent(sessionId)}/command`, {
               name: command.name.replace(/^\//, ''), text: command.text, delivery: 'steer',
             })
-          : this.sendPrompt(sessionId, prompt, 'steer', opts.attachments).then(recordPromptReceipt);
+          : submitPrompt(prompt, 'steer', opts.attachments).then(() => {});
         try {
           await submitting;
         } catch (err) {
@@ -2695,7 +2824,74 @@ export class OpenCodeBridge {
       }
     })();
 
-    return {
+    const interrupt = async () => {
+      if (finished) return;
+      if (!promptSentMs) {
+        // The startup path checks finished before dispatch. Do not interrupt
+        // an unrelated execution on a resumed session while still booting.
+        await finish('aborted');
+        return;
+      }
+      stopPending = true;
+      try {
+        if (submitting) await submitting.catch(() => {});
+        if (finished) return;
+        const res = await this.apiRequest<{ interrupted?: boolean }>(
+          'POST', `/api/session/${encodeURIComponent(sessionId)}/interrupt`, {}, 5000,
+        );
+        if (finished) return;
+        // OpenCode /interrupt leaves undelivered queue items in its inbox.
+        // Cancel only receipts from this turn or our exact client ID when
+        // the HTTP acknowledgement never reached us.
+        let cancelled = false;
+        if (followUp || pendingPromptId || (!sawBusySincePrompt && accepted.size && res?.interrupted === false)) {
+          for (const item of await this.readInbox(sessionId)) {
+            if (finished) return;
+            if (item.type !== 'user' || !item.id || (item.sessionID && item.sessionID !== sessionId) ||
+                (!accepted.has(item.id) && item.id !== pendingPromptId)) continue;
+            await this.apiRequest('DELETE',
+              `/api/session/${encodeURIComponent(sessionId)}/inbox/${encodeURIComponent(item.id)}`, undefined, 4000);
+            cancelled = true;
+          }
+        }
+        // Even an accepted request must not release the write lock before
+        // the terminal SSE event or a fresh idle snapshot confirms shutdown.
+        if (res?.interrupted === true && !cancelled) {
+          for (let i = 0; i < 10 && !finished; i++) await new Promise((r) => setTimeout(r, 100));
+        }
+        if (!finished && (followUp || cancelled)) {
+          await checkDelivery(activity);
+          if (!finished && (cancelled || unconfirmedSince) && res?.interrupted === false &&
+              !openPermissions.size && !openForms.size && !(await this.readInbox(sessionId)).length) {
+            const session = await this.readSession(sessionId);
+            if (busyTime(session) <= idleTime(session)) await finish('aborted');
+          }
+        } else if (!finished && unconfirmedSince) {
+          // A request may have failed before reaching the daemon. Only an
+          // explicit stop, an empty inbox and an idle session may release it
+          // without a fresh execution marker in this case.
+          const inbox = await this.readInbox(sessionId);
+          const session = await this.readSession(sessionId);
+          if (!inbox.length && busyTime(session) <= idleTime(session)) {
+            if (res?.interrupted === false && !sawBusySincePrompt &&
+                !openPermissions.size && !openForms.size && idleTime(session) < unconfirmedSince) {
+              await finish('aborted');
+            } else await evaluateIdle(session, activity);
+          }
+        } else if (!finished) await evaluateIdle(await this.readSession(sessionId), activity);
+        if (!finished) throw new Error('尚未收到当前轮次的停止确认');
+      } catch (err) {
+        if (!finished) {
+          const reason = err instanceof Error ? err.message : String(err);
+          throw new Error(`OpenCode 停止未确认，任务仍在监管中，请稍后重试。${reason}`);
+        }
+      } finally {
+        stopPending = false;
+      }
+    };
+
+    let stopJob: Promise<void> | undefined;
+    const turn: ActiveOpenCodeTurn = {
       dispatchId: opts.dispatchId,
       get sessionId() {
         return sessionId;
@@ -2706,11 +2902,20 @@ export class OpenCodeBridge {
           return { ok: false, error: '当前 OpenCode 会话未就绪、正在停止或已结束' };
         }
         const sent = Date.now();
+        const previous = followUp;
+        const target = { sent, id: '', queue: delivery === 'queue', started: false };
+        followUp = target;
+        activity++;
+        unknownIdleCount = 0;
         try {
-          submitting = this.sendPrompt(sessionId, message, delivery, attachments).then(recordPromptReceipt);
+          submitting = submitPrompt(message, delivery, attachments).then(id => { target.id = id; });
           await submitting;
         } catch (err) {
-          if (err instanceof OpenCodeRefusal) return { ok: false, error: err.message };
+          if (err instanceof OpenCodeRefusal) {
+            pendingPromptId = '';
+            followUp = previous;
+            return { ok: false, error: err.message };
+          }
           reportUnconfirmed(sent);
           // Do not allow the coordinator to fall back to a new dispatch or
           // remove attachment copies that this session may already be reading.
@@ -2725,80 +2930,32 @@ export class OpenCodeBridge {
         });
         return { ok: true };
       },
-      interrupt: async () => {
-        if (finished) return;
-        if (stopPending) throw new Error('OpenCode 正在等待停止确认。');
-        if (!promptSentMs) {
-          // The startup path checks finished before dispatch. Do not interrupt
-          // an unrelated execution on a resumed session while still booting.
-          await finish('aborted');
-          return;
-        }
-        stopPending = true;
-        try {
-          if (submitting) await submitting.catch(() => {});
-          if (finished) return;
-          const res = await this.apiRequest<{ interrupted?: boolean }>(
-            'POST', `/api/session/${encodeURIComponent(sessionId)}/interrupt`, {}, 5000,
-          );
-          if (finished) return;
-          // Even an accepted request must not release the write lock before
-          // the terminal SSE event or a fresh idle snapshot confirms shutdown.
-          if (res?.interrupted === true) {
-            for (let i = 0; i < 10 && !finished; i++) await new Promise((r) => setTimeout(r, 100));
-          }
-          if (!finished && unconfirmedSince) {
-            // A request may have failed before reaching the daemon. Only an
-            // explicit stop, an empty inbox and an idle session may release it
-            // without a fresh execution marker in this case.
-            const inbox = await readInbox();
-            const session = await this.readSession(sessionId);
-            if (!inbox.length && busyTime(session) <= idleTime(session)) {
-              if (res?.interrupted === false && !sawBusySincePrompt &&
-                  !openPermissions.size && !openForms.size && idleTime(session) < unconfirmedSince) {
-                await finish('aborted');
-              } else await evaluateIdle(session);
-            }
-          } else if (!finished) await evaluateIdle(await this.readSession(sessionId));
-          if (!finished) throw new Error('尚未收到当前轮次的停止确认');
-        } catch (err) {
-          if (!finished) {
-            const reason = err instanceof Error ? err.message : String(err);
-            throw new Error(`OpenCode 停止未确认，任务仍在监管中，请稍后重试。${reason}`);
-          }
-        } finally {
-          stopPending = false;
-        }
-      },
+      interrupt: () => stopJob ??= interrupt().finally(() => { stopJob = undefined; }),
       answerQuestion: async (questionId: string, answers: Record<string, string[]> | string) => {
-        if (!sessionId) return false;
+        if (!sessionId || stopPending || finished || this.processes.closing || responding.has(questionId)) return false;
         const permId = openPermissions.get(questionId);
-        if (permId) {
-          const decision = normalizePermissionDecision(extractSingleDecision(answers));
-          await this.apiRequest(
-            'POST',
-            `/api/session/${encodeURIComponent(sessionId)}/permission/${encodeURIComponent(permId)}/reply`,
-            { decision },
-          );
-          openPermissions.delete(questionId);
-          callbacks.onQuestionResolved(questionId);
+        const form = openForms.get(questionId);
+        if (!permId && !form) return false;
+        responding.add(questionId);
+        try {
+          const base = `/api/session/${encodeURIComponent(sessionId)}`;
+          if (permId) {
+            await this.apiRequest('POST', `${base}/permission/${encodeURIComponent(permId)}/reply`,
+              { decision: normalizePermissionDecision(extractSingleDecision(answers)) });
+          } else if (form) {
+            await this.apiRequest('POST', `${base}/form/${encodeURIComponent(form.formId)}/reply`,
+              { answer: formAnswer(form.fields, answers) });
+          }
+          questionRevision++;
+          if (openPermissions.delete(questionId) || openForms.delete(questionId)) callbacks.onQuestionResolved(questionId);
           return true;
+        } finally {
+          responding.delete(questionId);
         }
-        const formEntry = openForms.get(questionId);
-        if (formEntry) {
-          const answerObj = formAnswer(formEntry.fields, answers);
-          await this.apiRequest(
-            'POST',
-            `/api/session/${encodeURIComponent(sessionId)}/form/${encodeURIComponent(formEntry.formId)}/reply`,
-            { answer: answerObj },
-          );
-          openForms.delete(questionId);
-          callbacks.onQuestionResolved(questionId);
-          return true;
-        }
-        return false;
       },
     };
+    this.turns.add(turn);
+    return turn;
   }
 
   async deleteNativeSession(

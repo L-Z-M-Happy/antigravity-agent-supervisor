@@ -78,6 +78,11 @@ function setup(t) {
     if (path === root + '/inbox') return { data: fixture.inbox };
     if (path === root + '/prompt') return { data: { id: 'msg_user', sessionID: sid } };
     if (path === root + '/command') return fixture.command?.();
+    if (path.startsWith(root + '/diff?from=')) return {data:[{file:'example.ts'}]};
+    if (path === root + '/revert/commit' || (path === root + '/revert' && method === 'DELETE')) {
+      delete fixture.session.revert;
+      return;
+    }
     if (path === root + '/revert/stage') {
       fixture.session.revert = { messageID: body.messageID, files: [{ file: 'example.ts' }] };
       return { data: fixture.session.revert };
@@ -101,15 +106,29 @@ test('rollback stages the newest user message across pages and confirms exactly 
     f.history = Array.from({ length: count }, (_, i) => ({ id: 'msg_' + (i + 1), type: 'user' }));
     f.history.push({ type: 'assistant' }, { type: 'compaction' }, { type: 'idle' });
     const target = 'msg_' + count;
-    const stage = await f.bridge.revertSession(sid, 'stage', undefined, workdir);
-    assert.deepEqual(stage, { messageId: target, files: ['example.ts'] });
-    assert.deepEqual(f.calls.at(-1).body, { messageID: target, files: true });
+    await assert.rejects(f.bridge.revertSession(sid, 'stage', undefined, workdir), /本轮/);
+    const preview = await f.bridge.revertSession(sid,'preview',target,workdir);
+    assert.deepEqual(preview,{messageId:target,staged:false,changes:[{file:'example.ts'}]});
+    assert.equal(f.session.revert,undefined);
+    await assert.rejects(f.bridge.revertSession(sid,'stage',target,workdir),/确认/);
+    const stage = await f.bridge.revertSession(sid,'stage',target,workdir,view=>assert.deepEqual(view,preview));
+    assert.equal(stage.staged,true);
+    assert.deepEqual(f.calls.filter(c=>c.path.endsWith('/stage')).at(-1).body,{messageID:target,files:true});
     await assert.rejects(f.bridge.revertSession(sid, 'stage', 'msg_1', workdir), /最新一轮/);
     await assert.rejects(f.bridge.revertSession(sid, 'commit', undefined, workdir), /暂存/);
     f.session.revert.messageID = 'msg_other';
     await assert.rejects(f.bridge.revertSession(sid, 'commit', target, workdir), /暂存/);
     f.session.revert.messageID = target;
-    await f.bridge.revertSession(sid, 'commit', target, workdir);
+    const commit = () => f.bridge.revertSession(sid,'commit',target,workdir,
+      actual=>assert.deepEqual(actual,stage,'文件列表已变化'));
+    await assert.rejects(f.bridge.revertSession(sid, 'commit', target, workdir), /确认/);
+    await assert.rejects(f.bridge.revertSession(sid, 'clear', target, workdir), /确认/);
+    f.session.revert.files = [{file:'different.ts'}];
+    await assert.rejects(commit(), /文件列表/);
+    f.session.revert.files = [];
+    await assert.rejects(commit(), /文件列表/);
+    f.session.revert.files = [{file:'example.ts'}];
+    await commit();
     f.history.push({ id: 'msg_new', type: 'user' });
     await assert.rejects(f.bridge.revertSession(sid, 'commit', target, workdir), /最新一轮/);
   }
@@ -393,7 +412,7 @@ test('unacknowledged prompt retains the turn, checks inbox and idle outcome, nev
   f.bridge.apiRequest = async (method,path,body) => {
     if (path.endsWith('/prompt')) {
       sends++;
-      f.inbox = [{id:'pending', type:'user', time:{created:Date.now()}}];
+      f.inbox = [{id:body.id, type:'user', time:{created:Date.now()}}];
       throw new Error('socket hang up');
     }
     return api(method,path,body);
@@ -418,7 +437,8 @@ test('unacknowledged prompt retains the turn, checks inbox and idle outcome, nev
   f.session.time.idle = f.session.time.busy + 5;
   await f.tick();
   assert.equal(sends, 1);
-  assert.deepEqual(f.ready, [[sid], [sid,'pending']]);
+  assert.match(f.history[0].id, /^msg_/);
+  assert.deepEqual(f.ready, [[sid], [sid,f.history[0].id]]);
   assert.deepEqual(f.done.map(x => x.status), ['completed']);
   assert.equal(f.bridge.activeDaemonOps, 0);
   assert.equal(f.bridge.sessionListeners.size, 0);
@@ -512,4 +532,185 @@ test('native cleanup protects a live or referenced tree and does not override an
   assert.equal(db.prepare("SELECT parent_id FROM session_v2 WHERE id='protected'").get().parent_id,null);
   b.isServerAlive=()=>false;
   await b.shutdownAndWait();
+});
+
+test('a stale poll cannot complete a follow-up, including steers delivered ahead of the queue', async t => {
+  const f = setup(t);
+  const h = await f.start();
+  const api = f.bridge.apiRequest;
+  const ids = ['queued','priority'];
+  let stalePoll;
+  f.bridge.apiRequest = async (method,url,body) => {
+    if (url.endsWith('/prompt')) return {data:{id:ids.shift(), sessionID:sid}};
+    if (url.endsWith('/message/priority')) return {data:{id:'priority', type:'user', time:{created:now}}};
+    if (url === root && !stalePoll) {
+      return new Promise(resolve => {
+        stalePoll = () => resolve({data:{id:sid, outcome:'succeeded',time:{idle:Date.now()+10}}});
+      });
+    }
+    return api(method,url,body);
+  };
+  await f.tick();
+  await h.steer('wait','queue');
+  stalePoll();
+  await flush();
+  assert.equal(f.done.length,0);
+  await h.steer('now','steer');
+  const now = Date.now();
+  f.session.time = { busy:now, idle:now+5 };
+  f.session.outcome = 'succeeded';
+  f.history = [{type:'user',id:'msg_user',time:{created:1}}];
+  await f.tick();
+  assert.equal(f.done.length,0, 'the queue has not reached history');
+  f.history.push({type:'user',id:'priority',time:{created:now}},{type:'user',id:'queued',time:{created:now+1}});
+  f.inbox = [{type:'user',id:'queued'}];
+  f.emit('session.execution.succeeded');
+  await flush();
+  assert.equal(f.done.length,0);
+  f.inbox = [];
+  f.emit('session.execution.succeeded');
+  await flush();
+  assert.equal(f.done[0].status,'completed');
+  assert.deepEqual(f.ready.at(-1),[sid,'queued']);
+});
+
+test('stop cancels only verified, still-pending OpenCode inbox IDs and rechecks the queue', async t => {
+  const f = setup(t);
+  const h = await f.start();
+  const api = f.bridge.apiRequest;
+  const deleted = [];
+  f.bridge.apiRequest = async (method,url,body) => {
+    if (url.endsWith('/prompt')) return {data:{id:'mine',sessionID:sid}};
+    if (method==='DELETE' && url.startsWith(root+'/inbox/')) {
+      const id = url.split('/').at(-1);
+      deleted.push(id);
+      f.inbox = f.inbox.filter(x=>x.id!==id);
+      return;
+    }
+    return api(method,url,body);
+  };
+  await h.steer('second','queue');
+  f.inbox = [{id:'mine',type:'user'},{id:'another',type:'user'}];
+  f.interrupt = () => {
+    f.session.time = {idle:Date.now()};
+    f.session.outcome = 'interrupted';
+    f.emit('session.execution.interrupted');
+    return {interrupted:true};
+  };
+  await assert.rejects(h.interrupt(),/未确认/);
+  assert.deepEqual(deleted,['mine']);
+  assert.equal(f.done.length,0);
+  f.inbox = [];
+  await f.tick();
+  assert.equal(f.done[0].status,'aborted');
+  assert.equal(f.bridge.getResourceState().busy,false);
+});
+
+test('pending OpenCode approvals cannot be answered twice or during an outstanding stop', async t => {
+  const f = setup(t);
+  const h = await f.start();
+  f.emit('permission.asked', {id:'per_2',action:'edit'});
+  const question = f.questions[0].questionId;
+  let fail;
+  f.interrupt = () => new Promise((_,reject) => { fail = reject; });
+  const stopping = h.interrupt();
+  assert.equal(await h.answerQuestion(question,'once'),false);
+  fail(new Error('network busy'));
+  await assert.rejects(stopping,/未确认/);
+  const answers = await Promise.all([h.answerQuestion(question,'reject'),h.answerQuestion(question,'once')]);
+  assert.deepEqual(answers,[true,false]);
+  assert.equal(f.calls.filter(c=>c.path.endsWith('/reply')).length,1);
+});
+
+test('a lost queue receipt can still be cancelled by its preassigned native ID only', async t => {
+  const f = setup(t);
+  const h = await f.start();
+  const api = f.bridge.apiRequest;
+  let requested;
+  const cancelled = [];
+  f.bridge.apiRequest = async (method, path, body) => {
+    if (path === root + '/prompt') {
+      requested = body.id;
+      f.inbox = [
+        { type:'user', id:body.id, sessionID:sid, time:{created:Date.now()} },
+        { type:'user', id:'msg_elsewhere', sessionID:sid, time:{created:Date.now()} },
+      ];
+      throw new Error('connection dropped after enqueue');
+    }
+    if (method === 'DELETE' && path.startsWith(root + '/inbox/')) {
+      const id = path.split('/').at(-1);
+      cancelled.push(id);
+      f.inbox = f.inbox.filter(m=>m.id!==id);
+      return;
+    }
+    return api(method, path, body);
+  };
+  await assert.rejects(h.steer('extra', 'queue'), /待核实/);
+  assert.match(requested, /^msg_[0-9a-f]{32}$/);
+  assert.notEqual(f.calls.find(c=>c.path===root+'/prompt').body.id, requested);
+  f.interrupt = () => {
+    f.session.time = { idle:Date.now() };
+    f.session.outcome = 'interrupted';
+    f.emit('session.execution.interrupted');
+    return {interrupted:true};
+  };
+  await assert.rejects(h.interrupt(), /停止未确认/);
+  assert.deepEqual(cancelled, [requested]);
+  assert.deepEqual(f.inbox.map(m=>m.id), ['msg_elsewhere']);
+  assert.equal(f.done.length, 0);
+  f.inbox = [];
+  await f.tick();
+  assert.equal(f.done[0].status, 'aborted');
+});
+
+test('a preexisting inbox, pending revert or busy foreign session cannot be awakened by another operation', async t => {
+  const f = setup(t);
+  for (const [field,expected] of [['inbox', /收件箱/], ['revert', /暂存回滚/], ['busy', /仍在运行/]]) {
+    f.session.revert = field === 'revert' ? {messageID:'msg_old',files:[]} : undefined;
+    f.session.time = field === 'busy' ? {busy:Date.now()} : {};
+    f.inbox = field === 'inbox' ? [{type:'user',id:'msg_old'}] : [];
+    for (const slashCommand of [undefined,{name:'review',text:''}]) {
+      await f.start({resumeSessionId:sid, slashCommand, agent:'plan', model:'local/example'});
+      assert.equal(f.done.at(-1).status, 'failed');
+      assert.match(f.done.at(-1).error,expected);
+    }
+    await assert.rejects(f.bridge.startCompaction(sid),expected);
+    await assert.rejects(f.bridge.forkSession(sid),expected);
+  }
+  assert.ok(f.calls.every(c=>c.method==='GET'), 'must not modify or interrupt other native work');
+  assert.equal(f.bridge.getResourceState().busy,false);
+});
+
+test('an active user stop and shutdown share one native interrupt before closing the process manager', async t=>{
+  const f=setup(t);
+  const turn=await f.start();
+  let release;
+  f.interrupt=()=>new Promise(resolve=>{release=()=>{
+    f.session.time={idle:Date.now()};
+    f.session.outcome='interrupted';
+    f.emit('session.execution.interrupted');
+    resolve({interrupted:true});
+  }});
+  const stopping=turn.interrupt();
+  const closing=f.bridge.shutdownAndWait(200);
+  assert.equal(f.bridge.shutdownAndWait(),closing);
+  assert.equal(f.bridge.processes.closing,false);
+  assert.throws(()=>f.bridge.startTurn({},{}),/关闭/);
+  release();
+  await Promise.all([stopping,closing]);
+  assert.equal(f.calls.filter(c=>c.path===root+'/interrupt').length,1);
+  assert.deepEqual(f.done.map(m=>m.status),['aborted']);
+  assert.equal(f.bridge.stopUnconfirmed('d1'),false);
+  assert.equal(f.bridge.processes.closing,true);
+});
+
+test('shutdown still reaps an unresponsive daemon and records the missing stop confirmation', {timeout:2000}, async t=>{
+  const f=setup(t);
+  await f.start();
+  f.interrupt=()=>new Promise(()=>{});
+  await f.bridge.shutdownAndWait(30);
+  assert.equal(f.bridge.processes.closing,true);
+  assert.equal(f.bridge.stopUnconfirmed('d1'),true);
+  assert.deepEqual(f.done.map(m=>m.status),['aborted']);
+  assert.equal(f.bridge.getResourceState().busy,false);
 });

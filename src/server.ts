@@ -171,12 +171,16 @@ function addTool<T extends z.ZodRawShape>(
   if (`mcp_agent-supervisor_hub_${name}`.length > 64) {
     throw new Error(`Tool name exceeds 64-character Antigravity limit: ${name}`);
   }
+  // Capture the target a panel actually showed. An external caller may
+  // choose the same dispatch_id again after deleting the original record.
+  const bound = name !== 'open_supervisor' && ('dispatch_id' in config.schema ||
+    'parent_dispatch_id' in config.schema || 'question_id' in config.schema);
   (server.registerTool as (name: string, cfg: Record<string, unknown>, cb: (args: unknown) => Promise<unknown>) => unknown)(
     name,
     {
       title: config.title,
       description: config.description,
-      inputSchema: config.schema,
+      inputSchema: bound ? { ...config.schema, expected_instance_id:z.string().min(1).max(80).optional() } : config.schema,
       annotations: config.annotations,
       _meta: config.meta,
     },
@@ -184,6 +188,14 @@ function addTool<T extends z.ZodRawShape>(
       if (exitInProgress) return Promise.resolve(errResult('监管器正在关闭。'));
       if (name !== 'stream_task' && name !== 'stage_attachment' && name !== 'resource_monitor') {
         coordinator.syncResourceMode();
+      }
+      const args = rawArgs as {expected_instance_id?:string;dispatch_id?:string;parent_dispatch_id?:string;question_id?:string};
+      if (bound && args?.expected_instance_id) {
+        const id = args.parent_dispatch_id || args.dispatch_id ||
+          (args.question_id && coordinator.store.getQuestion(args.question_id)?.dispatchId);
+        if (!id || coordinator.store.dispatchVersion(id)?.instanceId !== args.expected_instance_id) {
+          return Promise.resolve(errResult('原派单已删除或替换，请刷新后重新核对任务。'));
+        }
       }
       return handler((rawArgs ?? {}) as z.infer<z.ZodObject<T>>);
     },
@@ -300,6 +312,7 @@ addTool(
     title: '回复并继续任务',
     description: '在已结束任务的同一原生会话和工作目录中继续多轮追问（模型与思考强度始终严格跟随侧边栏当前选择）。运行中任务请使用 steer_task。',
     schema: {
+      expected_instance_id: z.string().min(1).max(80).optional(),
       parent_dispatch_id: z.string().describe('已结束的父任务 dispatch_id。'),
       reply: z.string().describe('继续发送给执行器的后续要求或追问。'),
       attachments: attachmentsSchema,
@@ -321,6 +334,7 @@ addTool(
       const fromUi = isValidUiToken(args._ui_token);
       const receipt = await coordinator.continueDispatch({
         parentDispatchId: args.parent_dispatch_id,
+        expectedInstanceId: args.expected_instance_id,
         settingsRevision: fromUi ? args.settings_revision : undefined,
         conversationId: args.conversation_id || '',
         cwd: args.cwd,
@@ -345,7 +359,7 @@ addTool(
   'steer_task',
   {
     title: '中途插队纠偏',
-    description: '向正在运行中的 Codex 或 OpenCode 任务注入插队指令（steer）或排队指令（queue）。若任务刚结束且 fallback=continue，会自动无缝续跑。',
+    description: '向正在运行中的 Codex 或 OpenCode 任务注入插队指令（steer）或排队指令（queue）。仅在原任务正常完成、未被停止且仍是会话最新一轮时允许自动续跑。',
     schema: {
       dispatch_id: z.string().describe('目标任务 dispatch_id。'),
       message: z.string().describe('要送达的补充指令或纠偏内容。'),
@@ -762,6 +776,8 @@ addTool(
     schema: {
       conversation_id: z.string().optional(),
       scope: z.enum(['chat', 'global']).default('chat'),
+      settings_revision: z.number().int().nonnegative(),
+      base_values: z.record(z.string(), z.string()).optional(),
       executor: z.enum(['ask', 'codex', 'opencode']).optional(),
       workspace_mode: z.enum(['auto', 'worktree', 'in-place']).optional(),
       codex_policy: z.enum(['inherit', 'custom']).optional(),
@@ -803,6 +819,8 @@ addTool(
       const res = coordinator.saveSettings({
         conversationId: scope.conversationId,
         scope: effectiveScope,
+        settingsRevision: args.settings_revision,
+        baseValues: args.base_values,
         patch,
       });
       return okResult('设置已保存', res as unknown as Record<string, unknown>);
@@ -820,6 +838,7 @@ addTool(
     schema: {
       dispatch_id: z.string(),
       executor: z.enum(['codex', 'opencode']),
+      expected_instance_id: z.string().min(1).max(80).optional(),
       remember_directory: z.boolean().optional().describe('仅用户主动勾选时记住该目录。'),
       conversation_id: z.string().optional().describe('当前对话 ID。'),
       cwd: z.string().optional().describe('当前工作目录绝对路径。'),
@@ -833,7 +852,8 @@ addTool(
       requireUiToken(args._ui_token);
       const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd });
       const receipt = await coordinator.confirmPendingDispatch(
-        args.dispatch_id, args.executor, { ...scope, fromUi: true }, args.remember_directory === true, args.settings_revision,
+        args.dispatch_id, args.executor, { ...scope, fromUi:true, expectedInstanceId:args.expected_instance_id },
+        args.remember_directory === true, args.settings_revision,
       );
       return okResult(receipt.message, { receipt });
     } catch (err) {
@@ -897,13 +917,14 @@ addTool(
   'run_opencode_action',
   {
     title: '执行 OpenCode 原生命令或回滚',
-    description: 'Panel-UI-only: 在 OpenCode 会话中运行原生斜杠命令（/review、/init、/goal 等）或执行文件回滚（stage/commit/clear）。',
+    description: 'Panel-UI-only: 在 OpenCode 会话中运行原生斜杠命令（/review、/init、/goal 等）或执行文件回滚（先 preview，再确认 stage/commit/clear）。',
     schema: {
       dispatch_id: z.string(),
-      action: z.enum(['command', 'revert_stage', 'revert_commit', 'revert_clear']),
+      action: z.enum(['command', 'revert_preview', 'revert_stage', 'revert_commit', 'revert_clear']),
       command_name: z.string().optional(),
       command_args: z.string().optional(),
       expected_message_id: z.string().optional(),
+      preview_fingerprint: z.string().min(1).optional(),
       conversation_id: z.string().optional().describe('当前对话 ID。'),
       cwd: z.string().optional().describe('当前工作目录绝对路径。'),
       settings_revision: z.number().int().optional().describe('面板已确认的设置版本。'),
@@ -922,6 +943,7 @@ addTool(
         commandArgs: args.command_args,
         settingsRevision: args.settings_revision,
         expectedMessageId: args.expected_message_id,
+        previewFingerprint: args.preview_fingerprint,
         conversationId: scope.conversationId,
         cwd: scope.cwd,
         fromUi: true,
@@ -941,7 +963,7 @@ addTool(
     schema: {
       dispatch_id: z.string(),
       cleanup_worktree: z.boolean().optional(),
-      preview_fingerprint: z.string().optional(),
+      preview_fingerprint: z.string().min(1).describe('删除必须携带刚刚确认的会话预览。'),
       delete_native: z.boolean().optional(),
       conversation_id: z.string().optional(),
       cwd: z.string().optional(),
@@ -973,9 +995,10 @@ addTool(
   'list_dispatch_conversations',
   {
     title: '查看所有派单对话',
-    description: '仅供会话管理弹窗查看本插件的跨对话派单摘要及清理预览。',
+    description: '仅供面板查看派单摘要和清理预览。指定 dispatch_id 时只预览当前对话中该会话的记录删除范围。',
     schema: {
       scope: z.enum(['current_chat', 'all_dispatches']).default('all_dispatches'),
+      dispatch_id: z.string().min(1).optional(),
       conversation_id: z.string().trim().min(1),
       cwd: z.string().trim().min(1),
       _ui_token: uiTokenField,
@@ -986,6 +1009,11 @@ addTool(
   async (args) => {
     try {
       requireUiToken(args._ui_token);
+      if (args.dispatch_id) {
+        if (args.scope !== 'current_chat') throw new Error('删除单个会话必须限定在当前对话。');
+        const single = coordinator.previewDeleteTask(args.dispatch_id, requireScope(args, true));
+        return okResult(`此会话共有 ${single.turnCount} 轮记录`, single);
+      }
       const preview = coordinator.listDispatchConversations(requireScope(args, true), args.scope);
       return okResult(`共有 ${preview.conversations.length} 个派单对话`, preview);
     } catch (err) {

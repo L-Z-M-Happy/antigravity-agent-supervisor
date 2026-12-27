@@ -12,7 +12,7 @@ import { CodexBridge } from './codex-bridge.js';
 import { OpenCodeBridge } from './opencode-bridge.js';
 import { birth } from './ownership.js';
 import { compareVersions, validVersion } from './update-version.js';
-import { latestRelease, downloadSupervisor, releaseUrl, type UpdateRelease } from './update-releases.js';
+import { latestRelease, downloadSupervisor, releaseUrl, ReleaseLimit, type UpdateRelease } from './update-releases.js';
 import { detectCliInstall, installCliUpdate } from './cli-update.js';
 import { installSelfUpdate, selfUpdateBlock } from './self-update.js';
 import { resolveExecutable } from './workspace.js';
@@ -20,8 +20,11 @@ import { resolveExecutable } from './workspace.js';
 const ORDER: UpdateComponent[] = ['codex','opencode','supervisor'];
 const TTL = 30 * 60_000;
 const RETRY = 2 * 60_000;
+const MANUAL_INTERVAL = 15_000;
 type Settings = Pick<UpdateSnapshot,'autoCheck'|'prerelease'>;
-type Catalog = Partial<Record<UpdateComponent,{checkedMs:number;release?:UpdateRelease;error?:string}>>;
+type Catalog = Partial<Record<UpdateComponent,{
+  checkedMs?:number; attemptedMs?:number; release?:UpdateRelease; error?:string; retryAtMs?:number;
+}>>;
 type Local = { current:string|null; source:string; blocked?:string; file?:string; identity:string };
 type Locations = Record<UpdateComponent,Local>;
 type Outcome = { at:number; progress:UpdateJob['progress'] };
@@ -108,7 +111,11 @@ export class UpdateService {
     if (this.abort.signal.aborted) return;
     try {
       if (this.settings().autoCheck) this.check(false);
-    } catch { /* Opening the panel can retry. */ }
+      else this.clearStartupRetry();
+    } catch (err) {
+      const code = Number((err as {errcode?:number}).errcode) & 255;
+      if (code === 5 || code === 6) this.retryStartup();
+    }
   }
 
   private reserve(kind:UpdateJob['kind'],components:UpdateComponent[]):UpdateJob {
@@ -116,18 +123,45 @@ export class UpdateService {
     const job:UpdateJob = { id:crypto.randomUUID(),owner:process.pid,birth,kind,components,progress:{} };
     if (kind === 'install') for (const id of components) job.progress[id] = {phase:'queued'};
     this.store.setKV('updates.job',job);
-    this.store.setKV('updates.outcome',null);
+    if (kind === 'install') this.store.setKV('updates.outcome',null);
     return job;
   }
 
-  private launch(job:UpdateJob, perform:()=>Promise<void>):void {
-    const work = Promise.resolve().then(perform).catch(err => {
+  private pendingApiResume = 0;
+  private startupRetry?: NodeJS.Timeout;
+  private startupAttempts = 0;
+
+  private retryStartup(): void {
+    if (this.startupRetry || this.abort.signal.aborted || this.startupAttempts >= 9) return;
+    const ms = Math.min(3000,150 * 2 ** this.startupAttempts++);
+    this.startupRetry = setTimeout(() => {
+      this.startupRetry = undefined;
+      this.start(); // Re-read preferences and the shared cache after the lock.
+    },ms).unref();
+  }
+
+  private clearStartupRetry(): void {
+    clearTimeout(this.startupRetry);
+    this.startupRetry = undefined;
+    this.startupAttempts = 0;
+  }
+
+  // Do network and installation work once. Retry only the final SQLite
+  // transaction, keeping other panels fenced until it can publish the result.
+  private launch(job:UpdateJob, perform:()=>Promise<void | (()=>void)>):void {
+    let publish: void | (() => void);
+    const work = Promise.resolve().then(perform).then(result => { publish = result; }).catch(err => {
       for (const id of job.components) {
         if (job.progress[id]?.phase !== 'success') job.progress[id] = {phase:'failed', message:describe(err)};
       }
     }).finally(async () => {
       const commit = () => {
         if (this.store.updateJob()?.id !== job.id) return;
+        publish?.();
+        if (this.pendingApiResume > Date.now()) {
+          const saved = this.store.getKV<number>('updates.apiResume')?.value || 0;
+          this.store.setKV('updates.apiResume',Math.max(saved,this.pendingApiResume));
+        }
         if (job.kind === 'install') this.store.setKV('updates.outcome',{at:Date.now(),progress:job.progress});
         this.store.setKV('updates.job',null);
       };
@@ -140,45 +174,97 @@ export class UpdateService {
       this.store.withWriteLock(commit);
     }).catch(() => {
       console.error('[agent-supervisor] 组件更新状态写入失败');
-    }).finally(() => { this.task = undefined; });
+    }).finally(() => { this.pendingApiResume = 0; this.task = undefined; });
     this.task = work;
   }
 
-  private check(force:boolean): void {
+  private apiResume():number {
+    const until = this.store.getKV<number>('updates.apiResume')?.value;
+    return Math.max(this.pendingApiResume > Date.now() ? this.pendingApiResume : 0,
+      typeof until==='number' && until>Date.now() ? until : 0);
+  }
+
+  private sourceOptions(current:string|null, installing=false) {
+    return {
+      current, installing,
+      apiResume:()=>this.apiResume(),
+      pauseApi:(until:number)=>{
+        // The job itself excludes checks in other windows until this is saved.
+        this.pendingApiResume = Math.max(this.pendingApiResume,until);
+      },
+    };
+  }
+
+  private manualResume(preview:boolean):number {
+    const until = this.store.getKV<number>('updates.manualResume')?.value || 0;
+    return Math.max(until>Date.now() ? until : 0,preview ? this.apiResume() : 0);
+  }
+
+  private check(force:boolean): boolean {
+    const preview = this.settings().prerelease;
+    const key = this.catalogKey(preview);
+    let job:UpdateJob|undefined;
     const reserve = () => {
       const other = this.store.updateJob();
-      if (other?.kind === 'check' || (!force && other)) return;
-      const catalog = this.store.getKV<Catalog>(this.catalogKey(this.settings().prerelease))?.value || {};
+      if (other?.kind==='check' || (!force && other)) return;
+      if (force && this.manualResume(preview)) return;
+      const catalog = this.store.getKV<Catalog>(key)?.value || {};
+      const now = Date.now();
       const components = ORDER.filter(id => {
         const prev = catalog[id];
-        const age = Date.now() - (prev?.checkedMs || 0);
+        if (prev?.retryAtMs) return now>=prev.retryAtMs;
+        // v1.2.0 discarded a good release on errors. Recheck those rows once
+        // using the new independent stable channels, even on an immediate upgrade.
+        if (prev?.error && !prev.attemptedMs) return true;
+        const age = now - (prev?.attemptedMs || prev?.checkedMs || 0);
         return force || !prev || age < 0 || age >= (prev.error ? RETRY : TTL);
       });
-      if (components.length) return this.reserve('check',components);
+      if (!components.length) return;
+      job = this.reserve('check',components);
+      if (force) this.store.setKV('updates.manualResume',now+MANUAL_INTERVAL);
     };
-    // Never hold up initial MCP or panel setup on a contended database.
-    const auto = (): UpdateJob | undefined => {
-      let reserved: UpdateJob | undefined;
-      this.store.tryWrite(() => { reserved = reserve(); });
-      return reserved;
-    };
-    const job = force ? this.store.withWriteLock(reserve) : auto();
-    if (!job) return;
-    const preview = this.settings().prerelease;
-    this.launch(job,async () => {
+    if (force) this.store.withWriteLock(reserve);
+    else if (!this.store.tryWrite(reserve)) {
+      this.retryStartup();
+      return false;
+    }
+    this.clearStartupRetry();
+    if (!job) return false;
+    const running = job;
+    this.launch(running,async () => {
+      const catalog = this.store.getKV<Catalog>(key)?.value || {};
       const changes:Catalog = {};
-      await Promise.all(job.components.map(async id => {
+      const checkOne = async (id:UpdateComponent) => {
+        const last = catalog[id];
         try {
-          const release = await latestRelease(id,preview,this.abort.signal);
+          const release = await latestRelease(id,preview,this.abort.signal,this.sourceOptions(id==='supervisor' ? VERSION : null));
+          if (!release.notes && last?.release?.version===release.version) release.notes=last.release.notes;
           changes[id] = {release,checkedMs:Date.now()};
         } catch (err) {
-          changes[id] = {error:describe(err),checkedMs:Date.now()};
+          // Keep the last verified metadata for display only. The stale row
+          // cannot generate an update confirmation or authorize installation.
+          changes[id] = {
+            release:last?.release,checkedMs:last?.release ? last.checkedMs : undefined,attemptedMs:Date.now(),
+            ...(err instanceof ReleaseLimit ? {retryAtMs:err.retryAtMs} : {error:describe(err)}),
+          };
         }
-      }));
-      if (this.abort.signal.aborted || this.store.updateJob()?.id !== job.id) return;
-      const key = this.catalogKey(preview);
-      this.store.setKV(key,{...this.store.getKV<Catalog>(key)?.value,...changes});
+      };
+      // Preview queries share one API quota. Observe a rate-limit response
+      // before attempting the next component, including in other windows.
+      if (preview) {
+        for (const id of running.components) await checkOne(id);
+      } else await Promise.all(running.components.map(checkOne));
+      return () => {
+        this.store.setKV(key,{...catalog,...changes});
+        const prior = this.store.getKV<Outcome>('updates.outcome')?.value;
+        if (!prior) return;
+        for (const id of running.components) {
+          if (changes[id]?.release && !changes[id]?.attemptedMs) delete prior.progress[id];
+        }
+        this.store.setKV('updates.outcome',Object.keys(prior.progress).length ? prior : null);
+      };
     });
+    return true;
   }
 
   private local():Locations {
@@ -241,28 +327,43 @@ export class UpdateService {
     const outcome = this.store.getKV<Outcome>('updates.outcome')?.value;
     const progress = job?.progress || (outcome && Date.now()-outcome.at < TTL ? outcome.progress : {});
     const catalog = this.store.getKV<Catalog>(this.catalogKey(settings.prerelease))?.value || {};
+    const apiResume = this.apiResume();
     const items:UpdateItem[] = ORDER.map(component => {
       const {current,source,blocked} = local[component];
       const row = catalog[component];
       const release = row?.release;
       const latest = release && validVersion(release.version) ? release.version : null;
-      const available = !!(latest && current && validVersion(current) && compareVersions(latest,current)>0);
-      const item:UpdateItem = {component,current,source,latest,available,checkedMs:row?.checkedMs,
+      const newer = !!(latest && current && validVersion(current) && compareVersions(latest,current)>0);
+      // Only preview and supervisor upgrades require the GitHub REST API.
+      const needsApi = settings.prerelease || (component === 'supervisor' && newer);
+      const retryAtMs = Math.max(row?.retryAtMs || 0, needsApi ? apiResume : 0) || undefined;
+      const stale = !!(retryAtMs || row?.error);
+      const available = !stale && newer;
+      const previous=progress[component];
+      const item:UpdateItem = {component,current,source,latest,available,
+        checkedMs:latest ? row?.checkedMs : undefined, stale:stale || undefined,retryAtMs,
         notes:release?.notes,releaseUrl:latest ? releaseUrl(component,latest) : undefined,
-        error:row?.error,...progress[component]};
+        error:row?.error,...(stale && previous?.phase==='success' ? {message:'上次更新已完成。'} : previous)};
       if ((!current || available) && item.phase!=='queued' && item.phase!=='installing') item.blocked = blocked || (!current ? '本机版本未确认，请重新检查。' :
         component === 'supervisor' && !release?.asset ? '该版本没有附带可核验的安装包。' :
         !job && available ? this.blocked(component) : undefined);
       return item;
     });
     // Bound to the running server, this set of installations and this catalog.
-    const confirmation = !job && items.some(i => i.available && !i.blocked && !i.error)
+    // Keep the panel polling while a deferred startup check waits for
+    // another writer. No install confirmation should use the old result.
+    const deferred = !!this.startupRetry && settings.autoCheck && !job;
+    const confirmation = !job && !deferred && items.some(i => i.available && !i.blocked && !i.error && !i.phase)
       ? crypto.createHmac('sha256',this.key).update(JSON.stringify([this.nonce,settings,local,catalog])).digest('hex') : undefined;
-    return {...settings,items,checking:job?.kind==='check',installing:job?.kind==='install',confirmation};
+    const next = items.every(i=>i.retryAtMs) ? Math.min(...items.map(i=>i.retryAtMs!)) : 0;
+    return {...settings,items,checking:deferred || job?.kind==='check',installing:job?.kind==='install',confirmation,
+      githubRetryAtMs:this.apiResume() || undefined,
+      retryAtMs:Math.max(this.manualResume(settings.prerelease), next>Date.now()?next:0) || undefined};
   }
 
   async handle(input:UpdateRequest):Promise<UpdateSnapshot> {
     if (this.abort.signal.aborted) throw new Error('监管器正在退出。');
+    let forceProbe=false;
     if (input.action==='settings') {
       const changed = this.store.withWriteLock(() => {
         if (this.store.updateJob()) throw new Error('检查或更新完成后才能修改选项。');
@@ -273,9 +374,9 @@ export class UpdateService {
         return saved.prerelease!==next.prerelease || (!saved.autoCheck && next.autoCheck);
       });
       if (changed) this.check(false);
-    } else if (input.action==='check') this.check(true);
+    } else if (input.action==='check') forceProbe=this.check(true);
     if (input.action==='install') this.install(input);
-    else await this.readLocal(input.action==='check');
+    else await this.readLocal(forceProbe);
     return this.snapshot();
   }
 
@@ -291,13 +392,14 @@ export class UpdateService {
       if (!state.confirmation || state.confirmation !== input.confirmation) throw new Error('版本或使用状态已变化，请重新检查后确认。');
       for (const id of components) {
         const item = state.items.find(i=>i.component===id)!;
-        if (item.blocked || !item.available || item.error) throw new Error(item.blocked || '当前不能安装所选版本。');
+        if (item.blocked || !item.available || item.error || item.phase) throw new Error(item.blocked || '当前不能安装所选版本。');
       }
       const expectedDigest = this.store.getKV<Catalog>(this.catalogKey(state.prerelease))?.value?.supervisor?.release?.asset?.sha256;
       return {local,job:this.reserve('install',components),preview:state.prerelease,items:state.items,expectedDigest};
     });
     this.nonce = crypto.randomUUID();
     this.launch(job, async () => {
+      const limited = new Map<UpdateComponent,number>();
       for (const id of components) {
         const progress = (message:string) => {
           this.abort.signal.throwIfAborted();
@@ -311,8 +413,8 @@ export class UpdateService {
         };
         try {
           progress('正在重新核对官方版本…');
-          const fresh = await latestRelease(id,preview,this.abort.signal);
           const item = items.find(i=>i.component===id)!;
+          const fresh = await latestRelease(id,preview,this.abort.signal,this.sourceOptions(item.current,true));
           if (fresh.version!==item.latest || !item.current || compareVersions(fresh.version,item.current)<=0) {
             throw new Error('官方版本已变化，请重新检查并确认。');
           }
@@ -333,11 +435,29 @@ export class UpdateService {
           }
           job.progress[id] = {phase:'success',message:id==='supervisor' ? '新版本已安装，请重新打开面板。' : '版本和原生接口已验证。'};
         } catch (err) {
+          if (err instanceof ReleaseLimit) limited.set(id,err.retryAtMs);
           job.progress[id] = {phase:'failed',message:describe(err)};
         }
         if (this.abort.signal.aborted) break;
-        this.store.setKV('updates.job',job);
+        this.store.tryWrite(() => {
+          if (job.id === this.store.updateJob()?.id) this.store.setKV('updates.job',job);
+        });
       }
+      return () => {
+        // A channel switch or another component's progress can clear the
+        // transient outcome. The failed target itself must stay unverified
+        // in its own catalog until a successful, fresh check.
+        const failed = components.filter(id => job.progress[id]?.phase === 'failed');
+        if (!failed.length) return;
+        const key = this.catalogKey(preview);
+        const catalog = this.store.getKV<Catalog>(key)?.value || {};
+        for (const id of failed) {
+          const retryAtMs = limited.get(id);
+          catalog[id] = {...catalog[id],attemptedMs:Date.now(),retryAtMs,
+            error:retryAtMs ? undefined : job.progress[id]?.message || '更新未完成，请重新检查。'};
+        }
+        this.store.setKV(key,catalog);
+      };
     });
   }
 
@@ -375,6 +495,7 @@ export class UpdateService {
   }
 
   async close():Promise<void> {
+    this.clearStartupRetry();
     this.abort.abort();
     await Promise.allSettled([...this.managers].map(m=>m.shutdownAndWait(800)));
     await Promise.allSettled([this.task,this.localRead]);

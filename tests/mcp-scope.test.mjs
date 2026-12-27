@@ -98,6 +98,29 @@ test('MCP snapshots stay local, including when a different conversation was rece
     assert.equal(snapshot.historyScope, 'current');
     assert.doesNotMatch(JSON.stringify(snapshot), /chatB|Title-empty|"conversations"/);
   }
+  const old = current.settings;
+  const readOnly = await read('save_settings',{...auth,settings_revision:old.updatedMs,
+    codex_sandbox:'read-only',codex_approval:'never'});
+  assert.ok(readOnly.settings.updatedMs>old.updatedMs);
+  const merged = await read('save_settings',{...auth,settings_revision:old.updatedMs,
+    base_values:{workspaceMode:old.workspaceMode},workspace_mode:'worktree'});
+  assert.equal(merged.settings.codexSandbox,'read-only');
+  assert.equal(merged.settings.workspaceMode,'worktree');
+  for (const changes of [{codex_sandbox:'workspace-write'},{codex_approval:'on-request'}]) {
+    const conflict=await call('save_settings',{...auth,settings_revision:old.updatedMs,
+      base_values:{codexSandbox:old.codexSandbox,codexApproval:old.codexApproval},...changes});
+    assert.ok(conflict.isError);
+    assert.match(conflict.structuredContent.error,/配置冲突/);
+  }
+  assert.ok((await call('save_settings',{...auth,codex_sandbox:'danger-full-access'})).isError);
+  const globalRevision = current.globalDefaults.updatedMs;
+  const global = await read('save_settings',{...auth,scope:'global',settings_revision:globalRevision,
+    codex_sandbox:'read-only',codex_approval:'never'});
+  assert.ok(global.globalDefaults.updatedMs>globalRevision);
+  assert.ok((await call('save_settings',{...auth,scope:'global',settings_revision:globalRevision,
+    codex_sandbox:'workspace-write'})).isError);
+  assert.equal((await read('poll_state',auth)).settings.codexSandbox,'read-only');
+  assert.ok((await call('poll_state',{...auth,cwd:join(data,'no-such-folder')})).isError);
   assert.ok((await call('list_dispatch_conversations', scope)).isError);
   const preview = await read('list_dispatch_conversations', auth);
   assert.deepEqual(preview.conversations.map(c => c.title).sort(), ['Title-chatA','Title-chatB']);
@@ -108,4 +131,22 @@ test('MCP snapshots stay local, including when a different conversation was rece
   assert.ok((await call('clear_sessions', { ...clear, preview_fingerprint: undefined })).isError);
   assert.equal((await read('clear_sessions', clear)).deletedDispatches, 2);
   assert.equal((await read('list_dispatch_conversations', auth)).conversations.length, 0);
+
+  // Reusing an ID must not attach an old panel or a late request to the new row.
+  const oldInstance=current.tasks[0].instanceId;
+  assert.ok(oldInstance);
+  insert.run('job-chatA','chatA','codex','new turn','new title',cwd,cwd,1,1);
+  const replacement=(await read('poll_state',auth)).tasks[0];
+  assert.ok(replacement.instanceId && oldInstance !== replacement.instanceId);
+  for (const name of ['continue_task','confirm_pending','stream_task','cancel_task','run_opencode_action','fork_session']) {
+    const request=name==='continue_task'
+      ? {parent_dispatch_id:'job-chatA',reply:'stale reply'}
+      : {dispatch_id:'job-chatA',executor:'codex',action:'command',command_name:'review'};
+    const result=await call(name,{...auth,...request,expected_instance_id:oldInstance});
+    assert.ok(result.isError,name);
+    assert.match(result.structuredContent.error,/替换/,name);
+  }
+  const actual=await read('stream_task',{...auth,dispatch_id:'job-chatA',expected_instance_id:replacement.instanceId});
+  assert.equal(actual.status,'completed');
+  assert.equal((await read('poll_state',auth)).tasks.length,1);
 });

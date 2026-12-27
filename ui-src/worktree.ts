@@ -72,7 +72,8 @@ export async function reviewWorktree(
     summary.style.cssText = 'padding:8px;cursor:pointer;white-space:pre-wrap';
     const kind = file.kind === 'added' ? '新增' : file.kind === 'deleted' ? '删除' : '修改';
     summary.textContent = kind + '  ' + file.path + '  +' + file.additions + ' / −' + file.deletions +
-      (file.truncated ? '  预览不完整' : '');
+      (file.truncated ? '  预览不完整' : file.copyUnavailable === 'binary' ? '  二进制摘要'
+        : file.copyUnavailable === 'encoding' ? '  文本编码未确认' : '');
     const patch = document.createElement('pre');
     patch.style.cssText = 'overflow:auto;padding:8px;font-size:11px';
     patch.textContent = file.patch || '无文本补丁';

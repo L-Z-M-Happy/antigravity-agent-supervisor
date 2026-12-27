@@ -100,6 +100,24 @@ test('preview groups only plugin history, newest turn per session, no conversati
   assert.deepEqual(preview().conversations, []);
 });
 
+test('quick deletion binds the exact turns and cannot grant native or bulk deletion', async t=>{
+  const {coordinator:c,scope,add,ids}=fixture(t);
+  add('first');add('other');
+  const initial=c.previewDeleteTask('first',scope);
+  assert.equal(initial.turnCount,1);
+  await assert.rejects(c.deleteTask('first',false,false,scope),/预览/);
+  await assert.rejects(c.deleteTask('other',false,false,scope,initial.fingerprint),/预览/);
+  await assert.rejects(c.deleteTask('first',false,true,scope,initial.fingerprint),/预览/);
+  await assert.rejects(c.clearSessions({...scope,scope:'current_chat',previewFingerprint:initial.fingerprint}),/预览/);
+  add('second',{nativeSessionId:'first',parentDispatchId:'first'});
+  await assert.rejects(c.deleteTask('first',false,false,scope,initial.fingerprint),/预览/);
+  assert.deepEqual(ids(),['first','other','second']);
+  const current=c.previewDeleteTask('first',scope);
+  assert.equal(current.turnCount,2);
+  assert.ok((await c.deleteTask('first',false,false,scope,current.fingerprint)).ok);
+  assert.deepEqual(ids(),['other']);
+});
+
 test('global cleanup requires an unchanged preview from the same panel scope and retains worktrees', async (t) => {
   const { data, scope, add, preview, clearAll, ids } = fixture(t);
   const workdir = join(data, 'worktrees', 'wt-fixture');
@@ -287,7 +305,7 @@ test('crash during manual compression on a completed turn does not permanently b
   const restarted=new SupervisorCoordinator(store);
   assert.equal(store.getDispatch('manual').compactingState,'failed');
   assert.equal(store.busySessions().size,0);
-  assert.ok((await restarted.deleteTask('manual',false,false,scope)).ok);
+  assert.ok((await restarted.deleteTask('manual',false,false,scope,restarted.previewDeleteTask('manual',scope).fingerprint)).ok);
 });
 
 test('running forks protect the entire original session even on single deletion', async t=>{

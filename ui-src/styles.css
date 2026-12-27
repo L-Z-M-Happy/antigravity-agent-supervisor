@@ -1819,6 +1819,21 @@ button, input, select, textarea {
   outline: 1px dashed var(--g-blue);
   outline-offset: -4px;
 }
+#composer-drafts > summary {
+  color: var(--ink-2);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.parked-drafts {
+  max-height: min(155px, 24vh);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+.parked-drafts .sess-row {
+  padding: 6px 0;
+  align-items: center;
+}
+.parked-drafts .sess-row button { flex-shrink: 0; }
 .composer-attachments {
   display: flex;
   gap: 6px;

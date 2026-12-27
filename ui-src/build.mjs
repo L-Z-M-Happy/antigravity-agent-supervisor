@@ -158,9 +158,17 @@ const html = `<!doctype html>
     <div class="composer-popover" id="composer-popover" hidden></div>
 
     <div class="composer-card" id="composer-card">
+      <details id="composer-drafts" hidden>
+        <summary></summary>
+        <div class="parked-drafts"></div>
+      </details>
       <div class="composer-attachments" id="composer-attachments" aria-label="待发送附件" hidden></div>
       <div class="composer-upload" id="composer-upload" role="status"></div>
       <div class="composer-error" id="composer-error" role="alert" hidden></div>
+      <div class="composer-error" id="composer-guard" role="status" hidden>
+        <span id="composer-guard-text"></span>
+        <button type="button" class="btn sm subtle" id="composer-review" hidden></button>
+      </div>
       <div class="composer-input-row">
         <textarea class="composer-input" id="composer-input" rows="1" placeholder="输入任务指令，或对当前会话继续追问 / 运行中插队…"></textarea>
         <div class="composer-actions">

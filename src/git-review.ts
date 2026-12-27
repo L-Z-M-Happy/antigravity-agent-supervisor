@@ -112,6 +112,7 @@ function compare(names: string, numstat: string, preview: string): DiffSnapshot 
       if (!m) throw new Error();
       if (!m[3]) i++; // rename source
       if ((m[3] || stats[i++]) !== file.path) throw new Error();
+      if (m[1] === '-' || m[2] === '-') file.copyUnavailable = 'binary';
       file.additions = Number(m[1]) || 0;
       file.deletions = Number(m[2]) || 0;
     }
@@ -148,6 +149,9 @@ function compare(names: string, numstat: string, preview: string): DiffSnapshot 
     } else {
       file.truncated = block.end - block.start > limit || (block.end === preview.length && preview.endsWith(OVERFLOW));
       file.patch = Buffer.from(preview.slice(block.start, Math.min(block.end, block.start + limit))).toString();
+      // The preview has gone through UTF-8 decoding. Do not export a patch
+      // with replacement characters as though it preserved the original bytes.
+      if (!file.copyUnavailable && file.patch.includes('\uFFFD')) file.copyUnavailable = 'encoding';
     }
     remaining -= file.patch.length;
     if (file.truncated) file.patch += '\n… [补丁预览已省略或截断]';

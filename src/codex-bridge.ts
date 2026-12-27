@@ -5,6 +5,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { ProcessManager } from './process-manager.js';
+import { InspectionCache } from './inspection-cache.js';
 import { DatabaseSync } from 'node:sqlite';
 import { countPatchStats, resolveExecutable, resolveExecutableAsync } from './workspace.js';
 import { appendFileReferences, type StoredAttachment } from './attachments.js';
@@ -377,8 +378,10 @@ export class CodexBridge {
   private resourceMode: ResourceMode = 'balanced';
   private cliProbe: Promise<CliInfo> | null = null;
   private inspectDirectory = '';
-  private cachedInspect: CodexInspectResult | null = null;
-  private inspectInFlight: Promise<CodexInspectResult> | null = null;
+  private readonly inspections = new InspectionCache<CodexInspectResult>();
+  private get inspectInFlight(): boolean { return this.inspections.busy; }
+  private get cachedInspect() { return this.inspections.get(this.inspectDirectory); }
+  private set cachedInspect(value: CodexInspectResult | undefined) { this.inspections.set(this.inspectDirectory, value); }
   private cachedQuota: CodexQuota | null = null;
   private quotaInFlight: Promise<void> | null = null;
   private quotaLastAttemptMs = 0;
@@ -408,16 +411,13 @@ export class CodexBridge {
   async shutdownAndWait(timeoutMs = 1000): Promise<void> {
     this.clearDeferredBg();
     this.onCacheUpdated = null;
-    this.inspectGen++;
+    this.inspections.clear();
     await this.processes.shutdownAndWait(timeoutMs);
   }
 
   invalidateAfterUpdate(): void {
     this.clearDeferredBg();
-    this.inspectGen++;
-    this.inspectInFlight = null;
-    this.inspectBackoffUntilMs = 0;
-    this.cachedInspect = null;
+    this.inspections.clear();
     this.cliPathCache = null;
     this.cachedQuota = null;
     this.quotaLastAttemptMs = 0;
@@ -452,19 +452,20 @@ export class CodexBridge {
       if (!('directory' in parsed) || parsed.directory !== this.inspectDirectory) return;
       if (typeof parsed.fetchedAtMs !== 'number') parsed.fetchedAtMs = 0;
       this.cachedInspect = parsed;
-      this.cachedQuota = parsed.quota || null;
+      if (parsed.quota && (!this.cachedQuota || parsed.quota.updatedMs > this.cachedQuota.updatedMs)) this.cachedQuota = parsed.quota;
     } catch {
       // no usable cache yet
     }
   }
 
-  private persistCache(): void {
+  private persistCache(directory = this.inspectDirectory): void {
     const file = this.cacheFile();
-    if (!file || !this.cachedInspect) return;
+    const value = this.inspections.get(directory);
+    if (!file || !value) return;
     try {
       fs.mkdirSync(this.cacheDir, { recursive: true });
       const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ ...this.cachedInspect, directory: this.inspectDirectory }), { mode: 0o600 });
+      fs.writeFileSync(tmp, JSON.stringify({ ...value, directory }), { mode: 0o600 });
       fs.renameSync(tmp, file);
     } catch {
       // cache is best-effort only
@@ -625,49 +626,21 @@ export class CodexBridge {
     }
   }
 
-  private inspectBackoffUntilMs = 0;
-  private inspectGen = 0;
-  private lastInspectQuotaFetchedGen = 0;
-
-  private commitInspectResult(res: CodexInspectResult, force: boolean, gen: number): CodexInspectResult {
-    if (gen < this.inspectGen) {
-      return res;
-    }
-    const prev = this.cachedInspect;
-    const isTransientError = Boolean(res.status.error && res.status.available);
-    if (isTransientError) {
-      this.inspectBackoffUntilMs = Date.now() + 30_000;
-      if (prev && !prev.status.error && prev.models.length > 0) {
-        return force ? { ...prev, status: { ...prev.status, error: res.status.error } } : prev;
-      }
-      return { ...res, fetchedAtMs: 0 };
-    }
-    this.inspectBackoffUntilMs = 0;
-    this.cachedInspect = res;
-    this.persistCache();
-    this.onCacheUpdated?.();
-    return res;
+  private inspectDirectoryNow(directory: string, force: boolean): Promise<CodexInspectResult> {
+    let needsQuota = false;
+    return this.inspections.refresh(directory, force,
+      () => this.runInspect(directory, force, () => { needsQuota = true; }), result => {
+        this.inspections.set(directory, result);
+        this.persistCache(directory);
+        this.onCacheUpdated?.();
+        if (needsQuota) this.scheduleQuotaRefresh(force, directory);
+        return result;
+      });
   }
 
-  private startBackgroundInspect(cwd: string): void {
-    if (this.processes.closing || this.inspectDirectory !== path.resolve(cwd || os.homedir())) return;
-    if (this.inspectInFlight) return;
-    if (Date.now() < this.inspectBackoffUntilMs) return;
-    const gen = ++this.inspectGen;
-    const bg = this.runInspect(cwd, false, gen)
-      .then((res) => {
-        const committed = this.commitInspectResult(res, false, gen);
-        // Only spawn a separate quota session if runInspect did not already fetch fresh quota in-band.
-        if (gen === this.inspectGen && !res.status.error && this.lastInspectQuotaFetchedGen !== gen) {
-          this.scheduleQuotaRefresh(false, cwd);
-        }
-        return committed;
-      })
-      .catch(() => this.cachedInspect as CodexInspectResult)
-      .finally(() => {
-        if (this.inspectInFlight === bg) this.inspectInFlight = null;
-      });
-    this.inspectInFlight = bg;
+  private startBackgroundInspect(directory: string): void {
+    if (this.processes.closing || !this.inspections.canRefresh(directory)) return;
+    void this.inspectDirectoryNow(directory, false).catch(() => {});
   }
 
   private clearDeferredBg(): void {
@@ -695,30 +668,27 @@ export class CodexBridge {
     const directory = path.resolve(cwd || os.homedir());
     if (directory !== this.inspectDirectory) {
       this.inspectDirectory = directory;
-      this.clearDeferredBg();
-      this.inspectGen++;
-      this.inspectBackoffUntilMs = 0;
-      this.inspectInFlight = null;
-      this.cachedInspect = null;
-      this.hydrateCache();
+      if (!this.cachedInspect) this.hydrateCache();
     }
     const modelStaleTtlMs = 3_600_000; // 60 min for static model/config catalog
     // Performance refreshes periodically while visible. Balanced waits for
     // the next real panel read after work. Eco requires an explicit refresh.
     const quotaStaleTtlMs = 900_000;
     const now = Date.now();
-    const age = this.cachedInspect ? now - this.cachedInspect.fetchedAtMs : Infinity;
+    const cached = this.cachedInspect;
+    const age = cached ? now - cached.fetchedAtMs : Infinity;
     if (force) {
       this.clearDeferredBg();
     }
-    if (!force && this.cachedInspect) {
+    if (!force && cached) {
       if (!opts.skipRefresh) {
-        if (age >= modelStaleTtlMs && now >= this.inspectBackoffUntilMs && !this.inspectInFlight) {
+        if (age >= modelStaleTtlMs && this.inspections.canRefresh(directory)) {
           // Defer background CLI spawn by 1.5s so panel first paint gets 100% of CPU & I/O!
           this.scheduleDeferredBg(1500, () => {
-            const curAge = this.cachedInspect ? Date.now() - this.cachedInspect.fetchedAtMs : Infinity;
-            if (curAge >= modelStaleTtlMs && Date.now() >= this.inspectBackoffUntilMs) {
-              this.startBackgroundInspect(cwd);
+            const current = this.inspections.get(directory);
+            const curAge = current ? Date.now() - current.fetchedAtMs : Infinity;
+            if (curAge >= modelStaleTtlMs) {
+              this.startBackgroundInspect(directory);
             }
           });
         } else if (this.quotaRefreshRequested && !this.inspectInFlight) {
@@ -731,14 +701,14 @@ export class CodexBridge {
           });
         }
       }
-      return this.cachedInspect;
+      return this.cachedQuota && this.cachedQuota !== cached.quota ? { ...cached, quota: this.cachedQuota } : cached;
     }
 
-    if (!force && !this.cachedInspect && (opts.skipRefresh || opts.backgroundOnly)) {
+    if (!force && !cached && (opts.skipRefresh || opts.backgroundOnly)) {
       const cli = await this.detectCliAsync(false);
-      if (cli.path && !opts.skipRefresh && now >= this.inspectBackoffUntilMs && !this.inspectInFlight) {
-        this.startBackgroundInspect(cwd);
-      }
+      const loaded = this.inspections.get(directory);
+      if (loaded) return loaded;
+      if (cli.path && !opts.skipRefresh) this.startBackgroundInspect(directory);
       return {
         status: {
           available: Boolean(cli.path),
@@ -752,22 +722,7 @@ export class CodexBridge {
       };
     }
 
-    if (this.inspectInFlight) return this.inspectInFlight;
-
-    const gen = ++this.inspectGen;
-    const job = this.runInspect(cwd, force, gen).then((res) => {
-      const committed = this.commitInspectResult(res, force, gen);
-      if (gen === this.inspectGen && !res.status.error && this.lastInspectQuotaFetchedGen !== gen) {
-        this.scheduleQuotaRefresh(force, cwd);
-      }
-      return committed;
-    });
-    this.inspectInFlight = job;
-    try {
-      return await job;
-    } finally {
-      if (this.inspectInFlight === job) this.inspectInFlight = null;
-    }
+    return this.inspectDirectoryNow(directory, force);
   }
 
   /** Lightweight post-turn rate-limit refresh without re-running model/list & config/read. */
@@ -878,7 +833,7 @@ export class CodexBridge {
     }
   }
 
-  private async runInspect(cwd: string, force: boolean, gen = this.inspectGen): Promise<CodexInspectResult> {
+  private async runInspect(cwd: string, force: boolean, onMissingQuota: () => void): Promise<CodexInspectResult> {
     const cli = await this.detectCliAsync(force);
     if (!cli.path) {
       return {
@@ -958,9 +913,7 @@ export class CodexBridge {
           this.cachedQuota = freshQuota;
           this.quotaLastAttemptMs = Date.now();
         }
-        if (freshQuota || !shouldFetchQuota) {
-          this.lastInspectQuotaFetchedGen = gen;
-        }
+        if (shouldFetchQuota && !freshQuota) onMissingQuota();
         const config: Record<string, unknown> = cfgRes?.config || {};
 
         const defaultModel =
@@ -1636,7 +1589,7 @@ export class CodexBridge {
         const snap = (params.tokenUsage || {}) as Record<string, unknown>;
         const last = (snap.last || {}) as Record<string, unknown>;
         const total = Number(last.totalTokens || 0);
-        const effectiveModel = opts.model || (this.inspectDirectory === opts.workdir && this.cachedInspect?.status.defaultModel) || '';
+        const effectiveModel = opts.model || this.inspections.get(opts.workdir)?.status.defaultModel || '';
         const limit = Number(snap.modelContextWindow || (effectiveModel ? ctxWindows.get(effectiveModel) : 0) || 0);
         const contextUsage: ContextUsage = {
           usedTokens: total,

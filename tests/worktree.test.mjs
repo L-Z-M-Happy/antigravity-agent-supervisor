@@ -32,6 +32,8 @@ function fixture() {
   fs.writeFileSync(path.join(main,'.gitignore'),'*.local\n');
   fs.writeFileSync(path.join(main,'a.txt'),'initial\n');
   fs.writeFileSync(path.join(main,'b.txt'),'base\n');
+  fs.mkdirSync(path.join(main,'tracked'));
+  fs.writeFileSync(path.join(main,'tracked','source.txt'),'base\n');
   git(main,'add','.');
   git(main,'commit','-qm','init');
   const plan = planWorkspace({
@@ -86,6 +88,74 @@ test('nested Git repositories and cached removals are never lost on apply', () =
   assert.match(removing.warning,/同名文件/);
   assert.equal(second.read('a.txt'),'initial\n');
   assert.equal(second.read('a.txt',second.wt),'private');
+});
+
+test('an independent repository inside tracked files blocks discard despite a clean parent diff', () => {
+  for (const separate of [false,true]) {
+    const {wt,act,write,dataDir} = fixture();
+    const prior = act('preview_discard');
+    assert.ok(prior.fingerprint);
+    const inner = path.join(wt,'tracked');
+    git(inner,'init','-q',...(separate ? ['--separate-git-dir',path.join(dataDir,'independent')] : []));
+    for (const value of ['unique\n','base\n']) {
+      write('tracked/source.txt',value);
+      git(inner,'add','source.txt');
+      git(inner,'commit','-qm','inner');
+    }
+    assert.equal(git(wt,'diff','HEAD'),'');
+    assert.equal(act('discard',prior.fingerprint).ok,false);
+    const current=act('preview_discard');
+    assert.match(current.warning,/嵌套仓库.*tracked/);
+    assert.equal(current.fingerprint,undefined);
+    assert.equal(git(inner,'rev-list','--count','HEAD').trim(),'2');
+  }
+});
+
+test('workspace changes from a file into a directory apply without following symlinks', () => {
+  const {wt,main,preview,apply,write,read,act}=fixture();
+  fs.unlinkSync(path.join(wt,'a.txt'));
+  fs.mkdirSync(path.join(wt,'a.txt'));
+  write('a.txt/child','new\n');
+  const first=preview();
+  assert.ok(first.fingerprint,first.message);
+  fs.unlinkSync(path.join(main,'a.txt'));
+  fs.symlinkSync('tracked',path.join(main,'a.txt'));
+  assert.equal(apply(first).ok,false);
+  assert.ok(!fs.existsSync(path.join(main,'tracked','child')));
+  fs.unlinkSync(path.join(main,'a.txt'));
+  write('a.txt','initial\n',main);
+  const current=preview();
+  assert.ok(apply(current).ok,current.message);
+  assert.equal(read('a.txt/child'),'new\n');
+  const discard=act('preview_discard');
+  assert.ok(discard.fingerprint,discard.warning);
+  assert.equal(act('discard',discard.fingerprint).ok,true);
+});
+
+test('non-UTF8 text previews cannot be copied and direct application preserves the original bytes', async () => {
+  const {wt,main,write,preview,apply,act}=fixture();
+  const review=startGitReview(wt);
+  const bytes=Buffer.from([0x63,0x61,0x66,0xe9,0x0a]);
+  try {
+    write('legacy.txt',bytes);
+    assert.equal(review.read().files[0].copyUnavailable,'encoding');
+    assert.equal((await review.readAsync()).files[0].copyUnavailable,'encoding');
+    assert.ok(apply(preview()).ok);
+    assert.deepEqual(fs.readFileSync(path.join(main,'legacy.txt')),bytes);
+    fs.unlinkSync(path.join(main,'legacy.txt'));
+    assert.match(preview().warning,/主目录已变化/);
+    write('next.txt','new');
+    assert.match(preview().warning,/仅应用新增差异/);
+    assert.equal(act('preview_discard').fingerprint,undefined);
+  } finally { review.close(); }
+});
+
+test('forced Worktree never falls back to in-place writes for a non-Git directory', () => {
+  const dataDir=fs.mkdtempSync(path.join(root,'plain-'));
+  const params={dataDir,conversationId:'A',dispatchId:'plain',requestedCwd:dataDir,mode:'write',workspaceMode:'worktree',activeWriteDirs:[]};
+  assert.throws(()=>planWorkspace(params),/Worktree/);
+  assert.equal(planWorkspace({...params,mode:'read-only'}).workspaceKind,'plain');
+  assert.equal(planWorkspace({...params,workspaceMode:'auto'}).workspaceKind,'plain');
 });
 
 test('cumulative preview includes committed and later manual edits, subsequent applications are incremental', () => {
@@ -209,6 +279,23 @@ test('built MCP binds worktree confirmations to a task and protects other busy t
   assert.equal(approved.structuredContent.ok,true,JSON.stringify(approved.content));
   assert.equal(read('a.txt'),'confirmed\n');
   assert.equal(read('a.txt',wt),'confirmed\n');
+  const previewSingle = () => client.callTool({name:'list_dispatch_conversations',arguments:{
+    scope:'current_chat',dispatch_id:'one',conversation_id:'A',cwd:main,_ui_token:token,
+  }});
+  const deleteSingle = preview_fingerprint => client.callTool({name:'delete_task',arguments:{
+    dispatch_id:'one',conversation_id:'A',cwd:main,_ui_token:token,preview_fingerprint,
+  }});
+  const first=(await previewSingle()).structuredContent;
+  assert.equal(first.turnCount,2);
+  assert.equal(first.dispatchId,'one');
+  assert.ok((await deleteSingle()).isError);
+  insert.run('after-confirmation',main,wt,base);
+  assert.ok((await deleteSingle(first.fingerprint)).isError);
+  const fresh=(await previewSingle()).structuredContent;
+  assert.equal(fresh.turnCount,3);
+  assert.equal((await deleteSingle(fresh.fingerprint)).structuredContent.ok,true);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM dispatches').get().n,0);
+  assert.equal(read('a.txt',wt),'confirmed\n');
 });
 
 test('discard rechecks copied drafts in main and accounts for incremental edits to those same paths', () => {
@@ -241,4 +328,42 @@ test('discard rechecks copied drafts in main and accounts for incremental edits 
   assert.equal(act('discard',act('preview_discard').fingerprint).ok,true);
   assert.equal(read('pending.txt'),'edited draft\n');
   assert.equal(read('a.txt'),'dirty tracked\n');
+});
+
+test('a directory can become a file without dropping other changes, both previews recheck the paths', () => {
+  const {wt,main,preview,apply,write,read,act}=fixture();
+  fs.rmSync(path.join(wt,'tracked'),{recursive:true});
+  write('tracked','single file\n');
+  const initial=preview();
+  assert.ok(initial.fingerprint,initial.message);
+  write('tracked/keep.local','important',main);
+  assert.equal(apply(initial).ok,false);
+  assert.equal(read('tracked/keep.local'),'important');
+  fs.unlinkSync(path.join(main,'tracked/keep.local'));
+  write('tracked/source.txt','different\n',main);
+  assert.equal(apply(initial).ok,false);
+  assert.equal(read('tracked/source.txt'),'different\n');
+  write('tracked/source.txt','base\n',main);
+  const current=preview();
+  assert.ok(current.fingerprint,current.message);
+  const result=apply(current);
+  assert.ok(result.ok,result.message);
+  assert.equal(read('tracked'),'single file\n');
+  const discard=act('preview_discard');
+  assert.ok(discard.fingerprint,discard.warning || discard.message);
+  assert.ok(act('discard',discard.fingerprint).ok);
+  assert.equal(read('tracked'),'single file\n');
+});
+
+test('directory replacement cannot follow a substituted symlink', () => {
+  const {wt,main,preview,apply,write,read}=fixture();
+  fs.rmSync(path.join(wt,'tracked'),{recursive:true});
+  write('tracked','file\n');
+  const first=preview();
+  assert.ok(first.fingerprint,first.message);
+  fs.renameSync(path.join(main,'tracked'),path.join(main,'elsewhere'));
+  fs.symlinkSync('elsewhere',path.join(main,'tracked'));
+  assert.equal(apply(first).ok,false);
+  assert.equal(read('elsewhere/source.txt'),'base\n');
+  assert.ok(fs.lstatSync(path.join(main,'tracked')).isSymbolicLink());
 });

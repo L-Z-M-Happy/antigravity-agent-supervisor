@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -219,4 +220,197 @@ test('after SIGKILL, a fresh coordinator retains the writer until the orphaned O
   assert.ok(!living(),'writer was released before the worker stopped');
   assert.ok(!(await c.resourceMonitor('status')).processes.some(p=>p.pid===pid));
   assert.equal((await c.submitDispatch({...input,dispatchId:'retry'})).status,'running');
+});
+
+for (const executor of ['codex','opencode']) {
+  test(executor + ' saves each approval and notification together after contention and fences replies', async t => {
+    const { c, b, store, scope } = fixture(t, executor, '');
+    let cb, resolveReply, rejectStop;
+    const sent = [];
+    b.startTurn = (_, callbacks) => {
+      cb = callbacks;
+      return {
+        interrupt: () => new Promise((_, reject) => { rejectStop = reject; }),
+        answerQuestion: (_, answer) => new Promise(resolve => { sent.push(answer); resolveReply = resolve; }),
+      };
+    };
+    const observer = new SupervisorCoordinator(new SupervisorStore(store.dataDir));
+    observer.codex.inspect = observer.opencode.inspect = b.inspect;
+    t.after(async () => { await observer.shutdown(); observer.store.close(); });
+    await c.submitDispatch({...scope, executor, prompt:'test', dispatchId:'turn', notifyParent:true});
+    const lock = new DatabaseSync(store.dbPath);
+    t.after(() => lock.close());
+    const ask = questionId => cb.onQuestion({ questionId, kind:'permission', title:'test', prompt:'test', options:[] });
+    lock.exec('BEGIN IMMEDIATE');
+    try {
+      ask('waiting'); ask('waiting'); ask('withdrawn'); cb.onQuestionResolved('withdrawn');
+      assert.equal(store.getQuestion('waiting'), null);
+      assert.equal(store.listPendingNotifications().length, 0);
+    } finally { lock.exec('ROLLBACK'); }
+    await until(() => store.isQuestionOpen('waiting'), 'approval was not retried');
+    assert.equal(store.getQuestion('withdrawn'), null);
+    assert.deepEqual(store.listPendingNotifications().map(n => n.id), ['q:waiting']);
+    assert.equal((await observer.buildSnapshot(scope)).pendingQuestions[0].otherWindow, true);
+    await assert.rejects(observer.replyQuestion('waiting','reject',scope), /发起任务的窗口/);
+    const stop = c.cancelDispatch('turn','',scope);
+    await assert.rejects(c.replyQuestion('waiting','once',scope), /停止/);
+    rejectStop(new Error('retry'));
+    await assert.rejects(stop, /retry/);
+    const first = c.replyQuestion('waiting','reject',scope);
+    await assert.rejects(c.replyQuestion('waiting','once',scope), /重复/);
+    lock.exec('BEGIN IMMEDIATE');
+    try {
+      resolveReply(true);
+      assert.ok((await first).ok);
+      await assert.rejects(c.replyQuestion('waiting','once',scope), /重复/);
+      assert.deepEqual(sent, ['reject']);
+    } finally { lock.exec('ROLLBACK'); }
+    await until(() => !store.isQuestionOpen('waiting'), 'resolution was not retried');
+    assert.equal(store.listPendingNotifications().length, 0);
+    lock.exec('BEGIN IMMEDIATE');
+    try {
+      ask('late');
+      cb.onDone('aborted','');
+    } finally { lock.exec('ROLLBACK'); }
+    await until(() => store.getDispatchStatus('turn') === 'aborted', 'turn remained active');
+    assert.equal(store.getQuestion('late'), null);
+    assert.equal(store.listPendingNotifications().length, 0);
+  });
+
+  test(executor + ' coalesces inspections across alternating directories with a bounded pool', async t => {
+    const { b, cwd } = fixture(t, executor, '');
+    delete b.inspect;
+    const dirs = ['A','B','C'].map(name => join(cwd,name));
+    for (const dir of dirs) mkdirSync(dir);
+    const calls = [];
+    const releases = new Map();
+    b.runInspect = dir => new Promise(resolve => {
+      calls.push(dir);
+      releases.set(dir, () => resolve({
+        status:{available:true,defaultModel:dir}, models:[{id:dir}], fetchedAtMs:Date.now(),
+        capabilities:{agents:[]},
+      }));
+    });
+    const read = dir => b.inspect(dir, false, {backgroundOnly:true});
+    for (let i = 0; i < 8; i++) await read(dirs[i % 2]);
+    assert.deepEqual(calls, dirs.slice(0,2));
+    const third = b.inspect(dirs[2],true);
+    const same = b.inspect(dirs[0],true);
+    assert.equal(calls.length,2);
+    releases.get(dirs[0])();
+    assert.equal((await same).models[0].id,dirs[0]);
+    await until(() => releases.has(dirs[2]),'next directory did not start');
+    releases.get(dirs[2])(); releases.get(dirs[1])();
+    await third;
+    for (const dir of [...dirs,...dirs]) assert.equal((await read(dir)).models[0].id,dir);
+    assert.deepEqual(calls,dirs);
+  });
+}
+
+test('an acknowledged OpenCode queue retains the writer through the last native turn and its final diff', async t => {
+  const {c,b,store,cwd,submit,scope} = fixture(t,'opencode',String.raw`
+    import http from 'node:http';
+    import fs from 'node:fs';
+    let stream, count=0, busy=0, idle=0, queued=[], latest='first';
+    const emit=type=>stream.write('data: '+JSON.stringify({type,created:Date.now(),data:{sessionID:'sid'}})+'\n\n');
+    const server=http.createServer((req,res)=>{
+      const url=req.url;
+      const data=value=>res.end(JSON.stringify({data:value}));
+      if(url==='/api/event') {
+        stream=res;res.writeHead(200,{'Content-Type':'text/event-stream'});return res.write(': ok\n\n');
+      }
+      if(url==='/api/session')return data({id:'sid'});
+      if(url.endsWith('/prompt')){
+        req.resume();
+        if(!count++){busy=Date.now();data({id:'first'});emit('session.execution.started');return;}
+        queued=[{id:'queued',type:'user',sessionID:'sid'}];data(queued[0]);
+        idle=Date.now();emit('session.execution.succeeded');
+        const timer=setInterval(()=>{
+          if(!fs.existsSync('../allow-next'))return;
+          clearInterval(timer);
+          busy=Date.now(); latest='queued';queued=[];emit('session.execution.started');
+          setTimeout(()=>{
+            fs.writeFileSync('queued.txt','written after initial completion');
+            idle=Date.now();emit('session.execution.succeeded');
+          },90);
+        },20);
+        return;
+      }
+      if(url==='/api/session/sid')return data({id:'sid',time:{busy,idle},outcome:'succeeded'});
+      if(url.endsWith('/inbox')){
+        if(queued.length)fs.writeFileSync('../checked','');
+        return data(queued);
+      }
+      if(url.includes('/message?type=user'))return data([{type:'user',id:latest}]);
+      return data([]);
+    });
+    server.listen(0,'127.0.0.1',()=>console.log('listening on http://127.0.0.1:'+server.address().port+'\npassword fixture'));
+    setTimeout(()=>process.exit(1),15000);
+  `);
+  await submit('first');
+  await until(() => store.getDispatch('first')?.nativeTurnId === 'first', 'missing initial receipt');
+  assert.equal((await c.steerDispatch({...scope,dispatchId:'first',message:'second',deliveryMode:'queue'})).mode,'queue');
+  await until(() => existsSync(join(cwd,'..','checked')), 'missing inbox check');
+  assert.equal(store.getDispatchStatus('first'),'running');
+  assert.ok(b.getResourceState().busy);
+  await assert.rejects(submit('other'), /冲突|正在执行写任务/);
+  writeFileSync(join(cwd,'..','allow-next'),'');
+  await until(() => store.getDispatchStatus('first') === 'completed','queued task never completed');
+  assert.deepEqual(store.getDispatch('first').diffs.map(d => d.path),['queued.txt']);
+  assert.equal(store.getDispatch('first').nativeTurnId,'queued');
+  assert.equal(await b.releaseIdle(),true);
+});
+
+test('shutdown interrupts the original OpenCode run and removes a queued item even when its POST never returns', {
+  timeout:15000,
+}, async t=>{
+  const {c,b,store,cwd,submit,scope}=fixture(t,'opencode',String.raw`
+    import http from 'node:http';
+    import fs from 'node:fs';
+    let stream, inbox=[], idle=0;
+    const emit=type=>stream.write('data: '+JSON.stringify({type,created:Date.now(),data:{sessionID:'sid'}})+'\n\n');
+    const server=http.createServer((req,res)=>{
+      const url=req.url;
+      const data=value=>res.end(JSON.stringify({data:value}));
+      if(url==='/api/event'){
+        stream=res;res.writeHead(200,{'Content-Type':'text/event-stream'});return res.write(': ok\n\n');
+      }
+      if(url==='/api/session')return data({id:'sid'});
+      if(url.endsWith('/prompt')){
+        let body='';req.on('data',b=>{body+=b});
+        req.on('end',()=>{
+          const {delivery,id}=JSON.parse(body);
+          if(delivery==='steer'){data({id:'first'});emit('session.execution.started');return;}
+          inbox=[{id,type:'user',sessionID:'sid'}];
+          fs.writeFileSync('queued',id);
+          // Simulate a server which received the request but never replies.
+        });
+        return;
+      }
+      if(url.endsWith('/interrupt')){
+        idle=Date.now();fs.writeFileSync('stop','yes');
+        res.end(JSON.stringify({interrupted:true}));emit('session.execution.interrupted');return;
+      }
+      if(url.endsWith('/inbox'))return data(inbox);
+      if(req.method==='DELETE' && url.includes('/inbox/')){
+        fs.writeFileSync('delete',url.split('/').at(-1)); inbox=[];res.writeHead(204);res.end();return;
+      }
+      if(url==='/api/session/sid')return data({id:'sid',time:{idle},outcome:'interrupted'});
+      return data([]);
+    });
+    server.listen(0,'127.0.0.1',()=>console.log('listening on http://127.0.0.1:'+server.address().port+'\npassword fixture'));
+    setTimeout(()=>process.exit(1),11000);
+  `);
+  await submit('short');
+  await until(()=>store.getDispatch('short')?.nativeTurnId==='first','first prompt missing');
+  const pending=c.steerDispatch({...scope,dispatchId:'short',message:'follow-up',deliveryMode:'queue'})
+    .catch(err=>err.message);
+  await until(()=>existsSync(join(cwd,'queued')),'queue was not accepted');
+  await c.shutdown();
+  assert.match(await pending,/待核实/);
+  assert.equal(readFileSync(join(cwd,'stop'),'utf8'),'yes');
+  assert.equal(readFileSync(join(cwd,'delete'),'utf8'),readFileSync(join(cwd,'queued'),'utf8'));
+  assert.equal(store.getDispatchStatus('short'),'aborted');
+  assert.equal(b.stopUnconfirmed('short'),false);
+  assert.equal(b.processes.list().length,0);
 });

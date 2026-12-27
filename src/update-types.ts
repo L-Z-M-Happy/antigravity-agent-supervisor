@@ -7,6 +7,9 @@ export interface UpdateItem {
   source: string;
   available: boolean;
   checkedMs?: number;
+  stale?: boolean;
+  retryAtMs?: number;
+  warning?: string;
   notes?: string;
   releaseUrl?: string;
   blocked?: string;
@@ -19,6 +22,8 @@ export interface UpdateSnapshot {
   autoCheck: boolean;
   prerelease: boolean;
   checking: boolean;
+  retryAtMs?: number;
+  githubRetryAtMs?: number;
   installing: boolean;
   items: UpdateItem[];
   confirmation?: string;

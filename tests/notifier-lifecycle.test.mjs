@@ -114,3 +114,66 @@ test('a surviving notifier takes back registration and receives a new UDP wakeup
   assert.deepEqual(store.listPendingNotifications(),[]);
   assert.equal(readFileSync(sent,'utf8'),'sent\n');
 });
+
+test('an in-flight retry stays leased across notifier handoff and only the latest sender can acknowledge it', t => {
+  const dir = mkdtempSync(join(temp, 'retry-lease-'));
+  const a = new SupervisorStore(dir);
+  const b = new SupervisorStore(dir);
+  t.after(() => { a.close(); b.close(); });
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  a.enqueueNotification({id:'retry',conversationId:'example',dispatchId:'work',kind:'completed',message:'ok'});
+  const first = a.claimNotification('retry',0);
+  assert.ok(first);
+  a.markNotificationRetryFailed('retry','network busy',10,first);
+  now += 11000;
+  const second = a.claimNotification('retry',b.listPendingNotifications()[0].attemptedMs);
+  assert.ok(second);
+  const pending = b.listPendingNotifications()[0];
+  now += 15000;
+  assert.equal(b.claimNotification('retry',pending.attemptedMs),null);
+  now = pending.leaseUntilMs + 1;
+  const third = b.claimNotification('retry',pending.attemptedMs);
+  assert.ok(third);
+  assert.equal(a.markNotificationDelivered('retry',second),false);
+  a.markNotificationRetryFailed('retry','late error',1,second);
+  assert.equal(b.listPendingNotifications()[0].retryCount,1);
+  assert.equal(b.markNotificationDelivered('retry',third),true);
+  assert.equal(a.listPendingNotifications().length,0);
+});
+
+test('delivery acknowledgement during a write transaction in another MCP connection', {timeout:35000}, async t=>{
+ const dir=mkdtempSync(join(temp,'case-'));
+ const bin=join(dir,'.gemini','antigravity','bin');
+ mkdirSync(bin,{recursive:true});
+ const sent=join(dir,'sent.txt');
+ writeFileSync(join(bin,'agentapi'),'#!'+process.execPath+'\n'+String.raw`
+   const fs=require('node:fs');
+   fs.appendFileSync(process.env.SENT, Date.now()+' request '+process.pid+'\n');
+   const tick=setInterval(()=>{
+     if(!fs.existsSync('ACK'))return;
+     clearInterval(tick);
+     fs.appendFileSync(process.env.SENT, Date.now()+' acknowledged '+process.pid+'\n');
+     console.log(JSON.stringify({response:{sendMessage:{recipientId:'test-chat'}}}));
+   },10);
+ `,{mode:0o700});
+ const store=new SupervisorStore(dir);
+ const report=()=>store.db.prepare('select status,last_error,retry_count,attempted_ms,lease_until_ms from notifications').get();
+ store.enqueueNotification({id:'test',dispatchId:'d',conversationId:'test-chat',kind:'completed',message:'fixture'});
+ const p=spawn(process.execPath,[join(temp,'notifier.mjs')],{cwd:dir,
+   env:{HOME:dir,USERPROFILE:dir,PATH:bin,SENT:sent,AGENT_SUPERVISOR_DATA_DIR:dir,AGENT_SUPERVISOR_CONVERSATION_DB:join(dir,'missing.db')},stdio:['ignore','ignore','pipe']});
+ const done=once(p,'close');
+ p.stderr.resume();
+ t.after(async()=>{if(p.exitCode===null&&p.signalCode===null)p.kill('SIGTERM');await done;store.close()});
+ for(let i=0;i<350 && !existsSync(sent);i++)await delay(20);
+ assert.ok(existsSync(sent));
+ assert.equal(report().status,'pending');
+ store.db.exec('BEGIN IMMEDIATE');
+ try{writeFileSync(join(dir,'ACK'),'yes');await delay(5800)}finally{store.db.exec('COMMIT');}
+ await delay(300);
+
+ for(let i=0;i<60 && report().status==='pending';i++)await delay(50);
+ assert.equal(report().status,'delivered');
+ assert.equal(report().retry_count,0);
+ assert.equal(readFileSync(sent,'utf8').match(/acknowledged/g)?.length,1);
+});

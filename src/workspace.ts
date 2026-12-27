@@ -27,7 +27,7 @@ function resolveRealOrAbs(p: string): string {
  * Walk every intermediate path component from rootDir to target relPath and reject any symlink
  * or realpath escape outside rootDir, preventing symlink directory traversal during worktree apply.
  */
-function assertNoSymlinkParentEscape(rootDir: string, relPath: string, allowLeafSymlink = true): string | null {
+function assertNoSymlinkParentEscape(rootDir: string, relPath: string, replacing?: Set<string>): string | null {
   if (!relPath || path.isAbsolute(relPath) || hasParentTraversal(relPath)) {
     return `非法相对路径：${relPath}`;
   }
@@ -39,10 +39,13 @@ function assertNoSymlinkParentEscape(rootDir: string, relPath: string, allowLeaf
     cur = path.join(cur, segments[i]);
     try {
       const st = fs.lstatSync(cur);
-      if (st.isSymbolicLink() && (!isLeaf || !allowLeafSymlink)) {
+      if (st.isSymbolicLink() && !isLeaf) {
         return `检测到符号链接目录穿越风险（${segments.slice(0, i + 1).join('/')}），已中止应用。`;
       }
       if (!isLeaf && !st.isDirectory()) {
+        // A single Git patch can delete a regular file and place a new
+        // directory at that same path. The deleted file is hashed separately.
+        if (st.isFile() && replacing?.has(segments.slice(0, i + 1).join('/'))) break;
         return `路径组件冲突（${segments.slice(0, i + 1).join('/')} 不是目录），已中止应用。`;
       }
       if (!isLeaf) {
@@ -118,6 +121,7 @@ export function planWorkspace(opts: {
 }): WorkspacePlan {
   let sourceCwd = opts.requestedCwd?.trim();
   if (!sourceCwd) {
+    if (opts.mode === 'write' && opts.workspaceMode === 'worktree') throw new Error('请先选择用于创建隔离 Worktree 的 Git 仓库。');
     const scratch = path.join(opts.dataDir, 'scratch', `chat-${shortHash(opts.conversationId || 'default')}`);
     fs.mkdirSync(scratch, { recursive: true });
     return {
@@ -136,6 +140,7 @@ export function planWorkspace(opts: {
   const gitRoot = findGitRoot(sourceCwd);
   if (!gitRoot) {
     if (opts.mode === 'write') {
+      if (opts.workspaceMode === 'worktree') throw new Error('当前目录不是 Git 仓库，无法按设置创建隔离 Worktree。请核对目录后再派单。');
       const hasPlainConflict = opts.activeWriteDirs.some((dir) => pathsOverlap(dir, sourceCwd));
       if (hasPlainConflict) {
         throw new Error(`并发写入冲突：非 Git 目录 ${sourceCwd} 正有另一个写任务运行，请等待其完成。`);
@@ -278,6 +283,27 @@ export function planWorkspace(opts: {
   };
 }
 
+// Git's tree only reports gitlinks, not an independent repository created
+// inside an already tracked folder. Check every physical directory, without
+// following symlinks. An unreadable subtree must prevent removal.
+function nestedGitMarkers(root: string): string[] {
+  const pending = [root];
+  const found: string[] = [];
+  while (pending.length) {
+    const dir = pending.pop()!;
+    const entries = fs.readdirSync(dir, {withFileTypes: true});
+    if (dir !== root && entries.some(entry => entry.name.toLowerCase() === '.git')) {
+      found.push(path.relative(root, dir).split(path.sep).join('/'));
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name === '.git') continue;
+      pending.push(path.join(dir, entry.name));
+    }
+  }
+  return found;
+}
+
 export function removeWorktreeIfManaged(dataDir: string, workdir: string, sourceCwd: string): boolean {
   const wtRoot = path.resolve(path.join(dataDir, 'worktrees'));
   const resolved = path.resolve(workdir);
@@ -288,6 +314,9 @@ export function removeWorktreeIfManaged(dataDir: string, workdir: string, source
   const topDir = path.join(wtRoot, rel.split(path.sep)[0]);
   if (!fs.existsSync(topDir)) return false;
   if (!gitRoot || !/^wt-[a-f0-9]{14}$/.test(path.basename(topDir)) || fs.lstatSync(topDir).isSymbolicLink()) return false;
+  try {
+    if (!fs.lstatSync(path.join(topDir, '.git')).isFile() || nestedGitMarkers(topDir).length) return false;
+  } catch { return false; }
   const removed = runGit(gitRoot, ['worktree', 'remove', '--force', topDir]);
   return removed.ok && !fs.existsSync(topDir);
 }
@@ -326,11 +355,18 @@ function checkedGit(cwd: string, args: string[]): string {
 
 // Check the exact receiving files, including mode and symlink targets. A different
 // file elsewhere in the main workspace need not invalidate the user's confirmation.
-function hashTarget(hash: crypto.Hash, root: string, file: string) {
+function hashTarget(hash: crypto.Hash, root: string, file: string, replacing: Set<string>,
+  replacedDirectory: boolean) {
+  // Children of a file being replaced cannot exist yet (lstat would fail
+  // with ENOTDIR). Their parent is covered by the deletion in this patch.
+  for (let i = file.indexOf('/'); i >= 0; i = file.indexOf('/', i+1)) {
+    if (replacing.has(file.slice(0,i))) return;
+  }
   const name = path.join(root, file);
   const stat = fs.lstatSync(name, { throwIfNoEntry: false });
   hash.update(JSON.stringify([file, stat?.mode, stat?.size]));
   if (!stat) return;
+  if (replacedDirectory && stat.isDirectory()) return; // Each descendant is hashed separately.
   if (stat.isSymbolicLink()) {
     hash.update(fs.readlinkSync(name, { encoding: 'buffer' }));
   } else if (stat.isFile()) {
@@ -427,12 +463,12 @@ function reviewWorktree(opts: WorktreeOptions, main: string, wt: string, admin: 
       warnings.push(kind + '共 ' + names.length + ' 项' + (visible.length ? '，包括 ' + visible.join('、') : '') + '。');
     };
     describe('Git 忽略的文件或目录', ignored);
-    describe('嵌套仓库或子模块', nested);
+    describe('嵌套仓库或子模块', discard ? [...new Set([...nested, ...nestedGitMarkers(wt)])] : nested);
     describe('与工作区不同的暂存版本', onlyInIndex);
     describe('标为跳过检查的路径', skipped);
     if (unreferenced) warnings.push('有 ' + unreferenced + ' 个新提交没有分支或标签引用。');
-    if (discard && prior?.length && !runGit(main, ['apply', '--check', '--reverse', '--whitespace=nowarn', '-'], prior).ok) {
-      warnings.push('主目录已变化，无法确认上次合回的改动仍然存在。');
+    if (prior?.length && !runGit(main, ['apply', '--check', '--reverse', '--whitespace=nowarn', '-'], prior).ok) {
+      warnings.push('主目录已变化，无法确认上次合回的改动仍然存在。' + (discard ? '' : '本次仅应用新增差异，请先核对主目录。'));
     }
     if (seedAndApplied?.length && !runGit(main, ['apply', '--check', '--reverse', '--whitespace=nowarn', '-'], seedAndApplied).ok) {
       warnings.push('主目录已变化，无法确认创建工作树时复制的草稿仍然存在。');
@@ -440,19 +476,61 @@ function reviewWorktree(opts: WorktreeOptions, main: string, wt: string, admin: 
     const protectedContent = warnings.length > 0;
     if (protectedContent) warnings.push('上述内容无法随补丁完整迁移。请另外保留并手动处理后再清理工作树。');
     let blocked = (discard && protectedContent) || skipped.some(p => p.startsWith(prefix));
+    const parentsOf = (kind: 'added' | 'deleted') => {
+      const parents = new Set<string>();
+      for (const file of preview.files) {
+        if (file.kind !== kind) continue;
+        for (let i = file.path.indexOf('/'); i >= 0; i = file.path.indexOf('/', i+1)) {
+          parents.add(file.path.slice(0,i));
+        }
+      }
+      return parents;
+    };
+    const addedParents = parentsOf('added');
+    const deletedParents = parentsOf('deleted');
+    const deleted = new Set(preview.files.filter(f => f.kind === 'deleted').map(f => f.path));
+    const replacing = new Set([...deleted].filter(p => addedParents.has(p)));
+    const collapsing = new Set(preview.files.filter(f => f.kind === 'added' && deletedParents.has(f.path)).map(f => f.path));
+    // Git can replace a tree of tracked files with a single file. Reject
+    // unrelated contents (including ignored files) before touching any path.
+    const checkContents = (parent: string) => {
+      const pending = [parent];
+      while (pending.length) {
+        const dir = pending.pop()!;
+        const absolute = path.join(main,dir);
+        if (!fs.lstatSync(absolute).isDirectory()) throw new Error('主目录的待替换路径已变化。');
+        for (const entry of fs.readdirSync(absolute,{withFileTypes:true})) {
+          const child = dir + '/' + entry.name;
+          if (entry.isDirectory() && deletedParents.has(child)) pending.push(child);
+          else if (entry.isDirectory() || !deleted.has(child)) {
+            throw new Error('要替换的目录包含未列入补丁的内容，请先核对 ' + JSON.stringify(parent));
+          }
+        }
+      }
+    };
     for (const file of preview.files) {
       if (!file.path.startsWith(prefix) || isGitMetadataPath(file.path)) return failWorktree('变更超出授权范围。');
-      const unsafe = assertNoSymlinkParentEscape(wt, file.path) || (!discard && assertNoSymlinkParentEscape(main, file.path));
+      // A removed child is no longer addressable in the isolated tree
+      // when its parent is now a regular file. Never descend through links.
+      const unsafe = assertNoSymlinkParentEscape(wt, file.path, collapsing) ||
+        (!discard && assertNoSymlinkParentEscape(main, file.path, replacing));
       if (unsafe) return failWorktree(unsafe);
       if (nested.includes(file.path)) {
         blocked = true;
         continue;
       }
-      if (file.kind === 'deleted' && fs.lstatSync(path.join(wt, file.path), { throwIfNoEntry: false })) {
+      const belowReplacement = file.kind === 'deleted' && file.path.split('/').slice(0,-1)
+        .some((_,i,segments) => collapsing.has(segments.slice(0,i+1).join('/')));
+      const remaining = file.kind === 'deleted' && !belowReplacement &&
+        fs.lstatSync(path.join(wt, file.path), { throwIfNoEntry: false });
+      if (remaining && !(remaining.isDirectory() && replacing.has(file.path))) {
         warnings.push('Git 报告删除但工作树仍有同名文件，请手动核对 ' + JSON.stringify(file.path) + '。');
         blocked = true;
       }
-      if (!discard) hashTarget(hash, main, file.path);
+      if (!discard) {
+        if (collapsing.has(file.path)) checkContents(file.path);
+        hashTarget(hash, main, file.path, replacing, collapsing.has(file.path));
+      }
     }
     if (preview.warning) warnings.push(preview.warning);
     if (discard && preview.files.some(f => f.truncated)) {
