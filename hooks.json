@@ -18,7 +18,7 @@
   "supervisor-conversation": {
     "PreToolUse": [
       {
-        "matcher": "^call_mcp_tool$|(^|.*agent-supervisor[_.:/-]+hub[_.:/-]+)(open_supervisor|continue_task|steer_task|reply_question|cancel_task|get_task_status|get_task_diff|set_executor|list_models)$",
+        "matcher": "^(call_mcp_tool|read_resource|list_resources)$|agent-supervisor[_.:/-]+hub[_.:/-]+[a-z0-9_]+$",
         "hooks": [
           {
             "type": "command",

@@ -1,0 +1,386 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, test } from 'node:test';
+import { setImmediate as flush } from 'node:timers/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { build } from 'esbuild';
+
+const workdir = mkdtempSync(join(tmpdir(), 'supervisor-oc-'));
+after(() => rmSync(workdir, { recursive: true, force: true }));
+const outfile = join(workdir, 'bridge.mjs');
+await build({
+  entryPoints: [fileURLToPath(new URL('../src/opencode-bridge.ts', import.meta.url))],
+  platform: 'node', target: 'node22', format: 'esm', bundle: true, outfile,
+});
+const { OpenCodeBridge } = await import(pathToFileURL(outfile));
+const sid = 'ses_test';
+const root = '/api/session/' + sid;
+const agentRules = [
+  { action: '*', resource: '*', effect: 'allow' },
+  { action: 'edit', resource: '/project/plans/*', effect: 'allow' },
+  { action: 'read', resource: '*.env', effect: 'ask' },
+];
+
+// Fixtures follow the local OpenCode 2.5.1 schema. No native executable, HTTP
+// connection or user database is used. Drive the real SSE parser and poll timer.
+function setup(t) {
+  const bridge = new OpenCodeBridge();
+  const calls = [];
+  const fixture = {
+    bridge, calls, session: { id: sid, location: { directory: workdir }, time: {} },
+    inbox: [], history: [], diffs: [], warnings: [], events: [], texts: [], plans: [], questions: [], resolved: [], ready: [], done: [],
+    emit: (type, data = {}, meta = {}) => bridge.handleSseBlock('data: ' + JSON.stringify({
+      type, ...meta, data: { sessionID: sid, ...data },
+    })),
+    start: async (opts = {}) => {
+      const handle = bridge.startTurn({
+        dispatchId: 'd1', prompt: 'fixture', title: 'title', workdir, mode: 'write', ...opts,
+      }, {
+        onSessionReady: (...args) => fixture.ready.push(args),
+        onEvent: (e) => fixture.events.push(e),
+        onDiffs: files => fixture.diffs.push(files),
+        onDiffWarning: warning => fixture.warnings.push(warning),
+        onTextDelta: (text) => fixture.texts.push(text),
+        onPlanUpdate: (steps) => fixture.plans.push(steps),
+        onQuestion: (q) => fixture.questions.push(q),
+        onQuestionResolved: (id) => fixture.resolved.push(id),
+        onDone: (status, text, error) => fixture.done.push({ status, text, error }),
+      });
+      await flush();
+      return handle;
+    },
+  };
+  bridge.ensureServer = async () => {};
+  bridge.warmLocation = async () => {};
+  bridge.getSessionContextUsage = async () => null;
+  bridge.getSessionDiff = async () => [];
+  bridge.isServerAlive = () => true;
+  t.after(() => bridge.shutdown());
+  t.mock.method(globalThis, 'setInterval', (cb, ms) => {
+    assert.equal(ms, 3000);
+    fixture.tick = async () => { cb(); await flush(); };
+    return {};
+  });
+  bridge.apiRequest = async (method, path, body) => {
+    calls.push({ method, path, body });
+    if (path.startsWith('/api/agent?')) return { data: [{ id: 'plan', permissions: agentRules }] };
+    if (path.startsWith('/api/model/default?')) return { data: { providerID: 'local', id: 'default' } };
+    if (path === '/api/session') {
+      if (!fixture.dropPermissions) fixture.session.permissions = body.permissions;
+      return { data: fixture.session };
+    }
+    if (path === root) return { data: fixture.session };
+    if (path === root + '/form' || path === root + '/permission') return { data: [] };
+    if (path === root + '/interrupt') return fixture.interrupt();
+    if (path === root + '/inbox') return { data: fixture.inbox };
+    if (path === root + '/prompt') return { data: { id: 'msg_user', sessionID: sid } };
+    if (path === root + '/command') return fixture.command?.();
+    if (path === root + '/revert/stage') {
+      fixture.session.revert = { messageID: body.messageID, files: [{ file: 'example.ts' }] };
+      return { data: fixture.session.revert };
+    }
+    if (path.startsWith(root + '/message?')) {
+      const params = new URLSearchParams(path.split('?')[1]);
+      const rows = fixture.history.filter(m => m.type === params.get('type'));
+      if (params.get('order') === 'desc') rows.reverse();
+      return { data: rows.slice(0, Number(params.get('limit'))) };
+    }
+    if (path.endsWith('/reply') && fixture.failReply) throw new Error('HTTP 400');
+    if (path.endsWith('/reply') || path.endsWith('/commit') || path.endsWith('/model') || path.endsWith('/agent')) return;
+    throw new Error('Unexpected mock request ' + path);
+  };
+  return fixture;
+}
+
+test('rollback stages the newest user message across pages and confirms exactly that boundary', async t => {
+  const f = setup(t);
+  for (const count of [2, 50, 105]) {
+    f.history = Array.from({ length: count }, (_, i) => ({ id: 'msg_' + (i + 1), type: 'user' }));
+    f.history.push({ type: 'assistant' }, { type: 'compaction' }, { type: 'idle' });
+    const target = 'msg_' + count;
+    const stage = await f.bridge.revertSession(sid, 'stage', undefined, workdir);
+    assert.deepEqual(stage, { messageId: target, files: ['example.ts'] });
+    assert.deepEqual(f.calls.at(-1).body, { messageID: target, files: true });
+    await assert.rejects(f.bridge.revertSession(sid, 'stage', 'msg_1', workdir), /最新一轮/);
+    await assert.rejects(f.bridge.revertSession(sid, 'commit', undefined, workdir), /暂存/);
+    f.session.revert.messageID = 'msg_other';
+    await assert.rejects(f.bridge.revertSession(sid, 'commit', target, workdir), /暂存/);
+    f.session.revert.messageID = target;
+    await f.bridge.revertSession(sid, 'commit', target, workdir);
+    f.history.push({ id: 'msg_new', type: 'user' });
+    await assert.rejects(f.bridge.revertSession(sid, 'commit', target, workdir), /最新一轮/);
+  }
+  assert.equal(f.calls.filter(c => c.path.endsWith('/commit')).length, 3);
+  assert.equal(f.calls.filter(c => c.path.endsWith('/stage')).length, 3);
+  f.session.time.busy = Date.now();
+  await assert.rejects(f.bridge.revertSession(sid, 'stage', undefined, workdir), /运行/);
+});
+
+test('native read-only rules deny writes and preserve existing read restrictions', async t => {
+  const f = setup(t);
+  await f.start({ mode: 'read-only' });
+  assert.deepEqual(f.ready, [[sid], [sid, 'msg_user']]);
+  const { permissions, agent } = f.calls.find(c => c.path === '/api/session').body;
+  assert.equal(agent, 'plan');
+  assert.deepEqual(permissions[0], { action: '*', resource: '*', effect: 'deny' });
+  assert.ok(permissions.some(r => r.action === 'read' && r.resource === '*.env' && r.effect === 'ask'));
+  assert.ok(permissions.some(r => r.action === 'read' && r.effect === 'allow'));
+  assert.ok(!permissions.some(r => ['edit', 'bash', 'shell', 'write', 'task'].includes(r.action)));
+  f.emit('session.execution.succeeded');
+  await flush();
+  await f.start({ mode: 'read-only', agent: 'build' });
+  f.dropPermissions = true;
+  f.session.permissions = undefined;
+  await f.start({ mode: 'read-only' });
+  await f.start({ mode: 'read-only', resumeSessionId: sid });
+  assert.deepEqual(f.done.map(x => x.status), ['completed', 'failed', 'failed', 'failed']);
+  assert.equal(f.calls.filter(c => c.path.endsWith('/prompt')).length, 1);
+});
+
+test('failed or unconfirmed interrupt keeps the listener until an actual terminal event', async t => {
+  const f = setup(t);
+  const turn = await f.start();
+  f.session.time.busy = Date.now();
+  f.interrupt = () => { throw new Error('HTTP 500'); };
+  await assert.rejects(turn.interrupt(), /停止未确认/);
+  f.interrupt = () => ({ interrupted: false });
+  await assert.rejects(turn.interrupt(), /停止未确认/);
+  await f.tick();
+  assert.equal(f.done.length, 0);
+  assert.equal(f.bridge.sessionListeners.size, 1);
+  assert.equal(f.bridge.activeDaemonOps, 1);
+  f.interrupt = () => {
+    f.emit('session.execution.interrupted');
+    return { interrupted: true };
+  };
+  await turn.interrupt();
+  await flush();
+  assert.deepEqual(f.done.map(x => x.status), ['aborted']);
+  assert.equal(f.bridge.sessionListeners.size, 0);
+  assert.equal(f.bridge.activeDaemonOps, 0);
+});
+
+test('polling uses native outcome and never reports an unknown result as success', async t => {
+  const f = setup(t);
+  for (const [key, value, expected] of [
+    ['outcome', 'failed', 'failed'], ['outcome', 'interrupted', 'aborted'], ['outcome', 'succeeded', 'completed'],
+    ['idleOutcome', 'failed', 'failed'], ['idle_outcome', 'interrupted', 'aborted'],
+  ]) {
+    await f.start();
+    f.session[key] = value;
+    f.session.time.idle = Date.now();
+    await f.tick();
+    assert.equal(f.done.at(-1).status, expected);
+    delete f.session[key];
+  }
+  await f.start();
+  f.session.time.idle = Date.now();
+  await f.tick();
+  assert.equal(f.done.length, 5);
+  await f.tick();
+  await f.tick();
+  assert.equal(f.done.at(-1).status, 'failed');
+});
+
+test('final text replaces incomplete deltas per message and ordinal and ignores stale history', async t => {
+  const f = setup(t);
+  f.history = [{ id: 'msg_old', type: 'assistant', time: { created: 10 }, content: [{ type: 'text', text: 'old' }] }];
+  await f.start({ resumeSessionId: sid });
+  const step = { assistantMessageID: 'msg_a', ordinal: 0 };
+  f.emit('session.text.delta', { ...step, assistantMessageID: 'msg_old', delta: 'stale' });
+  f.emit('session.execution.succeeded', {}, { created: 1 });
+  f.emit('session.text.delta', { ...step, delta: 'par' });
+  f.emit('session.text.ended', { ...step, text: 'partial recovered' });
+  f.emit('session.text.delta', { ...step, delta: 'late' });
+  f.emit('session.text.ended', { ...step, ordinal: 1, text: 'second' });
+  f.emit('session.text.delta', { ...step, assistantMessageID: 'msg_b', delta: 'fi' });
+  f.history.push({ id: 'msg_b', type: 'assistant', time: { created: Date.now() }, content: [{ type: 'text', text: 'final answer' }] });
+  f.emit('session.execution.succeeded');
+  await flush();
+  assert.equal(f.done[0].text, 'partial recovered\nsecond\n\nfinal answer');
+  await f.start({ resumeSessionId: sid });
+  f.history.push({ id: 'different_old', type: 'assistant', time: { created: 10 }, content: [{ type: 'text', text: 'stale' }] });
+  f.emit('session.execution.succeeded');
+  await flush();
+  assert.equal(f.done[1].text, '');
+});
+
+test('v2 tools carry names across SSE events, extract todos, outputs and permission IDs', async t => {
+  const f = setup(t);
+  await f.start();
+  const call = { assistantMessageID: 'msg_a', id: 'tool1' };
+  const input = { todos: [{ content: 'A', status: 'completed' }, { content: 'B', status: 'pending' }] };
+  f.emit('session.tool.input.started', { ...call, name: 'todowrite' });
+  f.emit('session.tool.input.ended', { ...call, text: JSON.stringify(input) });
+  f.emit('session.tool.called', { ...call, input });
+  f.emit('session.tool.progress', { ...call, metadata: { output: 'progress' } });
+  assert.equal(f.events.at(-1).output, 'progress');
+  f.emit('session.tool.success', { ...call, content: [{ type: 'text', text: 'written' }] });
+  assert.match(f.events.at(-1).title, /todowrite/);
+  assert.equal(f.events.at(-1).output, 'written');
+  assert.equal(f.plans.length, 1);
+  assert.deepEqual(f.plans[0].map(s => s.status), ['completed', 'pending']);
+  f.emit('permission.asked', { id: 'per_1', action: 'edit', resources: ['a'] });
+  f.emit('permission.replied', { requestID: 'per_1' });
+  assert.deepEqual(f.resolved, ['oc-perm-per_1']);
+  f.emit('session.execution.succeeded');
+  await flush();
+});
+
+test('typed form answers preserve empty, single and multiple selections, including retry', async t => {
+  const f = setup(t);
+  const handle = await f.start();
+  for (const choices of [[], ['A'], ['A', 'B']]) {
+    f.emit('form.created', { form: { id: 'frm_1', fields: [
+      { key: 'features', type: 'multiselect', required: false, options: ['A', 'B'] },
+      { key: 'enabled', type: 'boolean' }, { key: 'count', type: 'integer' },
+      { key: 'ack', type: 'external', url: 'https://example.invalid' },
+    ] } });
+    const q = f.questions.at(-1);
+    assert.equal(q.fields[0].type, 'multiselect');
+    const input = { features: choices, enabled: ['false'], count: ['4'], ack: ['true'] };
+    f.failReply = true;
+    await assert.rejects(handle.answerQuestion(q.questionId, input), /400/);
+    f.failReply = false;
+    assert.equal(await handle.answerQuestion(q.questionId, input), true);
+    assert.deepEqual({ ...f.calls.at(-1).body.answer }, { features: choices, enabled: false, count: 4, ack: true });
+  }
+  f.emit('session.execution.succeeded');
+  await flush();
+});
+
+test('resume refuses missing or stale workdirs before sending, and resets a custom model to project default', async t => {
+  const f = setup(t);
+  f.session.location = { directory: join(workdir, 'removed') };
+  await f.start({ resumeSessionId: sid });
+  assert.equal(f.done[0].status, 'failed');
+  assert.ok(!f.calls.some(c => c.method === 'POST'));
+  f.session.location = { directory: workdir };
+  f.session.model = { providerID: 'other', id: 'old', variant: 'high' };
+  await f.start({ resumeSessionId: sid });
+  assert.deepEqual(f.calls.find(c => c.path.endsWith('/model')).body.model, { providerID: 'local', id: 'default' });
+  assert.ok(f.calls.some(c => c.path.endsWith('/prompt')));
+  f.emit('session.execution.succeeded');
+  await flush();
+});
+
+test('slash commands observe early SSE and keep a live listener through approvals, then release it', async t => {
+  const f = setup(t);
+  f.command = () => f.emit('permission.asked', { id: 'per_1', action: 'edit', resources: ['example.ts'] });
+  const handle = await f.start({ resumeSessionId: sid, slashCommand: { name: '/review', text: 'fixture' } });
+  assert.equal(f.questions.length, 1);
+  assert.equal(f.done.length, 0);
+  assert.equal(f.bridge.sessionListeners.size, 1);
+  assert.equal(f.bridge.activeDaemonOps, 1);
+  assert.ok(!f.calls.some(c => c.path.endsWith('/prompt')));
+  await handle.answerQuestion('oc-perm-per_1', 'reject');
+  f.emit('session.text.ended', { assistantMessageID: 'msg_a', ordinal: 0, text: 'reviewed' });
+  f.emit('session.execution.succeeded');
+  await flush();
+  assert.equal(f.done[0].text, 'reviewed');
+  assert.equal(f.bridge.sessionListeners.size, 0);
+  assert.equal(f.bridge.activeDaemonOps, 0);
+  f.command = undefined;
+  await f.start({ resumeSessionId: sid, slashCommand: { name: 'immediate', text: '' } });
+  f.inbox = [{ id: 'msg_waiting' }];
+  await f.tick();
+  await f.tick();
+  assert.equal(f.done.length, 1);
+  f.inbox = [];
+  await f.tick();
+  await f.tick();
+  assert.equal(f.done.length, 2);
+  assert.match(f.done[1].text, /未产生新的模型轮次/);
+});
+
+test('cancellation during startup cannot interrupt someone else on a resumed native session', async t => {
+  const f = setup(t);
+  const done = [];
+  const handle = f.bridge.startTurn({
+    dispatchId: 'cancel-before-boot', title: 'cancel', prompt: 'test', workdir, resumeSessionId: sid,
+  }, { onDone: status => done.push(status) });
+  await handle.interrupt();
+  await flush();
+  assert.deepEqual(done, ['aborted']);
+  assert.equal(f.calls.length, 0);
+});
+
+test('a prompt response and its inbox event save the rollback ID once, even on early completion', async t => {
+  const f = setup(t);
+  const api = f.bridge.apiRequest;
+  f.bridge.apiRequest = async (method, path, body) => {
+    if (path.endsWith('/prompt')) {
+      await flush();
+      f.emit('session.inbox.enqueued', { item: { type: 'user' }, inboxID: 'msg_user' });
+      f.emit('session.execution.succeeded');
+    }
+    return api(method, path, body);
+  };
+  await f.start();
+  await flush();
+  assert.deepEqual(f.ready, [[sid], [sid, 'msg_user']]);
+  assert.deepEqual(f.done.map(x => x.status), ['completed']);
+  assert.equal(f.bridge.activeDaemonOps, 0);
+});
+
+test('Git edits send a rescan signal without fetching a native Diff, including completion', async t => {
+  const f = setup(t);
+  let reads = 0;
+  f.bridge.getSessionDiff = async () => { reads++; return []; };
+  await f.start({ gitReview: true });
+  f.emit('session.tool.success', { id: 'tool', name: 'edit' });
+  f.emit('session.tool.success', { id: 'bash', name: 'bash' });
+  f.emit('session.execution.succeeded');
+  await flush();
+  assert.equal(reads, 0);
+  assert.deepEqual(f.diffs, [[], []]);
+  assert.equal(f.done.length, 1);
+});
+
+test('non-Git edit bursts allow one in-flight Diff and a final authoritative refresh', async t => {
+  const f = setup(t);
+  let release;
+  let reads = 0;
+  f.bridge.getSessionDiff = async () => {
+    if (++reads === 1) return new Promise(resolve => { release = resolve; });
+    return [{ path: 'fresh', truncated: true }];
+  };
+  await f.start();
+  for (let i = 0; i < 16; i++) f.emit('session.tool.success', { id: 'tool-' + i, name: 'apply_patch' });
+  assert.equal(reads, 1);
+  f.emit('session.execution.succeeded');
+  await flush();
+  assert.equal(reads, 1);
+  assert.equal(f.done.length, 0);
+  release([{ path: 'outdated' }]);
+  await flush();
+  assert.equal(reads, 2);
+  assert.deepEqual(f.diffs, [[{ path: 'fresh', truncated: true }]]);
+  assert.match(f.warnings[0], /不完整/);
+  assert.equal(f.done.length, 1);
+});
+
+test('dirty native snapshots are refreshed once, failure warns without erasing earlier results', async t => {
+  const f = setup(t);
+  let release;
+  let reads = 0;
+  f.bridge.getSessionDiff = async () => {
+    if (++reads === 1) return new Promise(resolve => { release = resolve; });
+    if (reads === 2) return [];
+    return null;
+  };
+  await f.start();
+  for (let i = 0; i < 4; i++) f.emit('session.tool.success', { id: 'tool-' + i, name: 'write' });
+  release([{ path: 'old' }]);
+  await flush();
+  assert.equal(reads, 2);
+  assert.deepEqual(f.diffs, [[{ path: 'old' }], []]);
+  f.emit('session.execution.succeeded');
+  await flush();
+  assert.equal(reads, 3);
+  assert.equal(f.diffs.length, 2);
+  assert.match(f.warnings.at(-1), /无法取得/);
+  assert.equal(f.done.length, 1);
+});

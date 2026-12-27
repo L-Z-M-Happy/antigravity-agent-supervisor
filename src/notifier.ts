@@ -3,7 +3,7 @@
  * Wakes the originating Antigravity conversation ONLY when a Codex or OpenCode
  * task completes, fails, aborts, or requires user approval/input — zero polling tokens!
  */
-import { execFile } from 'node:child_process';
+import { ProcessManager } from './process-manager.js';
 import dgram from 'node:dgram';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -12,6 +12,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { SupervisorStore } from './store.js';
 
 const store = new SupervisorStore();
+const processes = new ProcessManager('notifier');
 const idleSince = new Map<string, number>();
 let busy = false;
 let pendingWakeup = false;
@@ -55,30 +56,26 @@ function isConversationIdle(conversationId: string): boolean {
   }
 }
 
-function sendViaAgentApi(conversationId: string, content: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    execFile(
-      resolveAgentApiBin(),
-      ['send-message', conversationId, content],
-      { timeout: 60_000, maxBuffer: 4 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        if (err) {
-          reject(new Error(`agentapi failed: ${err.message}${stderr ? ` (${stderr.trim()})` : ''}`));
-          return;
-        }
-        try {
-          const parsed = JSON.parse(stdout) as { response?: { sendMessage?: { recipientId?: string } } };
-          if (parsed?.response?.sendMessage?.recipientId === conversationId) {
-            resolve();
-            return;
-          }
-        } catch {
-          // Some agentapi builds return empty/plain success output with exit code 0
-        }
-        resolve();
-      },
-    );
-  });
+async function sendViaAgentApi(conversationId: string, content: string): Promise<void> {
+  const { stdout } = await processes.execFile(
+    resolveAgentApiBin(),
+    ['send-message', conversationId, content],
+    { timeout: 60_000, maxBuffer: 4 * 1024 * 1024 },
+    'notify',
+  );
+  const trimmed = stdout.trim();
+  if (!trimmed.startsWith('{')) return;
+  let parsed: { response?: { sendMessage?: { recipientId?: string } }; error?: unknown };
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    // Legacy clients may return plain text on successful delivery.
+    return;
+  }
+  if (parsed?.error) throw new Error('agentapi reported an error');
+  if (parsed?.response?.sendMessage && parsed.response.sendMessage.recipientId !== conversationId) {
+    throw new Error('agentapi recipientId mismatch');
+  }
 }
 
 async function processQueue(): Promise<void> {
@@ -100,63 +97,89 @@ async function processQueue(): Promise<void> {
       if (idleSince.size > 200) {
         for (const key of Array.from(idleSince.keys()).slice(0, idleSince.size - 100)) idleSince.delete(key);
       }
-      const pending = store.listPendingNotifications(20);
-      for (const item of pending) {
-        if (shuttingDown) break;
-        // Re-check question state before waking: answered/expired approvals must never notify.
-        if (item.id.startsWith('q:')) {
-          const qid = item.id.slice(2);
-          if (!store.isQuestionOpen(qid)) {
+      // Keyset-paginate through ALL pending notifications by (created_ms, id) so status mutations mid-scan
+      // never skip rows and >200 backed-off/busy rows can never starve ready notifications behind them.
+      let cursor: { createdMs: number; id: string } | undefined = undefined;
+      const pageSize = 100;
+      let deliveredThisTick = 0;
+      const maxDeliveriesPerTick = 20;
+      while (!shuttingDown && deliveredThisTick < maxDeliveriesPerTick) {
+        const pending = store.listPendingNotifications(pageSize, cursor);
+        if (pending.length === 0) break;
+        const last = pending[pending.length - 1];
+        cursor = { createdMs: last.createdMs, id: last.id };
+        for (const item of pending) {
+          if (shuttingDown || deliveredThisTick >= maxDeliveriesPerTick) break;
+          // Never notify Antigravity about aborted/stopped tasks (including already-queued notifications).
+          if (item.kind === 'aborted' || store.getDispatchStatus(item.dispatchId) === 'aborted') {
             store.cancelNotification(item.id);
             idleSince.delete(item.conversationId);
             continue;
           }
-        }
-        const now = Date.now();
-        // Exponential backoff on repeated failures (min 10s after first error, capped at 90s)
-        const backoffMs = item.retryCount > 0 ? Math.min(90_000, 10_000 * item.retryCount) : 90_000;
-        if (item.attemptedMs && now - item.attemptedMs < backoffMs) {
-          needsQuickRetry = true;
-          continue;
-        }
-        if (!isConversationIdle(item.conversationId)) {
-          idleSince.delete(item.conversationId);
-          needsQuickRetry = true;
-          continue;
-        }
-        const firstIdle = idleSince.get(item.conversationId);
-        if (!firstIdle) {
-          idleSince.set(item.conversationId, now);
-          needsQuickRetry = true;
-          continue;
-        }
-        if (now - firstIdle < 600) {
-          needsQuickRetry = true;
-          continue;
-        }
+          // Re-check question state before waking: answered/expired approvals must never notify.
+          if (item.id.startsWith('q:')) {
+            const qid = item.id.slice(2);
+            if (!store.isQuestionOpen(qid)) {
+              store.cancelNotification(item.id);
+              idleSince.delete(item.conversationId);
+              continue;
+            }
+          }
+          const now = Date.now();
+          // Exponential backoff on repeated failures (min 10s after first error, capped at 90s)
+          const backoffMs = item.retryCount > 0 ? Math.min(90_000, 10_000 * item.retryCount) : 90_000;
+          if (item.attemptedMs && now - item.attemptedMs < backoffMs) {
+            needsQuickRetry = true;
+            continue;
+          }
+          if (!isConversationIdle(item.conversationId)) {
+            idleSince.delete(item.conversationId);
+            needsQuickRetry = true;
+            continue;
+          }
+          const firstIdle = idleSince.get(item.conversationId);
+          if (!firstIdle) {
+            idleSince.set(item.conversationId, now);
+            needsQuickRetry = true;
+            continue;
+          }
+          if (now - firstIdle < 600) {
+            needsQuickRetry = true;
+            continue;
+          }
 
-        // Atomically claim the row so overlapping notifier instances can never double-deliver
-        if (!store.claimNotification(item.id, item.attemptedMs)) {
-          continue;
+          // Atomically claim the row so overlapping notifier instances can never double-deliver
+          if (!store.claimNotification(item.id, item.attemptedMs)) {
+            continue;
+          }
+          if (
+            item.kind === 'aborted' ||
+            store.getDispatchStatus(item.dispatchId) === 'aborted' ||
+            (item.id.startsWith('q:') && !store.isQuestionOpen(item.id.slice(2)))
+          ) {
+            store.cancelNotification(item.id);
+            idleSince.delete(item.conversationId);
+            continue;
+          }
+          try {
+            await sendViaAgentApi(item.conversationId, item.message);
+            store.markNotificationDelivered(item.id);
+            idleSince.delete(item.conversationId);
+            deliveredThisTick += 1;
+          } catch (err) {
+            // A host reload is not a delivery failure. Keep the pending claim's
+            // backoff window intact in case the recipient already got the message.
+            if (shuttingDown) break;
+            const errMsg = err instanceof Error ? err.message : String(err);
+            const exhausted = store.markNotificationRetryFailed(item.id, errMsg, 10);
+            console.error(
+              `[agent-supervisor-notifier] delivery ${exhausted ? 'permanently failed' : 'failed'} for ${item.id} (retry ${item.retryCount + 1}/10):`,
+              errMsg,
+            );
+            if (!exhausted) needsQuickRetry = true;
+          }
         }
-        if (item.id.startsWith('q:') && !store.isQuestionOpen(item.id.slice(2))) {
-          store.cancelNotification(item.id);
-          idleSince.delete(item.conversationId);
-          continue;
-        }
-        try {
-          await sendViaAgentApi(item.conversationId, item.message);
-          store.markNotificationDelivered(item.id);
-          idleSince.delete(item.conversationId);
-        } catch (err) {
-          const errMsg = err instanceof Error ? err.message : String(err);
-          const exhausted = store.markNotificationRetryFailed(item.id, errMsg, 10);
-          console.error(
-            `[agent-supervisor-notifier] delivery ${exhausted ? 'permanently failed' : 'failed'} for ${item.id} (retry ${item.retryCount + 1}/10):`,
-            errMsg,
-          );
-          if (!exhausted) needsQuickRetry = true;
-        }
+        if (pending.length < pageSize) break;
       }
     } catch (err) {
       if (!shuttingDown) {
@@ -193,6 +216,7 @@ sock.on('error', (err) => {
 });
 
 sock.bind(0, '127.0.0.1', () => {
+  if (shuttingDown) return;
   listenReady = true;
   const addr = sock.address();
   store.registerNotifierListener(addr.port, process.pid);
@@ -204,7 +228,7 @@ const fallbackInterval = setInterval(() => {
   void processQueue();
 }, 8000);
 
-function shutdown(): void {
+async function shutdown(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(fallbackInterval);
@@ -222,20 +246,26 @@ function shutdown(): void {
   } catch {
     // ignore
   }
-  const finishExit = () => {
+  // Give an already-running send a short chance to acknowledge. If it hangs,
+  // stop its private process group and observe close before releasing SQLite.
+  const deadline = setTimeout(() => {
+    processes.killChildrenSync();
     store.close();
-    process.exit(0);
-  };
-  if (activeQueuePromise) {
-    const grace = setTimeout(finishExit, 5000);
-    void activeQueuePromise.finally(() => {
-      clearTimeout(grace);
-      finishExit();
-    });
-  } else {
-    finishExit();
+    process.exit(1);
+  }, 5000);
+  deadline.unref();
+  const pending = activeQueuePromise;
+  if (pending && processes.list().length > 0) {
+    let grace: NodeJS.Timeout | undefined;
+    await Promise.race([pending, new Promise<void>(resolve => { grace = setTimeout(resolve, 1000); })]);
+    clearTimeout(grace);
   }
+  await processes.shutdownAndWait(1000);
+  await pending;
+  clearTimeout(deadline);
+  store.close();
+  process.exit(0);
 }
 
-process.once('SIGINT', shutdown);
-process.once('SIGTERM', shutdown);
+process.on('SIGINT', () => void shutdown());
+process.on('SIGTERM', () => void shutdown());

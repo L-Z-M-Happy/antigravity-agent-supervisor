@@ -7,8 +7,8 @@
 <br/>
 
 <p>
-  <a href="https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases/tag/v1.0.0">
-    <img src="https://img.shields.io/badge/release-v1.0.0-4285F4?style=for-the-badge&labelColor=111116" alt="Release v1.0.0" />
+  <a href="#快速安装">
+    <img src="https://img.shields.io/badge/version-v1.1.0-4285F4?style=for-the-badge&labelColor=111116" alt="Version v1.1.0" />
   </a>
   <img src="https://img.shields.io/badge/Codex-app--server-34A853?style=for-the-badge&labelColor=111116" alt="Codex app-server" />
   <img src="https://img.shields.io/badge/OpenCode-v2%20SSE-FBBC04?style=for-the-badge&labelColor=111116" alt="OpenCode v2 SSE" />
@@ -34,7 +34,7 @@
 
 > [!NOTE]
 > **原生协议直连，零侵入本机配置**
-> 插件直接调用本机已安装的 `codex` 与 `opencode` 原生接口，**不会改动你原有的配置文件、插件、技能或登录态**；面板里也严格只展示和管理**当前 Antigravity 对话 + 当前工作目录**下发起的会话，绝不混入或误删你在终端或其他应用里的记录。
+> 插件直接调用本机已安装的 `codex` 与 `opencode` 原生接口，**不会改动你原有的配置文件、插件、技能或登录态**。日常面板仅显示**当前 Antigravity 对话和工作目录**下的派单。只有在「会话管理」中主动勾选「查看所有派单对话」，才会加载跨对话的派单摘要。
 
 <br/>
 
@@ -86,7 +86,7 @@
   <tr>
     <td width="50%" valign="top">
       <h3>上下文压缩、额度与原生能力</h3>
-      <p>实时显示当前会话上下文 Token 占用与缓存命中率，支持一键压缩（运行中自动排队，压缩时显示圆形旋转进度环并真实跟踪 Codex / OpenCode 的完成或失败）与会话分叉；面板内直接查看 Codex 5h/7d 额度、OpenCode 7 天分模型/工具统计，并可带参执行 OpenCode 原生 Agent 与斜杠命令。</p>
+      <p>实时显示当前会话上下文 Token 占用与缓存命中率，支持一键压缩（Codex 运行中自动排队，压缩时显示圆形旋转进度环并真实跟踪 Codex / OpenCode 的完成或失败）与会话分叉；面板内直接查看 Codex 5h/7d 额度、OpenCode 7 天分模型/工具统计，并可带参执行 OpenCode 原生 Agent 与斜杠命令。</p>
     </td>
     <td width="50%" valign="top">
       <h3>零轮询完成通知与精准清理</h3>
@@ -97,15 +97,50 @@
 
 <p align="center"><img src="./assets/divider.svg" alt="" width="100%" /></p>
 
+### 会话隔离与清理
+
+在目标反重力对话中打开监管器或派单。即便多个对话共用一个项目，侧栏、搜索、轮次、审批和任务计数也只显示当前对话的记录。未收到对话 ID 时，面板会等待绑定，避免凭最近活跃时间选错对话。
+
+1. 点击右上角垃圾桶打开「会话管理」。默认只管理当前对话和目录。
+2. 勾选「查看所有派单对话」，按反重力对话分组查看所有目录中的 Codex 和 OpenCode 派单。关闭弹窗或切换对话后自动恢复当前范围。
+3. 点击「清除所有派单对话」并再次确认。全局清理默认只清除插件记录和附件副本，保留 Worktree 文件。若还想同步删除本插件创建的原生会话，需单独勾选。运行中任务及其关联记录会保留。反重力聊天本身不会被删除。
+
+删除记录后将无法从该记录合回 Worktree，请先处理需要合回的修改。若预览后派单范围发生变化，刷新列表并重新确认。
+
+### 资源监控与自动回收
+
+点击顶部的「资源监控」按钮，查看当前监管器实例、通知器、Codex 和 OpenCode 进程的 PID、内存、状态及空闲倒计时。面板只在打开且可见时采样，间隔约 1.2 秒。Linux 优先展示分摊共享页后的 PSS，不支持时使用 RSS 或标记部分用量不可用。统计范围不包含浏览器窗口、其他独立监管器实例或用户从终端启动的服务。
+
+| 全局模式 | 仅探测后空闲退出 | 执行任务后空闲退出 | 用量统计 |
+| --- | ---: | ---: | --- |
+| 节能 | 5 秒 | 15 秒 | 手动刷新 |
+| **均衡（默认）** | **15 秒** | **60 秒** | 按需刷新 |
+| 性能 | 60 秒 | 300 秒 | 活动期间定期刷新 |
+
+- 上表的空闲期限作用于 OpenCode。原生服务只在需要时启动，统计优先复用已经运行的服务。Codex 每轮结束回收对应进程。调整模式会保存到监管器的 SQLite 设置，其他实例在后续请求中读取。若配置了 AGENT_SUPERVISOR_OPENCODE_INSPECT_IDLE_MS 或 AGENT_SUPERVISOR_OPENCODE_IDLE_MS，面板以实际生效的毫秒参数为准。
+- 「释放空闲进程」只释放当前实例空闲的 OpenCode 服务。运行、等待审批、压缩及处理请求时不允许强制回收。关闭资源弹窗或隐藏面板不取消任务。
+- 退出监管器时停止新请求、回收本实例管理的进程、同步任务状态。中断未确认时继续占用写目录。若提示退出异常，请先核对 PID 与实际工作目录，再安排写任务。
+- 最近活动记录按 260 条和约 2 MiB 两个上限保留，完成回复与 Diff 独立保存。无变化时增量查询从 160 ms 逐步放慢到 640 ms，收到变化后恢复。
+
 ### 侧边栏附件
 
-把文件拖到输入框、粘贴截图，或点击回形针选取文件。消息可以只包含附件，不限制文件数量与总大小（附件按顺序编码并逐个写入本机副本，避免同时占用多份内存）。PNG、JPEG、GIF、WebP 以原生图片发送给 Codex 和 OpenCode。OpenCode 也接收原生 PDF 附件，其余文件通过执行器可读取的本机路径提供。删除监管器会话时会清理该会话上传的文件副本。
+把文件拖到输入框、粘贴截图，或点击回形针选取文件。消息可以只包含附件，每次最多 20 个文件，每个最多 20 MiB，合计最多 40 MiB。PNG、JPEG、GIF、WebP 以原生图片发送给 Codex 和 OpenCode。OpenCode 也接收原生 PDF 附件，其余文件通过执行器可读取的本机路径提供。总量超过 512 KiB 的附件按块上传，暂存文件限定在原对话和目录，提交后清理，未完成上传超时回收。当前窗口跨对话草稿附件合计上限为 80 MiB。删除监管器会话时会清理该会话上传的文件副本。
 
 ### Codex 会话权限
 
 在 Codex 模式下，底部控制栏提供独立的 **权限** 按钮（也可在审批弹窗或「原生能力」页快速打开）。支持一键切换 **工作区自动（免审批）**、**完全访问（无沙盒 · 免审批）**、**工作区安全（按需审批）**、**只读保护** 或 **跟随 CLI 默认**，并可单独调整沙盒范围与审批策略（`never` / `on-request` / `untrusted`）。新任务与多轮续聊立即生效，且可保存为全局默认，不改动本机 `~/.codex/config.toml`。
 
-底部输入框不再保留重复的「智能 / 新建 / 只读」模式按钮：只读分析直接使用 Codex 的「只读保护」权限或 OpenCode 的 Agent 选择器（如 `plan` / `explore`）完成，输入框始终按当前会话自动执行首次派单、运行中插队与完成后续聊。
+底部模式可切换续聊、新会话和只读审查。只读任务优先于写权限设置，Codex 使用只读沙盒并拒绝提权，OpenCode 限制到只读工具。原生服务不能确认所需权限或目录时，插件会停止派单并提示原因。旧版 OpenCode 会话缺少只读规则时，请新建只读会话。
+
+派单到工作区外时，确认卡显示目标目录、完整任务及附件名。默认只授权本次。仅勾选「在当前对话中记住此目录及其子目录」后才会保存授权。选择只读保护不能改变已经运行的写任务，请先停止或等待该轮结束。
+
+### 验收变更
+
+- Git 项目使用独立临时索引记录派单前后差异，完成后保存本轮快照。可切换到当前工作区查看后续编辑。子目录只显示授权范围内的路径。若有外部程序同时改动文件，快照不能判断具体修改人。
+- 超出补丁预览限制时显示警告和文件清单，Git 读取失败时提示人工核对。非 Git 目录依赖执行器报告。计划进度保留执行器最后一次上报的状态。
+- 工作树合回按隔离以来的累计改动处理。新增文件与已跟踪变更一起预检，冲突时保留工作树。删除历史不会删除工作树。工作树清理后，若原生会话仍指向旧目录，请在正确目录新建会话。
+- OpenCode 仅允许从最新轮次暂存回滚。在侧栏核对目标消息及文件后再确认提交。停止请求未获确认时保持监管，请等待或重试。
+- 新提交的表单回答不再写入答复摘要。升级不会追溯清除旧版已保存的回答。
 
 ## 快速安装
 
@@ -134,16 +169,16 @@ bash install.sh</code></pre>
 > **安装后启用两项开关即可体验完整能力**
 > 1. 在 Antigravity 插件管理中确认已启用 **Agent监管器**（安装路径 `~/.gemini/config/plugins/agent-supervisor`）。
 > 2. 在 Sidecar 管理中启用 **Agent监管器完成通知**，开启零轮询任务完成/审批自动回报。
-> 3. 在侧边栏打开 **Agent监管器**，或直接对 Antigravity 说「用 Codex / OpenCode 帮我实现……」。
+> 3. 在目标反重力对话中打开监管器或派单。升级后重载插件，关闭旧面板并重新打开。鼠标悬停右上角刷新按钮，确认显示「已连接服务 v1.1.0」。如果提示版本不匹配，请在插件管理中停用后重新启用监管器，并重启完成通知 Sidecar。
 
 <p align="center"><img src="./assets/divider.svg" alt="" width="100%" /></p>
 
 ## MCP 工具
 
-共注册 **20 个 MCP 工具**（9 个供模型与面板共用 + 11 个供侧边栏前端调用）：
+共注册 **24 个 MCP 工具**，其中 8 个供模型与面板共用，16 个仅供面板调用。
 
 <details open>
-<summary><strong>查看常用 MCP 工具清单（9 个）</strong></summary>
+<summary><strong>查看常用 MCP 工具清单（8 个）</strong></summary>
 
 <br/>
 
@@ -152,14 +187,13 @@ bash install.sh</code></pre>
 | `open_supervisor` | 打开/刷新侧边栏面板，或发起新的 Codex / OpenCode 任务 |
 | `continue_task` | 在已完成任务的同一原生会话与目录中继续追问或换模型重试 |
 | `steer_task` | 向运行中任务实时插队纠偏（OpenCode 支持 `steer` / `queue`） |
-| `reply_question` | 将你的审批决定或表单回答实时回传给执行器（严禁代审批） |
-| `cancel_task` | 立即中止运行中或待确认的任务 |
+| `cancel_task` | 请求停止运行中的任务或撤销待确认任务，等待执行器确认 |
 | `get_task_status` | 按需查询任务状态、计划进度、上下文用量与分页回复 |
-| `get_task_diff` | 获取任务或工作区的完整统一 Diff（含新增文件与中文路径） |
+| `get_task_diff` | 查看本轮任务快照或当前工作区的 Git 差异，超限时提供预览提示 |
 | `set_executor` | 切换当前对话默认执行器（`codex` / `opencode` / `ask`） |
 | `list_models` | 读取本机 Codex / OpenCode 全部可用模型、思考档位、能力与额度 |
 
-<sub>面板内部专用工具（对模型隐藏，强制校验当前对话与目录范围）：<code>poll_state</code> · <code>stream_task</code> · <code>save_settings</code> · <code>confirm_pending</code> · <code>compact_context</code> · <code>fork_session</code> · <code>run_opencode_action</code> · <code>delete_task</code> · <code>apply_worktree</code> · <code>clear_sessions</code> · <code>get_session_history</code></sub>
+<sub>面板内部专用工具（对模型隐藏）包括 <code>ui_handshake</code> · <code>resource_monitor</code> · <code>stage_attachment</code> · <code>reply_question</code> · <code>list_dispatch_conversations</code> · <code>poll_state</code> · <code>stream_task</code> · <code>save_settings</code> · <code>confirm_pending</code> · <code>compact_context</code> · <code>fork_session</code> · <code>run_opencode_action</code> · <code>delete_task</code> · <code>apply_worktree</code> · <code>clear_sessions</code> · <code>get_session_history</code></sub>
 
 </details>
 
@@ -171,7 +205,10 @@ bash install.sh</code></pre>
 npm install
 npm run typecheck
 npm run build
+npm test
 ```
+
+回归测试使用临时工作目录和隔离数据。面板测试需要 Chrome 或 Chromium，可设置 `CHROME_BIN` 指向可执行文件。
 
 构建自动输出 `dist/server.mjs`、`dist/notifier.mjs` 与自包含单文件面板 `ui/app.html`。
 

@@ -2,21 +2,70 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import type { DiffFile, TaskMode, WorkspaceKind, WorkspaceMode } from './types.js';
-
-const MAX_DIFF_FILES = 60;
-const MAX_PATCH_CHARS_PER_FILE = 28_000;
-const MAX_TOTAL_DIFF_CHARS = 220_000;
-const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+import { gitEnvironment, inspectGitDiff, startGitReview } from './git-review.js';
 
 function hasParentTraversal(relPath: string): boolean {
   return relPath.split(/[\\/]/).includes('..');
 }
 
+function isGitMetadataPath(relPath: string): boolean {
+  const norm = relPath.replace(/\\/g, '/');
+  return norm === '.git' || norm.startsWith('.git/');
+}
+
+function resolveRealOrAbs(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+/**
+ * Walk every intermediate path component from rootDir to target relPath and reject any symlink
+ * or realpath escape outside rootDir, preventing symlink directory traversal during worktree apply.
+ */
+function assertNoSymlinkParentEscape(rootDir: string, relPath: string, allowLeafSymlink = true): string | null {
+  if (!relPath || path.isAbsolute(relPath) || hasParentTraversal(relPath)) {
+    return `非法相对路径：${relPath}`;
+  }
+  const realRoot = resolveRealOrAbs(rootDir);
+  const segments = relPath.split(/[\\/]+/).filter(Boolean);
+  let cur = realRoot;
+  for (let i = 0; i < segments.length; i++) {
+    const isLeaf = i === segments.length - 1;
+    cur = path.join(cur, segments[i]);
+    try {
+      const st = fs.lstatSync(cur);
+      if (st.isSymbolicLink() && (!isLeaf || !allowLeafSymlink)) {
+        return `检测到符号链接目录穿越风险（${segments.slice(0, i + 1).join('/')}），已中止应用。`;
+      }
+      if (!isLeaf && !st.isDirectory()) {
+        return `路径组件冲突（${segments.slice(0, i + 1).join('/')} 不是目录），已中止应用。`;
+      }
+      if (!isLeaf) {
+        const realCur = fs.realpathSync(cur);
+        const relCheck = path.relative(realRoot, realCur);
+        if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+          return `路径解析越出仓库根目录（${relPath}），已中止应用。`;
+        }
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') break;
+      return `检查目标路径失败（${relPath}），已中止应用。`;
+    }
+  }
+  return null;
+}
+
+const applyingMainRepos = new Set<string>();
+
 function runGit(cwd: string, args: string[], input?: Buffer | string): { ok: boolean; stdout: string; stderr: string } {
   const res = spawnSync('git', ['-C', cwd, ...args], {
     input,
+    env: gitEnvironment(),
     encoding: 'utf8',
     maxBuffer: 16 * 1024 * 1024,
     windowsHide: true,
@@ -42,8 +91,8 @@ export function getHeadCommit(cwd: string): string {
 }
 
 export function pathsOverlap(a: string, b: string): boolean {
-  const pa = path.resolve(a);
-  const pb = path.resolve(b);
+  const pa = resolveRealOrAbs(a);
+  const pb = resolveRealOrAbs(b);
   if (pa === pb) return true;
   const relAB = path.relative(pa, pb);
   const relBA = path.relative(pb, pa);
@@ -152,63 +201,77 @@ export function planWorkspace(opts: {
   // capture ONLY the executor's own edits (never re-applying main's pre-existing dirty state!).
   let effectiveBaseCommit = headCommit;
   if (!hasConflict) {
+    const scope = relSubdir ? ['--', ':(literal)' + relSubdir.split(path.sep).join('/')] : [];
+    const failSeed = (reason: string): never => {
+      removeWorktreeIfManaged(opts.dataDir, wtPath, sourceCwd);
+      throw new Error('复制工作区基线失败，派单未启动。' + reason.slice(0, 240));
+    };
     let seededAny = false;
     const patchRes = spawnSync(
       'git',
-      ['-C', gitRoot, '-c', 'core.quotepath=false', 'diff', '--no-color', '--binary', '--src-prefix=a/', '--dst-prefix=b/', headCommit],
-      { maxBuffer: 24 * 1024 * 1024, windowsHide: true },
+      ['-C', gitRoot, '-c', 'core.quotepath=false', 'diff', '--no-color', '--binary', '--src-prefix=a/', '--dst-prefix=b/', '--no-ext-diff', '--no-textconv', headCommit, ...scope],
+      { env: gitEnvironment(), maxBuffer: 24 * 1024 * 1024, windowsHide: true },
     );
-    if (patchRes.status === 0 && patchRes.stdout && patchRes.stdout.length > 0) {
+    if (patchRes.status !== 0) failSeed(patchRes.stderr?.toString() || 'Git 补丁超出限制');
+    if (patchRes.stdout && patchRes.stdout.length > 0) {
       const appliedSeed = spawnSync('git', ['-C', wtPath, 'apply', '--whitespace=nowarn', '-'], {
-        input: patchRes.stdout,
+        env: gitEnvironment(), input: patchRes.stdout,
         maxBuffer: 16 * 1024 * 1024,
         windowsHide: true,
       });
-      if (appliedSeed.status === 0) seededAny = true;
+      if (appliedSeed.status !== 0) failSeed(appliedSeed.stderr?.toString() || '补丁应用失败');
+      seededAny = true;
     }
     // Copy untracked (non-ignored) files
-    const untracked = runGit(gitRoot, ['ls-files', '--others', '--exclude-standard', '-z']);
+    const untracked = runGit(gitRoot, ['ls-files', '--others', '--exclude-standard', '-z', ...scope]);
+    if (!untracked.ok) failSeed(untracked.stderr);
     if (untracked.ok && untracked.stdout) {
       for (const rel of untracked.stdout.split('\0')) {
-        if (!rel || hasParentTraversal(rel) || rel.startsWith('.git')) continue;
+        if (!rel || hasParentTraversal(rel) || isGitMetadataPath(rel)) continue;
         const src = path.join(gitRoot, rel);
         const dst = path.join(wtPath, rel);
+        const unsafe = assertNoSymlinkParentEscape(wtPath, rel) || assertNoSymlinkParentEscape(gitRoot, rel);
+        if (unsafe) failSeed(unsafe);
         try {
           const st = fs.lstatSync(src);
           if (st.isSymbolicLink()) {
             fs.mkdirSync(path.dirname(dst), { recursive: true });
             fs.symlinkSync(fs.readlinkSync(src), dst);
             seededAny = true;
-          } else if (st.isFile() && st.size <= 10 * 1024 * 1024) {
+          } else if (st.isFile()) {
+            if (st.size > 10 * 1024 * 1024) throw new Error('未跟踪文件超过 10 MiB，请先提交或排除 ' + rel);
             fs.mkdirSync(path.dirname(dst), { recursive: true });
-            fs.copyFileSync(src, dst);
+            fs.copyFileSync(src, dst, fs.constants.COPYFILE_EXCL);
             seededAny = true;
           }
-        } catch {
-          // ignore individual copy failures
+        } catch (error) {
+          failSeed(String(error));
         }
       }
     }
     if (seededAny) {
       const addAll = runGit(wtPath, ['add', '-A']);
-      if (addAll.ok) {
-        const seedCommit = runGit(wtPath, [
-          '-c', 'user.name=Agent Supervisor',
-          '-c', 'user.email=supervisor@local',
-          'commit', '--no-verify', '-q', '-m', 'supervisor-worktree-seed',
-        ]);
-        if (seedCommit.ok) {
-          const seedSha = getHeadCommit(wtPath);
-          if (seedSha) effectiveBaseCommit = seedSha;
-        }
-      }
+      if (!addAll.ok) failSeed(addAll.stderr);
+      const seedCommit = runGit(wtPath, [
+        '-c', 'user.name=Agent Supervisor',
+        '-c', 'user.email=supervisor@local',
+        '-c', 'commit.gpgsign=false',
+        'commit', '--no-verify', '-q', '-m', 'supervisor-worktree-seed',
+      ]);
+      if (!seedCommit.ok) failSeed(seedCommit.stderr);
+      effectiveBaseCommit = getHeadCommit(wtPath);
+      if (!effectiveBaseCommit) failSeed('读取基线失败');
     }
   }
 
   const finalWorkdir = relSubdir && relSubdir !== '.' ? path.join(wtPath, relSubdir) : wtPath;
+  if (!fs.existsSync(finalWorkdir) || resolveRealOrAbs(finalWorkdir) !== resolveRealOrAbs(wtPath) + (relSubdir ? path.sep + relSubdir : '')) {
+    removeWorktreeIfManaged(opts.dataDir, wtPath, sourceCwd);
+    throw new Error('隔离工作树缺少对应子目录，已拒绝扩大工作范围。');
+  }
   return {
     sourceCwd,
-    workdir: fs.existsSync(finalWorkdir) ? finalWorkdir : wtPath,
+    workdir: finalWorkdir,
     workspaceKind: 'worktree',
     baseCommit: effectiveBaseCommit,
   };
@@ -223,16 +286,9 @@ export function removeWorktreeIfManaged(dataDir: string, workdir: string, source
   const rel = path.relative(wtRoot, resolved);
   const topDir = path.join(wtRoot, rel.split(path.sep)[0]);
   if (!fs.existsSync(topDir)) return false;
-  if (gitRoot) {
-    runGit(gitRoot, ['worktree', 'remove', '--force', topDir]);
-  }
-  try {
-    fs.rmSync(topDir, { recursive: true, force: true });
-  } catch {
-    // fall through to existence check
-  }
-  // Report success only when the managed worktree directory is actually gone.
-  return !fs.existsSync(topDir);
+  if (!gitRoot || !/^wt-[a-f0-9]{14}$/.test(path.basename(topDir)) || fs.lstatSync(topDir).isSymbolicLink()) return false;
+  const removed = runGit(gitRoot, ['worktree', 'remove', '--force', topDir]);
+  return removed.ok && !fs.existsSync(topDir);
 }
 
 export function applyWorktreeToMain(opts: {
@@ -254,145 +310,64 @@ export function applyWorktreeToMain(opts: {
   if (!mainGitRoot || !wtGitRoot) {
     return { ok: false, appliedFiles: [], message: '无法定位主仓库或 Worktree 的 Git 根目录。' };
   }
-
-  const ref = opts.baseCommit?.trim() || getHeadCommit(wtGitRoot);
-  const diffArgs = ['-c', 'core.quotepath=false', 'diff', '--no-color', '--binary', '--src-prefix=a/', '--dst-prefix=b/'];
-  if (ref) diffArgs.push(ref);
-  const patchRes = spawnSync('git', ['-C', wtGitRoot, ...diffArgs], {
-    maxBuffer: 32 * 1024 * 1024,
-    windowsHide: true,
-  });
-  if (patchRes.status !== 0) {
-    return { ok: false, appliedFiles: [], message: `生成 Worktree 补丁失败：${patchRes.stderr?.toString('utf8') || ''}` };
+  const subdir = path.relative(mainGitRoot, opts.sourceCwd);
+  const wtSubdir = path.relative(wtGitRoot, opts.workdir);
+  const commonDir = (root: string) => runGit(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']).stdout.trim();
+  const mainCommon = commonDir(mainGitRoot);
+  if (!mainCommon || mainCommon !== commonDir(wtGitRoot) || subdir !== wtSubdir ||
+      path.dirname(wtGitRoot) !== resolveRealOrAbs(wtRoot) || !/^wt-[a-f0-9]{14}$/.test(path.basename(wtGitRoot))) {
+    return { ok: false, appliedFiles: [], message: '工作树与原始仓库或子目录不匹配，已拒绝合回。' };
   }
-  const patchBuf = patchRes.stdout || Buffer.alloc(0);
-
-  // Collect untracked new files inside worktree
-  const untrackedRes = runGit(wtGitRoot, ['ls-files', '--others', '--exclude-standard', '-z']);
-  const untrackedFiles =
-    untrackedRes.ok && untrackedRes.stdout
-      ? untrackedRes.stdout.split('\0').filter((rel) => rel && !hasParentTraversal(rel) && !rel.startsWith('.git'))
-      : [];
-
-  if (patchBuf.length === 0 && untrackedFiles.length === 0) {
-    return { ok: true, appliedFiles: [], message: 'Worktree 中没有需要应用回主工作区的变更。' };
-  }
-
-  // Dry-run conflict check before modifying main working tree!
-  if (patchBuf.length > 0) {
-    const check = spawnSync('git', ['-C', mainGitRoot, 'apply', '--check', '--whitespace=nowarn', '-'], {
-      input: patchBuf,
-      maxBuffer: 16 * 1024 * 1024,
-      windowsHide: true,
-    });
-    if (check.status !== 0) {
-      const detail = (check.stderr?.toString('utf8') || '').trim().slice(0, 600);
-      return {
-        ok: false,
-        appliedFiles: [],
-        message: `主工作区存在补丁冲突，已中止应用（主目录未被改动）：\n${detail || 'git apply --check failed'}`,
-      };
+  if (subdir) {
+    const tracked = runGit(wtGitRoot, ['diff', '--no-renames', '--name-only', '-z', opts.baseCommit || 'HEAD']);
+    const untracked = runGit(wtGitRoot, ['ls-files', '--others', '--exclude-standard', '-z']);
+    const paths = (tracked.stdout + untracked.stdout).split('\0').filter(Boolean);
+    if (!tracked.ok || !untracked.ok || paths.some(f => !f.startsWith(subdir.split(path.sep).join('/') + '/'))) {
+      return { ok: false, appliedFiles: [], message: '变更涉及授权子目录之外的路径，或范围无法验证。已保留工作树。' };
     }
   }
+  const realMainRoot = resolveRealOrAbs(mainGitRoot);
+  if (applyingMainRepos.has(realMainRoot)) {
+    return { ok: false, appliedFiles: [], message: '该主仓库正在执行另一次 Worktree 合回，请稍后重试。' };
+  }
+  applyingMainRepos.add(realMainRoot);
+  try {
+    return applyWorktreeToMainLocked(mainGitRoot, wtGitRoot, subdir, opts.baseCommit);
+  } finally {
+    applyingMainRepos.delete(realMainRoot);
+  }
+}
 
-  // Pre-validate all untracked files (size, type, conflict) BEFORE applying anything so cleanup never loses files
-  for (const rel of untrackedFiles) {
-    const src = path.join(wtGitRoot, rel);
-    const dst = path.join(mainGitRoot, rel);
-    let srcSt: fs.Stats;
-    try {
-      srcSt = fs.lstatSync(src);
-    } catch {
-      return { ok: false, appliedFiles: [], message: `无法读取 Worktree 新文件 ${rel}，已中止应用。` };
+function applyWorktreeToMainLocked(
+  mainGitRoot: string, wtGitRoot: string, subdir: string, baseCommit?: string,
+): { ok: boolean; appliedFiles: string[]; message: string } {
+  const fail = (message: string) => ({ ok: false, appliedFiles: [], message: message + ' 已保留隔离工作树。' });
+  if (!baseCommit || !/^[0-9a-f]{40,64}$/.test(baseCommit)) return fail('缺少有效的工作树创建基线。');
+  // Include new files in the same checked binary patch. Never apply a tracked
+  // patch first and subsequently try to copy new files one by one.
+  const review = startGitReview(wtGitRoot, { commit: baseCommit });
+  try {
+    const { files, data } = review.patch();
+    const prefix = subdir ? subdir.split(path.sep).join('/') + '/' : '';
+    for (const file of files) {
+      if (!file.startsWith(prefix) || isGitMetadataPath(file)) return fail('变更超出授权范围。');
+      const unsafe = assertNoSymlinkParentEscape(mainGitRoot, file) || assertNoSymlinkParentEscape(wtGitRoot, file);
+      if (unsafe) return fail(unsafe);
     }
-    if (srcSt.isFile() && srcSt.size > 20 * 1024 * 1024) {
-      return { ok: false, appliedFiles: [], message: `Worktree 新文件 ${rel} 超过 20 MB，已中止自动应用以防丢失。` };
-    }
-    if (!srcSt.isFile() && !srcSt.isSymbolicLink()) {
-      return { ok: false, appliedFiles: [], message: `Worktree 中存在非普通文件对象 ${rel}，请手动检查后再清理。` };
-    }
-    let dstSt: fs.Stats | null = null;
-    try {
-      dstSt = fs.lstatSync(dst);
-    } catch {
-      dstSt = null;
-    }
-    if (dstSt) {
-      try {
-        if (srcSt.isSymbolicLink() && dstSt.isSymbolicLink()) {
-          if (fs.readlinkSync(src) !== fs.readlinkSync(dst)) {
-            return { ok: false, appliedFiles: [], message: `符号链接冲突：主工作区已存在不同指向的 ${rel}，已中止应用。` };
-          }
-        } else if (srcSt.isFile() && dstSt.isFile()) {
-          if (!fs.readFileSync(src).equals(fs.readFileSync(dst))) {
-            return {
-              ok: false,
-              appliedFiles: [],
-              message: `新文件冲突：主工作区已存在不同内容的 ${rel}，已中止应用以防覆盖。`,
-            };
-          }
-        } else {
-          return { ok: false, appliedFiles: [], message: `路径类型冲突：主工作区已存在 ${rel}，已中止应用。` };
-        }
-      } catch {
-        return { ok: false, appliedFiles: [], message: `检查目标文件 ${rel} 失败，已中止应用。` };
+    if (!files.length) return { ok: true, appliedFiles: [], message: '工作树没有需要合回的变更。' };
+    for (const check of [true, false]) {
+      const result = runGit(mainGitRoot, ['apply', ...(check ? ['--check'] : []), '--whitespace=nowarn', '-'], data);
+      if (!result.ok) {
+        const action = check ? '补丁预检失败，主目录未被改动。' : '补丁应用失败，请核对主目录。';
+        return fail(action + result.stderr.trim().slice(0, 600));
       }
     }
+    return { ok: true, appliedFiles: files, message: '已将 ' + files.length + ' 个文件的变更应用回主工作区。' };
+  } catch (error) {
+    return fail('工作树合回失败。' + String(error).slice(0, 400));
+  } finally {
+    review.close();
   }
-
-  const appliedFiles = new Set<string>();
-  if (patchBuf.length > 0) {
-    const apply = spawnSync('git', ['-C', mainGitRoot, 'apply', '--whitespace=nowarn', '-'], {
-      input: patchBuf,
-      maxBuffer: 16 * 1024 * 1024,
-      windowsHide: true,
-    });
-    if (apply.status !== 0) {
-      return {
-        ok: false,
-        appliedFiles: [],
-        message: `应用补丁失败：${(apply.stderr?.toString('utf8') || '').trim().slice(0, 500)}`,
-      };
-    }
-    const statRes = runGit(wtGitRoot, ['-c', 'core.quotepath=false', 'diff', '--name-only', '-z', ...(ref ? [ref] : [])]);
-    if (statRes.ok) {
-      for (const f of statRes.stdout.split('\0').filter(Boolean)) appliedFiles.add(f);
-    }
-  }
-
-  for (const rel of untrackedFiles) {
-    const src = path.join(wtGitRoot, rel);
-    const dst = path.join(mainGitRoot, rel);
-    try {
-      const st = fs.lstatSync(src);
-      fs.mkdirSync(path.dirname(dst), { recursive: true });
-      if (st.isSymbolicLink()) {
-        try {
-          fs.rmSync(dst, { force: true });
-        } catch {
-          // ignore
-        }
-        fs.symlinkSync(fs.readlinkSync(src), dst);
-        appliedFiles.add(rel);
-      } else if (st.isFile()) {
-        fs.copyFileSync(src, dst);
-        appliedFiles.add(rel);
-      }
-    } catch (err) {
-      return {
-        ok: false,
-        appliedFiles: Array.from(appliedFiles),
-        message: `复制新文件 ${rel} 回主工作区失败（Worktree 已保留未删除）：${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-  }
-
-  const list = Array.from(appliedFiles);
-  return {
-    ok: true,
-    appliedFiles: list,
-    message: `已成功将 ${list.length} 个文件的 Worktree 改动应用回主工作区（${mainGitRoot}）。`,
-  };
 }
 
 export function countPatchStats(patch: string): { additions: number; deletions: number } {
@@ -416,167 +391,8 @@ export function countPatchStats(patch: string): { additions: number; deletions: 
   return { additions, deletions };
 }
 
-function unquoteGitPath(raw: string): string {
-  const s = raw.trim();
-  if (s.startsWith('"') && s.endsWith('"')) {
-    try {
-      return JSON.parse(s) as string;
-    } catch {
-      return s.slice(1, -1);
-    }
-  }
-  return s;
-}
-
-function extractDiffPaths(lines: string[]): { oldPath: string; newPath: string } {
-  let oldPath = '';
-  let newPath = '';
-  for (const line of lines.slice(1, 20)) {
-    if (line.startsWith('@@ ')) break;
-    if (line.startsWith('rename from ')) oldPath = unquoteGitPath(line.slice('rename from '.length));
-    else if (line.startsWith('rename to ')) newPath = unquoteGitPath(line.slice('rename to '.length));
-    else if (line.startsWith('--- a/')) oldPath = unquoteGitPath(line.slice('--- a/'.length));
-    else if (line.startsWith('--- "a/')) oldPath = unquoteGitPath('"' + line.slice('--- "a/'.length));
-    else if (line.startsWith('+++ b/')) newPath = unquoteGitPath(line.slice('+++ b/'.length));
-    else if (line.startsWith('+++ "b/')) newPath = unquoteGitPath('"' + line.slice('+++ "b/'.length));
-  }
-  if (!oldPath && !newPath) {
-    const header = lines[0] || '';
-    const m = header.match(/^diff --git (?:"?a\/(.+?)"?) (?:"?b\/(.+?)"?)$/);
-    if (m) {
-      oldPath = m[1] || '';
-      newPath = m[2] || oldPath;
-    }
-  }
-  return { oldPath, newPath: newPath || oldPath };
-}
-
-function splitUnifiedDiffByFile(rawDiff: string): DiffFile[] {
-  const files: DiffFile[] = [];
-  if (!rawDiff.trim()) return files;
-  const chunks = rawDiff.split(/^diff --git /m).filter(Boolean);
-  let totalChars = 0;
-
-  for (const chunk of chunks) {
-    if (files.length >= MAX_DIFF_FILES || totalChars >= MAX_TOTAL_DIFF_CHARS) break;
-    const fullChunk = 'diff --git ' + chunk;
-    const lines = fullChunk.split('\n');
-    const { oldPath, newPath } = extractDiffPaths(lines);
-
-    let kind: DiffFile['kind'] = 'modified';
-    if (fullChunk.includes('\nnew file mode ') || fullChunk.includes('\n--- /dev/null\n')) {
-      kind = 'added';
-    } else if (fullChunk.includes('\ndeleted file mode ') || fullChunk.includes('\n+++ /dev/null\n')) {
-      kind = 'deleted';
-    } else if (fullChunk.includes('\nrename from ') || (oldPath && newPath && oldPath !== newPath)) {
-      kind = 'renamed';
-    }
-
-    const stats = countPatchStats(fullChunk);
-    let patch = fullChunk;
-    let truncated = false;
-    if (patch.length > MAX_PATCH_CHARS_PER_FILE) {
-      patch = patch.slice(0, MAX_PATCH_CHARS_PER_FILE) + '\n... [diff truncated]';
-      truncated = true;
-    }
-    totalChars += patch.length;
-    files.push({
-      path: newPath || oldPath,
-      oldPath: kind === 'renamed' ? oldPath : undefined,
-      kind,
-      additions: stats.additions,
-      deletions: stats.deletions,
-      patch,
-      truncated,
-      source: 'git',
-    });
-  }
-  return files;
-}
-
 export function collectGitDiff(dir: string, baseCommit?: string): DiffFile[] {
-  if (!dir || !fs.existsSync(dir)) return [];
-  const gitRoot = findGitRoot(dir);
-  if (!gitRoot) return [];
-
-  const ref = baseCommit?.trim() || getHeadCommit(gitRoot) || EMPTY_TREE_SHA;
-  const diffArgs = [
-    '-c',
-    'core.quotepath=false',
-    'diff',
-    '--no-color',
-    '--unified=3',
-    '--find-renames',
-    '--src-prefix=a/',
-    '--dst-prefix=b/',
-    ref,
-  ];
-  const tracked = runGit(gitRoot, diffArgs);
-  const files = tracked.ok ? splitUnifiedDiffByFile(tracked.stdout) : [];
-  const seen = new Set(files.map((f) => f.path));
-
-  // Also include newly created untracked files so reviewers see brand-new files!
-  const untracked = runGit(gitRoot, ['ls-files', '--others', '--exclude-standard', '-z']);
-  let totalChars = files.reduce((acc, f) => acc + f.patch.length, 0);
-  if (untracked.ok && untracked.stdout) {
-    for (const rel of untracked.stdout.split('\0')) {
-      if (!rel || seen.has(rel)) continue;
-      if (files.length >= MAX_DIFF_FILES || totalChars >= MAX_TOTAL_DIFF_CHARS) break;
-      const fullPath = path.join(gitRoot, rel);
-      try {
-        const st = fs.lstatSync(fullPath);
-        if (!st.isFile()) continue;
-        if (st.size > 256 * 1024) {
-          files.push({
-            path: rel,
-            kind: 'added',
-            additions: 0,
-            deletions: 0,
-            patch: `--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,1 @@\n+[新文件过大 (${Math.round(st.size / 1024)} KB)，已省略正文预览]`,
-            truncated: true,
-            source: 'git',
-          });
-          continue;
-        }
-        const buf = fs.readFileSync(fullPath);
-        // Quick binary check
-        if (buf.subarray(0, 4096).includes(0)) {
-          files.push({
-            path: rel,
-            kind: 'added',
-            additions: 0,
-            deletions: 0,
-            patch: `Binary file ${rel} added (${st.size} bytes)`,
-            source: 'git',
-          });
-          continue;
-        }
-        const text = buf.toString('utf8');
-        const contentLines = text.split('\n');
-        const header = `diff --git a/${rel} b/${rel}\nnew file mode 100644\n--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${contentLines.length} @@\n`;
-        let body = contentLines.map((l) => '+' + l).join('\n');
-        let truncated = false;
-        if (header.length + body.length > MAX_PATCH_CHARS_PER_FILE) {
-          body = body.slice(0, MAX_PATCH_CHARS_PER_FILE - header.length) + '\n... [diff truncated]';
-          truncated = true;
-        }
-        const patch = header + body;
-        totalChars += patch.length;
-        files.push({
-          path: rel,
-          kind: 'added',
-          additions: contentLines.length,
-          deletions: 0,
-          patch,
-          truncated,
-          source: 'git',
-        });
-      } catch {
-        // ignore unreadable files
-      }
-    }
-  }
-  return files;
+  return inspectGitDiff(dir, baseCommit).files;
 }
 
 export function mergeDiffLists(nativeDiffs: DiffFile[], gitDiffs: DiffFile[]): DiffFile[] {
@@ -605,28 +421,89 @@ export function detectGitBranch(cwd: string): string {
   return res.ok ? res.stdout.trim() : '';
 }
 
-export function resolveExecutable(name: string, envOverride?: string, extraPaths: string[] = []): string | null {
-  if (envOverride && fs.existsSync(envOverride)) return envOverride;
+function isExecutableSync(filePath: string): boolean {
   try {
-    const cmd = process.platform === 'win32' ? 'where' : 'which';
-    const out = execFileSync(cmd, [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-    const first = out.split(/\r?\n/)[0]?.trim();
-    if (first && fs.existsSync(first)) return first;
+    fs.accessSync(filePath, process.platform === 'win32' ? fs.constants.F_OK : fs.constants.X_OK);
+    return fs.statSync(filePath).isFile();
   } catch {
-    // fallback to common paths
+    return false;
+  }
+}
+
+async function isExecutableAsync(filePath: string): Promise<boolean> {
+  try {
+    await fs.promises.access(filePath, process.platform === 'win32' ? fs.constants.F_OK : fs.constants.X_OK);
+    const st = await fs.promises.stat(filePath);
+    return st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+function buildExecutableCandidates(name: string, extraPaths: string[] = []): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (p: string) => {
+    if (!p || seen.has(p)) return;
+    seen.add(p);
+    out.push(p);
+  };
+  const pathEnv = process.env.PATH || '';
+  const sep = process.platform === 'win32' ? ';' : ':';
+  for (const dir of pathEnv.split(sep)) {
+    const trimmed = dir.trim();
+    if (!trimmed) continue;
+    add(path.join(trimmed, name));
+    if (process.platform === 'win32' && !/\.(exe|cmd|bat)$/i.test(name)) {
+      add(path.join(trimmed, `${name}.exe`));
+      add(path.join(trimmed, `${name}.cmd`));
+    }
   }
   const home = os.homedir();
-  const candidates = [
-    ...extraPaths,
-    path.join(home, '.bun', 'bin', name),
-    path.join(home, '.opencode', 'bin', name),
-    path.join(home, '.local', 'bin', name),
-    path.join(home, '.npm-global', 'bin', name),
-    `/usr/local/bin/${name}`,
-    `/usr/bin/${name}`,
-  ];
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
+  for (const p of extraPaths) add(p);
+  add(path.join(home, '.bun', 'bin', name));
+  add(path.join(home, '.opencode', 'bin', name));
+  add(path.join(home, '.local', 'bin', name));
+  add(path.join(home, '.npm-global', 'bin', name));
+  add(`/usr/local/bin/${name}`);
+  add(`/usr/bin/${name}`);
+  return out;
+}
+
+export function resolveExecutable(name: string, envOverride?: string, extraPaths: string[] = []): string | null {
+  if (envOverride && isExecutableSync(envOverride)) return envOverride;
+  for (const c of buildExecutableCandidates(name, extraPaths)) {
+    if (isExecutableSync(c)) return c;
+  }
+  if (process.platform === 'win32') {
+    try {
+      const out = execFileSync('where', [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      const first = out.split(/\r?\n/)[0]?.trim();
+      if (first && fs.existsSync(first)) return first;
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+export async function resolveExecutableAsync(
+  name: string,
+  envOverride?: string,
+  extraPaths: string[] = [],
+): Promise<string | null> {
+  if (envOverride && (await isExecutableAsync(envOverride))) return envOverride;
+  for (const c of buildExecutableCandidates(name, extraPaths)) {
+    if (await isExecutableAsync(c)) return c;
+  }
+  if (process.platform === 'win32') {
+    return new Promise((resolve) => {
+      execFile('where', [name], { encoding: 'utf8', timeout: 3000, windowsHide: true }, (err, stdout) => {
+        if (err || !stdout) return resolve(null);
+        const first = stdout.split(/\r?\n/)[0]?.trim();
+        resolve(first && fs.existsSync(first) ? first : null);
+      });
+    });
   }
   return null;
 }

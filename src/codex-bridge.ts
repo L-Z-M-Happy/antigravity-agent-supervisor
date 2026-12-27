@@ -1,10 +1,12 @@
+import { version as PLUGIN_VERSION } from '../package.json';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { execFile, execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { ProcessManager } from './process-manager.js';
 import { DatabaseSync } from 'node:sqlite';
-import { countPatchStats, resolveExecutable } from './workspace.js';
+import { countPatchStats, resolveExecutable, resolveExecutableAsync } from './workspace.js';
 import { appendFileReferences, type StoredAttachment } from './attachments.js';
 import {
   extractPlanUpdateFromText,
@@ -24,6 +26,7 @@ import type {
   PlanStep,
   QuestionField,
   QuotaWindow,
+  ResourceMode,
   TaskMode,
   TimelineEvent,
   TokenUsage,
@@ -68,6 +71,7 @@ export interface CodexTurnOptions {
   sandbox?: CodexSandbox;
   approval?: CodexApproval;
   resumeSessionId?: string;
+  gitReview?: boolean;
 }
 
 interface PendingRpc {
@@ -88,39 +92,12 @@ function codexHomeDir(): string {
   return process.env.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex');
 }
 
-function terminateChildProcess(child: ChildProcessWithoutNullStreams, graceMs = 300, termMs = 1500): void {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  let settled = false;
-  let termTimer: NodeJS.Timeout | null = null;
-  let killTimer: NodeJS.Timeout | null = null;
-  const cleanup = () => {
-    settled = true;
-    if (termTimer) clearTimeout(termTimer);
-    if (killTimer) clearTimeout(killTimer);
-    termTimer = null;
-    killTimer = null;
-  };
-  child.once('exit', cleanup);
-  termTimer = setTimeout(() => {
-    termTimer = null;
-    if (settled || child.exitCode !== null || child.signalCode !== null) return;
-    try {
-      child.kill('SIGTERM');
-    } catch {
-      // ignore
-    }
-    killTimer = setTimeout(() => {
-      killTimer = null;
-      if (settled || child.exitCode !== null || child.signalCode !== null) return;
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // ignore
-      }
-    }, termMs);
-    killTimer.unref?.();
-  }, graceMs);
-  termTimer.unref?.();
+// V8 slices may keep the entire JSON-RPC frame reachable. Copy only clipped
+// strings, using UTF-16 so a clipped surrogate pair is preserved across deltas.
+function clipText(text: string, limit: number, tail = false): string {
+  if (text.length <= limit) return text;
+  const part = tail ? text.slice(-limit) : text.slice(0, limit);
+  return Buffer.from(part, 'utf16le').toString('utf16le');
 }
 
 let modelsCacheCtx: { path: string; mtimeMs: number; size: number; map: Map<string, number> } | null = null;
@@ -195,19 +172,20 @@ function effectiveConfigSetting(config: Record<string, unknown>, key: string): s
   return typeof val === 'string' && val.trim() ? val.trim() : null;
 }
 
-function resolveSandboxPolicy(mode: TaskMode, requested: CodexSandbox): { sandbox?: string; approvalPolicy?: string } {
-  if (mode === 'read-only') {
-    return { sandbox: 'read-only' };
+function resolveSandboxPolicy(opts: CodexTurnOptions) {
+  // Read-only is an upper bound, including when resuming a writable thread.
+  if (opts.mode === 'read-only' || opts.sandbox === 'read-only') {
+    return { sandbox: 'read-only', approvalPolicy: 'never' };
   }
-  if (requested === 'read-only') return { sandbox: 'read-only' };
-  if (requested === 'workspace-write') return { sandbox: 'workspace-write' };
-  if (requested === 'danger-full-access') return { sandbox: 'danger-full-access', approvalPolicy: 'never' };
-  // inherit: omit sandbox so Codex respects the user's native ~/.codex/config.toml
-  return {};
+  const sandbox = opts.sandbox === 'inherit' ? undefined : opts.sandbox;
+  const approvalPolicy = opts.approval && opts.approval !== 'inherit'
+    ? opts.approval
+    : sandbox === 'danger-full-access' ? 'never' : undefined;
+  return { sandbox, approvalPolicy };
 }
 
 type CodexPendingQuestion =
-  | { rpcId: number | string; kind: 'approval'; fieldIds: string[]; approvalFormat: 'v2' | 'legacy' }
+  | { rpcId: number | string; kind: 'approval'; fieldIds: string[]; approvalFormat: 'v2' | 'legacy'; fileItemId?: string }
   | {
       rpcId: number | string;
       kind: 'permission';
@@ -272,7 +250,8 @@ function describePermissionRequest(permissions: Record<string, unknown>): string
     if (read.length) lines.push(`- 读取路径：${read.join(', ')}`);
     if (write.length) lines.push(`- 写入路径：${write.join(', ')}`);
     const entries = Array.isArray(fs.entries) ? (fs.entries as Array<Record<string, unknown>>) : [];
-    for (const entry of entries.slice(0, 12)) {
+    if (fs.globScanMaxDepth != null) lines.push(`- 通配符扫描深度：${String(fs.globScanMaxDepth)}`);
+    for (const entry of entries) {
       const pathObj = (entry.path && typeof entry.path === 'object' ? entry.path : {}) as Record<string, unknown>;
       const pathDesc =
         pathObj.type === 'path'
@@ -283,7 +262,21 @@ function describePermissionRequest(permissions: Record<string, unknown>): string
       lines.push(`- ${String(entry.access || 'access')}：${pathDesc}`);
     }
   }
-  return lines.join('\n') || '- 请求额外沙盒权限';
+  return lines.join('\n') || JSON.stringify(permissions);
+}
+
+function describeFileApproval(changes: unknown[], grantRoot: unknown): string[] {
+  const lines: string[] = [];
+  for (const change of changes) {
+    if (!change || typeof change !== 'object') continue;
+    const { path, kind } = change as { path?: string; kind?: { type?: string; move_path?: string } };
+    if (!path) continue;
+    const action = kind?.move_path ? '移动' : kind?.type === 'add' ? '新增' : kind?.type === 'delete' ? '删除' : '修改';
+    lines.push(`- ${action} ${path}${kind?.move_path ? ' → ' + kind.move_path : ''}`);
+  }
+  if (!lines.length) lines.push('Codex 未提供具体文件列表，请核对授权范围。');
+  if (grantRoot) lines.push(`授权目录（本会话剩余时间内可写）：${String(grantRoot)}`);
+  return lines;
 }
 
 function parseElicitationSchema(rawSchema: unknown): {
@@ -340,6 +333,9 @@ function parseElicitationSchema(rawSchema: unknown): {
       prompt: typeof s.description === 'string' ? s.description : '',
       options: opts,
       allowFreeText: true,
+      type,
+      required: required.includes(key),
+      isSecret: s.isSecret === true || s.writeOnly === true || s.format === 'password' || type === 'password',
     });
   }
   if (fields.length === 0) {
@@ -374,83 +370,46 @@ function coerceElicitationValue(fieldType: string | undefined, raw: unknown): un
   return typeof raw === 'string' ? raw : String(raw);
 }
 
-const codexBridgeInstances = new Set<CodexBridge>();
-let codexExitHookInstalled = false;
+type CliInfo = { path: string | null; version: string | null };
 
 export class CodexBridge {
+  readonly processes = new ProcessManager('codex');
+  private resourceMode: ResourceMode = 'balanced';
+  private cliProbe: Promise<CliInfo> | null = null;
+  private inspectDirectory = '';
   private cachedInspect: CodexInspectResult | null = null;
   private inspectInFlight: Promise<CodexInspectResult> | null = null;
   private cachedQuota: CodexQuota | null = null;
   private quotaInFlight: Promise<void> | null = null;
   private quotaLastAttemptMs = 0;
+  private quotaRefreshRequested = false;
   private quotaCwd = '';
   private lastAccountInfo: { planType?: string | null; accountType?: string | null; email?: string | null } = {};
   private cacheDir = '';
-  private appServerChildren = new Set<ChildProcessWithoutNullStreams>();
   private cliPathCache: { path: string | null; version: string | null; checkedMs: number } | null = null;
+  private onCacheUpdated: (() => void) | null = null;
+  private deferredBgTimer: NodeJS.Timeout | null = null;
 
   constructor(cacheDir = '') {
     this.cacheDir = cacheDir;
-    this.hydrateCache();
-    codexBridgeInstances.add(this);
-    if (!codexExitHookInstalled) {
-      codexExitHookInstalled = true;
-      process.once('exit', () => {
-        for (const bridge of codexBridgeInstances) bridge.killChildrenSync();
-      });
-    }
   }
 
-  shutdown(): void {
-    for (const child of [...this.appServerChildren]) {
-      if (child.exitCode === null && child.signalCode === null) {
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          // ignore
-        }
-      }
-    }
+  setResourceMode(mode: ResourceMode): void {
+    if (this.resourceMode === mode) return;
+    this.resourceMode = mode;
+    if (mode === 'eco') this.quotaRefreshRequested = false;
+    this.clearDeferredBg();
   }
 
-  killChildrenSync(): void {
-    for (const child of [...this.appServerChildren]) {
-      if (child.exitCode === null && child.signalCode === null) {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-      }
-    }
-    this.appServerChildren.clear();
+  setOnCacheUpdated(fn: (() => void) | null): void {
+    this.onCacheUpdated = fn;
   }
 
   async shutdownAndWait(timeoutMs = 1000): Promise<void> {
-    const live = [...this.appServerChildren].filter((c) => c.exitCode === null && c.signalCode === null);
-    this.shutdown();
-    if (live.length === 0) return;
-    await new Promise<void>((resolve) => {
-      let remaining = live.length;
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve();
-      };
-      const timer = setTimeout(() => {
-        this.killChildrenSync();
-        finish();
-      }, timeoutMs);
-      timer.unref?.();
-      for (const child of live) {
-        child.once('exit', () => {
-          remaining -= 1;
-          if (remaining <= 0) finish();
-        });
-      }
-    });
+    this.clearDeferredBg();
+    this.onCacheUpdated = null;
+    this.inspectGen++;
+    await this.processes.shutdownAndWait(timeoutMs);
   }
 
   private cacheFile(): string {
@@ -463,6 +422,7 @@ export class CodexBridge {
     try {
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as CodexInspectResult;
       if (!parsed || typeof parsed !== 'object' || !parsed.status || !Array.isArray(parsed.models)) return;
+      if (!('directory' in parsed) || parsed.directory !== this.inspectDirectory) return;
       if (typeof parsed.fetchedAtMs !== 'number') parsed.fetchedAtMs = 0;
       this.cachedInspect = parsed;
       this.cachedQuota = parsed.quota || null;
@@ -477,96 +437,83 @@ export class CodexBridge {
     try {
       fs.mkdirSync(this.cacheDir, { recursive: true });
       const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(this.cachedInspect), 'utf8');
+      fs.writeFileSync(tmp, JSON.stringify({ ...this.cachedInspect, directory: this.inspectDirectory }), { mode: 0o600 });
       fs.renameSync(tmp, file);
     } catch {
       // cache is best-effort only
     }
   }
 
-  detectCli(force = false): { path: string | null; version: string | null } {
+  // Synchronous turn startup only needs the path. All probes run asynchronously
+  // through the same manager so closing the MCP also closes a pending --version.
+  detectCli(force = false): CliInfo {
+    if (this.processes.closing) return { path: null, version: null };
     if (!force && this.cliPathCache && Date.now() - this.cliPathCache.checkedMs < 30_000) {
       return { path: this.cliPathCache.path, version: this.cliPathCache.version };
     }
-    const cliPath = resolveExecutable('codex', process.env.AGENT_SUPERVISOR_CODEX_PATH);
-    let version: string | null = null;
-    if (cliPath) {
-      try {
-        version = execFileSync(cliPath, ['--version'], {
-          encoding: 'utf8',
-          timeout: 4000,
-          stdio: ['ignore', 'pipe', 'ignore'],
-          windowsHide: true,
-        })
-          .trim()
-          .split(/\r?\n/)[0];
-      } catch {
-        version = null;
-      }
-    }
-    this.cliPathCache = { path: cliPath, version, checkedMs: Date.now() };
-    return { path: cliPath, version };
+    const path = resolveExecutable('codex', process.env.AGENT_SUPERVISOR_CODEX_PATH);
+    return { path, version: null };
   }
 
-  /** Non-blocking CLI version probe for startup/snapshot hot paths. */
-  async detectCliAsync(force = false): Promise<{ path: string | null; version: string | null }> {
-    const now = Date.now();
+  async detectCliAsync(force = false): Promise<CliInfo> {
+    if (this.processes.closing) return { path: null, version: null };
+    if (this.cliProbe) return this.cliProbe;
     const cached = this.cliPathCache;
-    if (!force && cached && now - cached.checkedMs < 30_000 && (cached.version || !cached.path)) {
+    if (!force && cached && Date.now() - cached.checkedMs < 30_000) {
       return { path: cached.path, version: cached.version };
     }
-    const cliPath = resolveExecutable('codex', process.env.AGENT_SUPERVISOR_CODEX_PATH);
-    if (!cliPath) {
-      this.cliPathCache = { path: null, version: null, checkedMs: now };
-      return { path: null, version: null };
+    const job = (async () => {
+      const cliPath = await resolveExecutableAsync('codex', process.env.AGENT_SUPERVISOR_CODEX_PATH);
+      if (this.processes.closing) return { path: null, version: null };
+      let version = cached && cached.path === cliPath && !force ? cached.version : null;
+      if (cliPath && !version) {
+        try {
+          const { stdout } = await this.processes.execFile(
+            cliPath, ['--version'], { timeout: 4000, maxBuffer: 16 * 1024 }, 'version',
+          );
+          version = stdout.trim().split(/\r?\n/)[0] || null;
+        } catch {
+          // A missing version does not prevent a turn using a valid CLI path.
+        }
+      }
+      if (this.processes.closing) return { path: null, version: null };
+      this.cliPathCache = { path: cliPath, version, checkedMs: Date.now() };
+      return { path: cliPath, version };
+    })();
+    this.cliProbe = job;
+    try {
+      return await job;
+    } finally {
+      if (this.cliProbe === job) this.cliProbe = null;
     }
-    let version = cached && cached.path === cliPath && !force ? cached.version : null;
-    if (!version) {
-      version = await new Promise<string | null>((resolve) => {
-        execFile(
-          cliPath,
-          ['--version'],
-          { encoding: 'utf8', timeout: 4000, windowsHide: true },
-          (err, stdout) => {
-            if (err || !stdout) return resolve(null);
-            resolve(stdout.trim().split(/\r?\n/)[0] || null);
-          },
-        );
-      });
-    }
-    this.cliPathCache = { path: cliPath, version, checkedMs: Date.now() };
-    return { path: cliPath, version };
   }
 
-  private spawnAppServer(cliPath: string, cwd: string): ChildProcessWithoutNullStreams {
+  private spawnAppServer(
+    cliPath: string, cwd: string, kind: 'turn' | 'inspect' | 'quota' | 'compact',
+  ): ChildProcessWithoutNullStreams {
     const safeCwd = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
-    const child = spawn(cliPath, ['app-server', '--listen', 'stdio://'], {
-      cwd: safeCwd,
-      env: { ...process.env },
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-    this.appServerChildren.add(child);
-    child.once('exit', () => this.appServerChildren.delete(child));
-    return child;
+    return this.processes.spawn(cliPath, ['app-server', '--listen', 'stdio://'], {
+      cwd: safeCwd, windowsHide: true,
+    }, kind);
   }
 
   private async withRpcSession<T>(
     cwd: string,
     fn: (call: (method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<unknown>) => Promise<T>,
     experimentalApi = false,
+    kind: 'inspect' | 'quota' | 'turn' = 'inspect',
   ): Promise<T> {
-    const { path: cliPath } = this.detectCli();
+    const { path: cliPath } = await this.detectCliAsync();
     if (!cliPath) throw new Error('未检测到本机 Codex CLI，请先安装并登录 Codex。');
 
-    const child = this.spawnAppServer(cliPath, cwd);
+    const child = this.spawnAppServer(cliPath, cwd, kind);
     const pending = new Map<number, PendingRpc>();
     let seq = 0;
     let closed = false;
 
-    // Drain stderr & guard against spawn/EPIPE uncaught errors
+    // Drain stderr; ProcessManager owns the stdin EPIPE guard.
+    child.stderr.on('error', () => {});
     child.stderr.resume();
-    child.stdin.on('error', () => {});
     const rejectAllPending = (msg: string) => {
       closed = true;
       for (const [, p] of pending) {
@@ -578,6 +525,7 @@ export class CodexBridge {
     child.on('error', (err) => rejectAllPending(`Codex app-server 启动失败: ${err.message}`));
 
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on('error', err => rejectAllPending(err.message));
     rl.on('line', (line) => {
       if (!line.trim()) return;
       try {
@@ -600,7 +548,7 @@ export class CodexBridge {
       }
     });
 
-    child.on('exit', () => {
+    child.on('close', () => {
       rejectAllPending('Codex app-server 连接已关闭');
     });
 
@@ -618,7 +566,7 @@ export class CodexBridge {
 
     const call = (method: string, params: Record<string, unknown> = {}, timeoutMs = 12_000): Promise<unknown> =>
       new Promise((resolve, reject) => {
-        if (closed || !child.stdin.writable) return reject(new Error('Codex app-server 已退出'));
+        if (closed || this.processes.closing || !child.stdin.writable) return reject(new Error('Codex app-server 已退出'));
         const id = ++seq;
         const timer = setTimeout(() => {
           pending.delete(id);
@@ -634,7 +582,7 @@ export class CodexBridge {
 
     try {
       await call('initialize', {
-        clientInfo: { name: 'agent-supervisor', title: 'Agent监管器', version: '1.0.0' },
+        clientInfo: { name: 'agent-supervisor', title: 'Agent监管器', version: PLUGIN_VERSION },
         capabilities: { experimentalApi },
       });
       send({ method: 'initialized' });
@@ -646,41 +594,160 @@ export class CodexBridge {
       } catch {
         // ignore
       }
-      terminateChildProcess(child, 300, 1500);
+      void this.processes.stop(child, 0, 1000);
     }
   }
 
-  async inspect(cwd = '', force = false): Promise<CodexInspectResult> {
-    const age = this.cachedInspect ? Date.now() - this.cachedInspect.fetchedAtMs : Infinity;
+  private inspectBackoffUntilMs = 0;
+  private inspectGen = 0;
+  private lastInspectQuotaFetchedGen = 0;
+
+  private commitInspectResult(res: CodexInspectResult, force: boolean, gen: number): CodexInspectResult {
+    if (gen < this.inspectGen) {
+      return res;
+    }
+    const prev = this.cachedInspect;
+    const isTransientError = Boolean(res.status.error && res.status.available);
+    if (isTransientError) {
+      this.inspectBackoffUntilMs = Date.now() + 30_000;
+      if (prev && !prev.status.error && prev.models.length > 0) {
+        return force ? { ...prev, status: { ...prev.status, error: res.status.error } } : prev;
+      }
+      return { ...res, fetchedAtMs: 0 };
+    }
+    this.inspectBackoffUntilMs = 0;
+    this.cachedInspect = res;
+    this.persistCache();
+    this.onCacheUpdated?.();
+    return res;
+  }
+
+  private startBackgroundInspect(cwd: string): void {
+    if (this.processes.closing || this.inspectDirectory !== path.resolve(cwd || os.homedir())) return;
+    if (this.inspectInFlight) return;
+    if (Date.now() < this.inspectBackoffUntilMs) return;
+    const gen = ++this.inspectGen;
+    const bg = this.runInspect(cwd, false, gen)
+      .then((res) => {
+        const committed = this.commitInspectResult(res, false, gen);
+        // Only spawn a separate quota session if runInspect did not already fetch fresh quota in-band.
+        if (gen === this.inspectGen && !res.status.error && this.lastInspectQuotaFetchedGen !== gen) {
+          this.scheduleQuotaRefresh(false, cwd);
+        }
+        return committed;
+      })
+      .catch(() => this.cachedInspect as CodexInspectResult)
+      .finally(() => {
+        if (this.inspectInFlight === bg) this.inspectInFlight = null;
+      });
+    this.inspectInFlight = bg;
+  }
+
+  private clearDeferredBg(): void {
+    if (this.deferredBgTimer) {
+      clearTimeout(this.deferredBgTimer);
+      this.deferredBgTimer = null;
+    }
+  }
+
+  private scheduleDeferredBg(delayMs: number, fn: () => void): void {
+    if (this.processes.closing || this.deferredBgTimer) return;
+    this.deferredBgTimer = setTimeout(() => {
+      this.deferredBgTimer = null;
+      fn();
+    }, delayMs);
+    this.deferredBgTimer.unref?.();
+  }
+
+  async inspect(
+    cwd = '',
+    force = false,
+    opts: { backgroundOnly?: boolean; skipRefresh?: boolean } = {},
+  ): Promise<CodexInspectResult> {
+    if (this.processes.closing) throw new Error('Codex 监管服务正在关闭。');
+    const directory = path.resolve(cwd || os.homedir());
+    if (directory !== this.inspectDirectory) {
+      this.inspectDirectory = directory;
+      this.clearDeferredBg();
+      this.inspectGen++;
+      this.inspectBackoffUntilMs = 0;
+      this.inspectInFlight = null;
+      this.cachedInspect = null;
+      this.hydrateCache();
+    }
+    const modelStaleTtlMs = 3_600_000; // 60 min for static model/config catalog
+    // Performance refreshes periodically while visible. Balanced waits for
+    // the next real panel read after work. Eco requires an explicit refresh.
+    const quotaStaleTtlMs = 900_000;
+    const now = Date.now();
+    const age = this.cachedInspect ? now - this.cachedInspect.fetchedAtMs : Infinity;
+    if (force) {
+      this.clearDeferredBg();
+    }
     if (!force && this.cachedInspect) {
-      // Stale-while-revalidate: return memory/disk cache immediately, refresh in the background only when stale.
-      if (age >= 120_000 && !this.inspectInFlight) {
-        const bg = this.runInspect(cwd, false).then((res) => {
-          this.cachedInspect = res;
-          this.persistCache();
-          return res;
-        }).finally(() => {
-          if (this.inspectInFlight === bg) this.inspectInFlight = null;
-        });
-        this.inspectInFlight = bg;
-      } else if (!this.cachedQuota || Date.now() - this.cachedQuota.updatedMs >= 120_000) {
-        // Retry failed/expired quota refresh in the background (throttled internally).
-        this.scheduleQuotaRefresh(false, cwd);
+      if (!opts.skipRefresh) {
+        if (age >= modelStaleTtlMs && now >= this.inspectBackoffUntilMs && !this.inspectInFlight) {
+          // Defer background CLI spawn by 1.5s so panel first paint gets 100% of CPU & I/O!
+          this.scheduleDeferredBg(1500, () => {
+            const curAge = this.cachedInspect ? Date.now() - this.cachedInspect.fetchedAtMs : Infinity;
+            if (curAge >= modelStaleTtlMs && Date.now() >= this.inspectBackoffUntilMs) {
+              this.startBackgroundInspect(cwd);
+            }
+          });
+        } else if (this.quotaRefreshRequested && !this.inspectInFlight) {
+          this.scheduleQuotaRefresh(true, cwd);
+        } else if (this.resourceMode === 'performance' && (!this.cachedQuota || now - this.cachedQuota.updatedMs >= quotaStaleTtlMs)) {
+          this.scheduleDeferredBg(1500, () => {
+            if (!this.cachedQuota || Date.now() - this.cachedQuota.updatedMs >= quotaStaleTtlMs) {
+              this.scheduleQuotaRefresh(false, cwd);
+            }
+          });
+        }
       }
       return this.cachedInspect;
     }
-    if (!force && this.inspectInFlight) return this.inspectInFlight;
 
-    const job = this.runInspect(cwd, force);
+    if (!force && !this.cachedInspect && (opts.skipRefresh || opts.backgroundOnly)) {
+      const cli = await this.detectCliAsync(false);
+      if (cli.path && !opts.skipRefresh && now >= this.inspectBackoffUntilMs && !this.inspectInFlight) {
+        this.startBackgroundInspect(cwd);
+      }
+      return {
+        status: {
+          available: Boolean(cli.path),
+          path: cli.path,
+          version: cli.version,
+          error: cli.path ? null : '未在 PATH 中找到 codex CLI',
+        },
+        models: [],
+        quota: this.cachedQuota,
+        fetchedAtMs: 0,
+      };
+    }
+
+    if (this.inspectInFlight) return this.inspectInFlight;
+
+    const gen = ++this.inspectGen;
+    const job = this.runInspect(cwd, force, gen).then((res) => {
+      const committed = this.commitInspectResult(res, force, gen);
+      if (gen === this.inspectGen && !res.status.error && this.lastInspectQuotaFetchedGen !== gen) {
+        this.scheduleQuotaRefresh(force, cwd);
+      }
+      return committed;
+    });
     this.inspectInFlight = job;
     try {
-      const res = await job;
-      this.cachedInspect = res;
-      this.persistCache();
-      return res;
+      return await job;
     } finally {
       if (this.inspectInFlight === job) this.inspectInFlight = null;
     }
+  }
+
+  /** Lightweight post-turn rate-limit refresh without re-running model/list & config/read. */
+  refreshQuotaOnly(cwd = ''): void {
+    if (this.processes.closing || this.resourceMode === 'eco') return;
+    this.quotaRefreshRequested = true;
+    if (this.resourceMode === 'performance') this.scheduleQuotaRefresh(true, cwd);
   }
 
   private applyQuota(quota: CodexQuota): void {
@@ -689,6 +756,7 @@ export class CodexBridge {
       this.cachedInspect = { ...this.cachedInspect, quota };
       this.persistCache();
     }
+    this.onCacheUpdated?.();
   }
 
   /**
@@ -696,14 +764,17 @@ export class CodexBridge {
    * inspect/snapshot startup path and refresh them in a throttled background session.
    */
   private scheduleQuotaRefresh(force: boolean, cwd: string): void {
+    if (this.processes.closing || this.resourceMode === 'eco') return;
     if (cwd) this.quotaCwd = cwd;
     if (this.quotaInFlight) return;
     const now = Date.now();
+    if (force && now - this.quotaLastAttemptMs < 3000) return;
     if (!force) {
-      if (this.cachedQuota && now - this.cachedQuota.updatedMs < 120_000) return;
+      if (this.cachedQuota && now - this.cachedQuota.updatedMs < 900_000) return;
       if (now - this.quotaLastAttemptMs < 60_000) return;
     }
     this.quotaLastAttemptMs = now;
+    this.quotaRefreshRequested = false;
     const job = this.fetchQuota(this.quotaCwd)
       .catch(() => {})
       .finally(() => {
@@ -712,70 +783,75 @@ export class CodexBridge {
     this.quotaInFlight = job;
   }
 
+  private async fetchQuotaWithCall(
+    call: (method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<unknown>,
+    timeoutMs = 12_000,
+  ): Promise<CodexQuota | null> {
+    // Never wait on slow account/read: rateLimits is what drives the quota UI.
+    let accountRes: { account?: { type?: string; email?: string; planType?: string } } | null = null;
+    let accountSettled = false;
+    void (call('account/read', {}, timeoutMs) as Promise<{ account?: { type?: string; email?: string; planType?: string } }>)
+      .then((acc) => {
+        accountRes = acc;
+        accountSettled = true;
+      })
+      .catch(() => {
+        accountSettled = true;
+      });
+    let rl: { ordinaryUsageAllowed?: boolean; rateLimits?: Record<string, unknown> } | null = null;
+    try {
+      rl = (await call('account/rateLimits/read', {}, timeoutMs)) as {
+        ordinaryUsageAllowed?: boolean;
+        rateLimits?: Record<string, unknown>;
+      };
+    } catch {
+      rl = null;
+    }
+    if (!rl) return null;
+    if (!accountSettled) await new Promise((resolve) => setTimeout(resolve, 120));
+    const acc = accountRes as { account?: { type?: string; email?: string; planType?: string } } | null;
+    if (acc?.account) {
+      this.lastAccountInfo = {
+        planType: acc.account.planType || null,
+        accountType: acc.account.type || null,
+        email: acc.account.email || null,
+      };
+    }
+    const accountInfo = this.lastAccountInfo;
+    const limits = rl.rateLimits;
+    if (!limits || typeof limits !== 'object') return null;
+    const primary = parseRpcWindow(limits.primary as Record<string, unknown>, 'primary', '5h');
+    const secondary = parseRpcWindow(limits.secondary as Record<string, unknown>, 'secondary', '7d');
+    if (!primary && !secondary) return null;
+    return {
+      planType: (typeof limits.planType === 'string' ? limits.planType : accountInfo.planType) || null,
+      accountType: accountInfo.accountType || null,
+      email: accountInfo.email || null,
+      ordinaryUsageAllowed: typeof rl.ordinaryUsageAllowed === 'boolean' ? rl.ordinaryUsageAllowed : true,
+      credits:
+        limits.credits && typeof limits.credits === 'object'
+          ? (limits.credits as CodexQuota['credits'])
+          : null,
+      primary,
+      secondary,
+      updatedMs: Date.now(),
+      source: 'rpc' as const,
+    } satisfies CodexQuota;
+  }
+
   private async fetchQuota(cwd: string): Promise<void> {
     const cli = await this.detectCliAsync(false);
     if (!cli.path) return;
     const safeCwd = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
     try {
-      const quota = await this.withRpcSession(safeCwd, async (call) => {
-        // Never wait on slow account/read: rateLimits is what drives the quota UI.
-        let accountRes: { account?: { type?: string; email?: string; planType?: string } } | null = null;
-        let accountSettled = false;
-        void (call('account/read', {}) as Promise<{ account?: { type?: string; email?: string; planType?: string } }>)
-          .then((acc) => {
-            accountRes = acc;
-            accountSettled = true;
-          })
-          .catch(() => {
-            accountSettled = true;
-          });
-        let rl: { ordinaryUsageAllowed?: boolean; rateLimits?: Record<string, unknown> } | null = null;
-        try {
-          rl = (await call('account/rateLimits/read', {})) as {
-            ordinaryUsageAllowed?: boolean;
-            rateLimits?: Record<string, unknown>;
-          };
-        } catch {
-          rl = null;
-        }
-        if (!rl) return null;
-        if (!accountSettled) await new Promise((resolve) => setTimeout(resolve, 120));
-        const acc = accountRes as { account?: { type?: string; email?: string; planType?: string } } | null;
-        if (acc?.account) {
-          this.lastAccountInfo = {
-            planType: acc.account.planType || null,
-            accountType: acc.account.type || null,
-            email: acc.account.email || null,
-          };
-        }
-        const accountInfo = this.lastAccountInfo;
-        const limits = rl.rateLimits;
-        if (!limits || typeof limits !== 'object') return null;
-        const primary = parseRpcWindow(limits.primary as Record<string, unknown>, 'primary', '5h');
-        const secondary = parseRpcWindow(limits.secondary as Record<string, unknown>, 'secondary', '7d');
-        if (!primary && !secondary) return null;
-        return {
-          planType: (typeof limits.planType === 'string' ? limits.planType : accountInfo.planType) || null,
-          accountType: accountInfo.accountType || null,
-          email: accountInfo.email || null,
-          ordinaryUsageAllowed: typeof rl.ordinaryUsageAllowed === 'boolean' ? rl.ordinaryUsageAllowed : true,
-          credits:
-            limits.credits && typeof limits.credits === 'object'
-              ? (limits.credits as CodexQuota['credits'])
-              : null,
-          primary,
-          secondary,
-          updatedMs: Date.now(),
-          source: 'rpc' as const,
-        } satisfies CodexQuota;
-      });
+      const quota = await this.withRpcSession(safeCwd, (call) => this.fetchQuotaWithCall(call, 12_000), false, 'quota');
       if (quota) this.applyQuota(quota);
     } catch {
       // keep last known quota; next inspect/refresh retries in background
     }
   }
 
-  private async runInspect(cwd: string, force: boolean): Promise<CodexInspectResult> {
+  private async runInspect(cwd: string, force: boolean, gen = this.inspectGen): Promise<CodexInspectResult> {
     const cli = await this.detectCliAsync(force);
     if (!cli.path) {
       return {
@@ -785,10 +861,11 @@ export class CodexBridge {
         fetchedAtMs: Date.now(),
       };
     }
-    // Start quota refresh immediately in parallel with model/config introspection.
-    this.scheduleQuotaRefresh(force, cwd);
-
     const ctxWindows = readModelsCacheContextWindows();
+    const shouldFetchQuota =
+      force || (this.resourceMode !== 'eco' &&
+        (this.quotaRefreshRequested || !this.cachedQuota || Date.now() - this.cachedQuota.updatedMs >= 900_000));
+    if (shouldFetchQuota) this.quotaRefreshRequested = false;
     try {
       const result = await this.withRpcSession(cwd || os.homedir(), async (call) => {
         const modelListPromise = (async () => {
@@ -831,7 +908,32 @@ export class CodexBridge {
           }) as Promise<{ config?: Record<string, unknown> }>
         ).catch(() => ({ config: {} as Record<string, unknown> }));
 
+        // Reuse the SAME codex app-server session to fetch quota in parallel (avoiding a 2nd child spawn!),
+        // bounded by a short grace wait after models/config finish so slow networks never stall inspect().
+        const quotaPromise: Promise<CodexQuota | null> | null = shouldFetchQuota
+          ? this.fetchQuotaWithCall(call, 4500).catch(() => null)
+          : null;
+
         const [models, cfgRes] = await Promise.all([modelListPromise, configPromise]);
+        let freshQuota: CodexQuota | null = null;
+        if (quotaPromise) {
+          let waitTimer: NodeJS.Timeout | null = null;
+          freshQuota = await Promise.race([
+            quotaPromise,
+            new Promise<null>((resolve) => {
+              waitTimer = setTimeout(() => resolve(null), 2500);
+              waitTimer.unref?.();
+            }),
+          ]);
+          if (waitTimer) clearTimeout(waitTimer);
+        }
+        if (freshQuota) {
+          this.cachedQuota = freshQuota;
+          this.quotaLastAttemptMs = Date.now();
+        }
+        if (freshQuota || !shouldFetchQuota) {
+          this.lastInspectQuotaFetchedGen = gen;
+        }
         const config: Record<string, unknown> = cfgRes?.config || {};
 
         const defaultModel =
@@ -854,8 +956,7 @@ export class CodexBridge {
             defaultApproval,
           } satisfies ExecutorStatus,
           models,
-          // Show last known quota immediately; background refresh updates it when ready.
-          quota: this.cachedQuota,
+          quota: freshQuota || this.cachedQuota,
           fetchedAtMs: Date.now(),
         };
       });
@@ -876,7 +977,9 @@ export class CodexBridge {
   }
 
   startTurn(opts: CodexTurnOptions, callbacks: CodexTurnCallbacks): ActiveCodexTurn {
-    const { path: cliPath } = this.detectCli();
+    if (this.processes.closing) throw new Error('Codex 监管服务正在关闭。');
+    const cachedCliPath = this.cliPathCache?.path && fs.existsSync(this.cliPathCache.path) ? this.cliPathCache.path : null;
+    const cliPath = cachedCliPath || this.detectCli().path;
     if (!cliPath) {
       setImmediate(() => callbacks.onDone('failed', '', '未检测到本机 Codex CLI'));
       return {
@@ -887,12 +990,17 @@ export class CodexBridge {
       };
     }
 
-    const child = this.spawnAppServer(cliPath, opts.workdir);
+    const child = this.spawnAppServer(cliPath, opts.workdir, 'turn');
     const pendingRpc = new Map<number, PendingRpc>();
     const pendingQuestions = new Map<string, CodexPendingQuestion>();
+    // Keep payloads only for active items (approval details, partial deltas).
+    // Completed IDs alone are needed for duplicate notifications/terminal replay.
     const items = new Map<string, Record<string, unknown>>();
+    const completedItems = new Set<string>();
     const itemStartMs = new Map<string, number>();
     const ctxWindows = readModelsCacheContextWindows();
+    const { sandbox, approvalPolicy } = resolveSandboxPolicy(opts);
+    const readOnly = sandbox === 'read-only';
 
     let seq = 0;
     let threadId = opts.resumeSessionId || '';
@@ -901,6 +1009,15 @@ export class CodexBridge {
     let finished = false;
     let interrupted = false;
     let compactions = 0;
+    let lastCompactionCountedMs = 0;
+    const recordCompactionCompleted = () => {
+      const now = Date.now();
+      // Codex emits BOTH item/completed(contextCompaction) and deprecated thread/compacted for a single compaction.
+      if (now - lastCompactionCountedMs <= 3000) return;
+      lastCompactionCountedMs = now;
+      compactions += 1;
+      callbacks.onCompaction('completed');
+    };
     let stderrBuf = '';
     let interruptTimer: NodeJS.Timeout | null = null;
     let hasNativePlan = false;
@@ -918,8 +1035,6 @@ export class CodexBridge {
       callbacks.onPlanUpdate?.(steps, explanation);
     };
 
-    child.stdin.on('error', () => {});
-
     const send = (msg: Record<string, unknown>): boolean => {
       if (!finished && child.stdin.writable) {
         try {
@@ -934,7 +1049,7 @@ export class CodexBridge {
 
     const call = (method: string, params: Record<string, unknown> = {}, timeoutMs = 45_000): Promise<unknown> =>
       new Promise((resolve, reject) => {
-        if (finished || !child.stdin.writable) return reject(new Error('Codex 会话已关闭'));
+        if (finished || this.processes.closing || !child.stdin.writable) return reject(new Error('Codex 会话已关闭'));
         const id = ++seq;
         const timer = setTimeout(() => {
           pendingRpc.delete(id);
@@ -966,45 +1081,83 @@ export class CodexBridge {
       pendingRpc.clear();
       pendingQuestions.clear();
       items.clear();
+      completedItems.clear();
       itemStartMs.clear();
       try {
         child.stdin.end();
       } catch {
         // ignore
       }
-      terminateChildProcess(child, 600, 1500);
+      return this.processes.stop(child, 0, 800);
     };
 
-    const finish = (status: 'completed' | 'aborted' | 'failed', errMsg = '') => {
+    const finish = (
+      status: 'completed' | 'aborted' | 'failed', errMsg = '', nativeTerminal = false,
+    ) => {
       if (finished) return;
       finished = true;
-      cleanup();
-      callbacks.onDone(status, finalMessage, errMsg);
+      // A rejected request or interrupted process may end without item/completed.
+      // Never keep a running action or infer a successful write from item/started.
+      for (const key of itemStartMs.keys()) {
+        const item = items.get(key);
+        if (item?.type === 'fileChange' || item?.type === 'commandExecution') {
+          handleItem('item/completed', { ...item, id: key, status: item.status === 'declined' ? 'declined' : 'unconfirmed' });
+        }
+      }
+      const stopped = cleanup();
+      // For cancellations wait for process-tree closure even after a native
+      // acknowledgement; helpers may still hold writable workspace handles.
+      const publish = () => callbacks.onDone(status, finalMessage, errMsg);
+      if (nativeTerminal && !interrupted && status !== 'aborted' && !this.processes.closing) publish();
+      else void stopped.then(publish);
     };
 
     child.on('error', (err) => {
       if (!finished) finish('failed', `启动 Codex 进程失败: ${err.message}`);
     });
 
+    child.stderr.on('error', () => {});
     child.stderr.on('data', (chunk: Buffer) => {
-      stderrBuf = (stderrBuf + chunk.toString('utf8')).slice(-2000);
+      stderrBuf = clipText(stderrBuf + chunk.toString('utf8'), 2000, true);
     });
 
     const handleItem = (method: string, rawItem: Record<string, unknown>) => {
       const kind = String(rawItem.type || '');
       const key = String(rawItem.id || `item-${Date.now()}`);
+      if (completedItems.has(key)) return;
       const merged = { ...(items.get(key) || {}), ...rawItem };
-      items.set(key, merged);
       const done = method === 'item/completed';
+      if (done) {
+        completedItems.add(key);
+        items.delete(key);
+      } else {
+        if (kind === 'commandExecution' && typeof merged.aggregatedOutput === 'string') {
+          merged.aggregatedOutput = clipText(merged.aggregatedOutput, 8000, true);
+        } else if (kind === 'reasoning') {
+          if (typeof merged.text === 'string') merged.text = clipText(merged.text, 6000, true);
+          if (Array.isArray(merged.summary)) {
+            if (!merged.text) {
+              const summary = merged.summary.map(s => typeof s === 'string' ? s : String(s?.text || '')).join('\n');
+              merged.text = clipText(summary, 6000, true);
+            }
+            delete merged.summary;
+          }
+        } else if (kind === 'agentMessage' && merged.phase === 'commentary' && typeof merged.text === 'string') {
+          merged.text = clipText(merged.text, 12_000, true);
+        }
+        items.set(key, merged);
+      }
       const ts = Date.now();
       if (!itemStartMs.has(key)) itemStartMs.set(key, ts);
       const durationMs = done ? Math.max(1, ts - (itemStartMs.get(key) || ts)) : undefined;
+      if (done) itemStartMs.delete(key);
+      const outcomePrefix = merged.status === 'declined' ? '已拒绝 · ' :
+        merged.status === 'unconfirmed' ? '结果未确认 · ' : '';
 
       if (kind === 'contextCompaction') {
         if (method === 'item/started') callbacks.onCompaction('started');
         else if (method === 'item/completed') {
-          compactions += 1;
-          callbacks.onCompaction('completed');
+          recordCompactionCompleted();
         }
         callbacks.onEvent({
           id: key,
@@ -1023,14 +1176,16 @@ export class CodexBridge {
           : String(merged.command || merged.parsedCmd || '');
         const output = String(merged.aggregatedOutput || '');
         const exitCode = typeof merged.exitCode === 'number' ? merged.exitCode : null;
-        const ok = done ? exitCode === 0 || exitCode === null : undefined;
+        const ok = merged.status === 'completed' ? exitCode === null || exitCode === 0
+          : !merged.status && exitCode === 0;
+        const declined = merged.status === 'declined';
         callbacks.onEvent({
           id: key,
           ts,
           kind: 'command',
-          title: cmd.slice(0, 120) || '执行命令',
-          command: cmd,
-          output: output.slice(-8000),
+          title: outcomePrefix + (clipText(cmd, 120) || '执行命令'),
+          command: cmd.length > 8000 ? clipText(cmd, 8000) + '… [已截断]' : cmd,
+          output: clipText(output, 8000, true) || (declined ? '命令已拒绝，未执行。' : ''),
           exitCode,
           status: done ? (ok ? 'ok' : 'error') : 'running',
           durationMs,
@@ -1041,6 +1196,8 @@ export class CodexBridge {
       if (kind === 'fileChange') {
         const changesRaw = Array.isArray(merged.changes) ? merged.changes : [];
         const diffs: DiffFile[] = [];
+        const committed = done && merged.status === 'completed';
+        const paths: string[] = [];
         for (const c of changesRaw as Array<Record<string, unknown>>) {
           const ck = (c.kind && typeof c.kind === 'object' ? c.kind : {}) as Record<string, unknown>;
           const typeStr = String(ck.type || 'update');
@@ -1048,6 +1205,8 @@ export class CodexBridge {
           if (typeStr === 'add' || typeStr === 'create') diffKind = 'added';
           else if (typeStr === 'delete' || typeStr === 'remove') diffKind = 'deleted';
           else if (typeStr === 'update' && ck.move_path) diffKind = 'renamed';
+          if (paths.length < 12) paths.push(String(ck.move_path || c.path || ''));
+          if (!committed) continue;
           const patch = String(c.diff || '');
           const stats = countPatchStats(patch);
           diffs.push({
@@ -1056,18 +1215,21 @@ export class CodexBridge {
             kind: diffKind,
             additions: stats.additions,
             deletions: stats.deletions,
-            patch,
+            patch: opts.gitReview ? '' : clipText(patch, 28_000),
+            truncated: !opts.gitReview && patch.length > 28_000,
             source: 'native',
           });
         }
-        if (diffs.length > 0) callbacks.onDiffs(diffs);
-        const committed = done && merged.status === 'completed';
+        if (committed && diffs.length > 0) callbacks.onDiffs(opts.gitReview ? [] : diffs);
+        const prefix = !done ? '拟变更 · ' : outcomePrefix;
         callbacks.onEvent({
           id: key,
           ts,
           kind: 'file_change',
-          title: diffs.map((d) => d.path).join(', ') || '文件变更',
-          changes: diffs,
+          title: prefix + (paths.join(', ') || '文件变更') + (changesRaw.length > paths.length ? '…' : ''),
+          // The timeline renders names and counts. Patches belong to the
+          // separate Diff payload; pending approvals still carry full details.
+          changes: diffs.map(d => ({ ...d, patch: '' })),
           status: done ? (committed ? 'ok' : 'error') : 'running',
           durationMs,
         });
@@ -1089,7 +1251,7 @@ export class CodexBridge {
             ts,
             kind: 'reasoning',
             title: '思考过程',
-            text: text.slice(-6000),
+            text: clipText(text, 6000, true),
             status: done ? 'ok' : 'running',
             durationMs,
           });
@@ -1118,7 +1280,7 @@ export class CodexBridge {
             ts,
             kind: 'commentary',
             title: '过程说明',
-            text,
+            text: clipText(text, 12_000, true),
             status: done ? 'ok' : 'running',
           });
         } else {
@@ -1135,7 +1297,7 @@ export class CodexBridge {
       { label: '拒绝 (Decline)', value: 'decline', description: '拒绝该操作' },
     ];
 
-    const declineIncomingRequest = (method: string, rpcId: number | string) => {
+    const declineIncomingRequest = (method: string, rpcId: number | string, reason = 'Turn interrupted') => {
       if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
         send({ id: rpcId, result: { decision: 'decline' } });
       } else if (method === 'item/permissions/requestApproval') {
@@ -1143,15 +1305,18 @@ export class CodexBridge {
       } else if (method === 'mcpServer/elicitation/request') {
         send({ id: rpcId, result: { action: 'decline', content: null, _meta: null } });
       } else if (method === 'applyPatchApproval' || method === 'execCommandApproval') {
-        send({ id: rpcId, result: { decision: { denied: { rejection: 'Turn interrupted' } } } });
+        send({ id: rpcId, result: { decision: { denied: { rejection: reason } } } });
       } else {
-        send({ id: rpcId, error: { code: -32800, message: 'Turn interrupted' } });
+        send({ id: rpcId, error: { code: -32800, message: reason } });
       }
     };
 
     const handleServerRequest = (method: string, params: Record<string, unknown>, rpcId: number | string) => {
-      if (interrupted || finished) {
-        declineIncomingRequest(method, rpcId);
+      const escalation = method === 'item/commandExecution/requestApproval' ||
+        method === 'item/fileChange/requestApproval' || method === 'item/permissions/requestApproval' ||
+        method === 'applyPatchApproval' || method === 'execCommandApproval';
+      if (interrupted || finished || (readOnly && escalation)) {
+        declineIncomingRequest(method, rpcId, readOnly && escalation ? 'Read-only task' : 'Turn interrupted');
         return;
       }
 
@@ -1163,10 +1328,22 @@ export class CodexBridge {
         const cmdText = String(params.command || itemDetails.command || '');
         const reason = String(params.reason || '');
         const promptLines = [isCmd ? 'Codex 请求执行命令：' : 'Codex 请求修改文件：'];
-        if (cmdText) promptLines.push(`命令：${cmdText}`);
-        if (params.cwd) promptLines.push(`目录：${String(params.cwd)}`);
+        if (isCmd) {
+          if (params.kind === 'writeStdin') promptLines.push('本次操作将向已有终端写入输入。');
+          if (cmdText) promptLines.push(`命令：${cmdText}`);
+          if (params.networkApprovalContext) promptLines.push(`网络目标：${JSON.stringify(params.networkApprovalContext)}`);
+          if (params.additionalPermissions && typeof params.additionalPermissions === 'object') {
+            promptLines.push(describePermissionRequest(params.additionalPermissions as Record<string, unknown>));
+          }
+        } else {
+          const changes = params.changes ?? itemDetails.changes;
+          promptLines.push(...describeFileApproval(Array.isArray(changes) ? changes : [], params.grantRoot));
+        }
+        promptLines.push(`目录：${String(params.cwd || itemDetails.cwd || opts.workdir)}`);
         if (reason) promptLines.push(`原因：${reason}`);
-        pendingQuestions.set(qid, { rpcId, kind: 'approval', fieldIds: [], approvalFormat: 'v2' });
+        pendingQuestions.set(qid, {
+          rpcId, kind: 'approval', fieldIds: [], approvalFormat: 'v2', fileItemId: isCmd ? undefined : itemId,
+        });
         callbacks.onQuestion({
           questionId: qid,
           kind: 'approval',
@@ -1187,9 +1364,8 @@ export class CodexBridge {
           const fileChanges = (params.fileChanges && typeof params.fileChanges === 'object'
             ? params.fileChanges
             : {}) as Record<string, unknown>;
-          const paths = Object.keys(fileChanges).slice(0, 12);
-          if (paths.length) promptLines.push(`文件：${paths.join(', ')}`);
-          if (params.grantRoot) promptLines.push(`授权目录：${String(params.grantRoot)}`);
+          const changes = Object.entries(fileChanges).map(([path, kind]) => ({ path, kind }));
+          promptLines.push(...describeFileApproval(changes, params.grantRoot));
         } else {
           const cmd = Array.isArray(params.command) ? params.command.join(' ') : String(params.command || '');
           if (cmd) promptLines.push(`命令：${cmd}`);
@@ -1310,7 +1486,10 @@ export class CodexBridge {
             label: String(q.header || q.title || `问题 ${idx + 1}`),
             prompt: String(q.question || q.title || ''),
             options: opts,
-            allowFreeText: q.isOther !== false,
+            allowFreeText: opts.length === 0 || q.isOther !== false,
+            isSecret: q.isSecret === true,
+            type: q.isSecret === true ? 'password' : 'string',
+            required: true,
           };
         });
         const first = fields[0];
@@ -1346,35 +1525,22 @@ export class CodexBridge {
       });
     };
 
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    rlRef = rl;
-    rl.on('line', (line) => {
-      if (!line.trim()) return;
-      let msg: Record<string, unknown>;
-      try {
-        msg = JSON.parse(line) as Record<string, unknown>;
-      } catch {
-        return;
-      }
-
-      // Response to our outbound RPC call
-      if (!('method' in msg) && typeof msg.id === 'number') {
-        const entry = pendingRpc.get(msg.id);
-        if (entry) {
-          clearTimeout(entry.timer);
-          pendingRpc.delete(msg.id);
-          if ('error' in msg && msg.error) {
-            const errObj = msg.error as { message?: string };
-            entry.reject(new Error(errObj.message || JSON.stringify(msg.error)));
-          } else {
-            entry.resolve(msg.result);
-          }
-        }
-        return;
-      }
-
+    const handleTurnMessage = (msg: Record<string, unknown>) => {
+      if (finished) return;
       const method = String(msg.method || '');
       const params = (msg.params && typeof msg.params === 'object' ? msg.params : {}) as Record<string, unknown>;
+      const requestId = typeof msg.id === 'number' || typeof msg.id === 'string' ? msg.id : undefined;
+      // Server requests and notifications can also belong to a subagent or a
+      // previously resumed turn. Legacy approvals only carry conversationId.
+      const sourceThread = params.threadId ?? params.conversationId;
+      const sourceTurn = method === 'turn/completed' ? (params.turn as { id?: string })?.id : params.turnId;
+      const threadScoped = method === 'serverRequest/resolved' || method === 'mcpServer/elicitation/request' ||
+        method === 'execCommandApproval' || method === 'applyPatchApproval';
+      if (!threadId || !turnId || sourceThread !== threadId ||
+          (sourceTurn == null ? !threadScoped : sourceTurn !== turnId)) {
+        if (requestId !== undefined) declineIncomingRequest(method, requestId, 'Request outside active Codex turn');
+        return;
+      }
 
       if (method === 'serverRequest/resolved') {
         const reqId = String(params.requestId ?? '');
@@ -1388,8 +1554,8 @@ export class CodexBridge {
       }
 
       // Server-initiated RPC request (has both method and id)
-      if ('id' in msg && (typeof msg.id === 'number' || typeof msg.id === 'string')) {
-        handleServerRequest(method, params, msg.id);
+      if (requestId !== undefined) {
+        handleServerRequest(method, params, requestId);
         return;
       }
 
@@ -1397,23 +1563,43 @@ export class CodexBridge {
         if (params.item && typeof params.item === 'object') {
           handleItem(method, params.item as Record<string, unknown>);
         }
+      } else if (method === 'item/fileChange/patchUpdated') {
+        if (params.itemId && Array.isArray(params.changes)) {
+          handleItem('item/updated', { id: params.itemId, type: 'fileChange', changes: params.changes });
+        }
       } else if (method === 'item/commandExecution/outputDelta') {
         const itemId = String(params.itemId || '');
-        const existing = items.get(itemId);
-        if (existing) {
-          const nextOut = (String(existing.aggregatedOutput || '') + String(params.delta || '')).slice(-8000);
-          handleItem('item/updated', { ...existing, aggregatedOutput: nextOut });
+        if (itemId) {
+          const existing = items.get(itemId) || { id: itemId, type: 'commandExecution', command: '', aggregatedOutput: '' };
+          const nextOut = clipText(String(existing.aggregatedOutput || '') + String(params.delta || ''), 8000, true);
+          handleItem('item/updated', { ...existing, type: 'commandExecution', aggregatedOutput: nextOut });
         }
       } else if (method === 'item/agentMessage/delta') {
         const itemId = String(params.itemId || '');
-        const existing = items.get(itemId);
-        if (existing) {
-          handleItem('item/updated', { ...existing, text: String(existing.text || '') + String(params.delta || '') });
+        if (itemId) {
+          const existing = items.get(itemId) || { id: itemId, type: 'agentMessage', text: '' };
+          handleItem('item/updated', {
+            ...existing,
+            type: 'agentMessage',
+            text: String(existing.text || '') + String(params.delta || ''),
+          });
         }
       } else if (method === 'item/reasoning/summaryTextDelta') {
         const itemId = String(params.itemId || `reasoning-${Date.now()}`);
         const existing = items.get(itemId) || { id: itemId, type: 'reasoning', text: '' };
-        handleItem('item/updated', { ...existing, type: 'reasoning', text: String(existing.text || '') + String(params.delta || '') });
+        const nextSummary = clipText(String(existing._summaryText ?? existing.text ?? '') + String(params.delta || ''), 6000, true);
+        handleItem('item/updated', { ...existing, type: 'reasoning', _summaryText: nextSummary, text: nextSummary });
+      } else if (method === 'item/reasoning/textDelta') {
+        const itemId = String(params.itemId || `reasoning-${Date.now()}`);
+        const existing = items.get(itemId) || { id: itemId, type: 'reasoning', text: '' };
+        const nextRaw = clipText(String(existing._rawText || '') + String(params.delta || ''), 6000, true);
+        const hasSummary = typeof existing._summaryText === 'string' && existing._summaryText.length > 0;
+        handleItem('item/updated', {
+          ...existing,
+          type: 'reasoning',
+          _rawText: nextRaw,
+          ...(hasSummary ? {} : { text: nextRaw }),
+        });
       } else if (method === 'turn/plan/updated') {
         const steps = normalizePlanSteps(params.plan);
         const explanation = typeof params.explanation === 'string' ? params.explanation : undefined;
@@ -1423,13 +1609,12 @@ export class CodexBridge {
         const existing = items.get(itemId) || { id: itemId, type: 'plan', text: '' };
         handleItem('item/updated', { ...existing, type: 'plan', text: String(existing.text || '') + String(params.delta || '') });
       } else if (method === 'thread/compacted') {
-        compactions += 1;
-        callbacks.onCompaction('completed');
+        recordCompactionCompleted();
       } else if (method === 'thread/tokenUsage/updated') {
         const snap = (params.tokenUsage || {}) as Record<string, unknown>;
         const last = (snap.last || {}) as Record<string, unknown>;
         const total = Number(last.totalTokens || 0);
-        const effectiveModel = opts.model || this.cachedInspect?.status.defaultModel || '';
+        const effectiveModel = opts.model || (this.inspectDirectory === opts.workdir && this.cachedInspect?.status.defaultModel) || '';
         const limit = Number(snap.modelContextWindow || (effectiveModel ? ctxWindows.get(effectiveModel) : 0) || 0);
         const contextUsage: ContextUsage = {
           usedTokens: total,
@@ -1453,29 +1638,69 @@ export class CodexBridge {
       } else if (method === 'turn/completed') {
         const turn = (params.turn || {}) as Record<string, unknown>;
         const st = String(turn.status || 'failed');
+        const turnItems = Array.isArray(turn.items) ? (turn.items as Array<Record<string, unknown>>) : [];
+        // Recover missed item completions from the authoritative terminal snapshot.
+        for (const it of turnItems) {
+          if (it?.id && (it.type === 'commandExecution' || it.type === 'fileChange')) {
+            handleItem('item/completed', it);
+          }
+        }
         if (st === 'completed') {
-          const turnItems = Array.isArray(turn.items) ? (turn.items as Array<Record<string, unknown>>) : [];
           for (let i = turnItems.length - 1; i >= 0; i--) {
             const it = turnItems[i];
-            if (it.type === 'agentMessage' && it.phase !== 'commentary' && typeof it.text === 'string') {
+            if (it.type === 'agentMessage' && it.phase !== 'commentary' && typeof it.text === 'string' && it.text.length > 0) {
               finalMessage = it.text;
               break;
             }
           }
-          finish('completed');
-        } else if (st === 'interrupted' || interrupted) {
-          finish('aborted');
+          finish('completed', '', true);
+        } else if (st === 'interrupted') {
+          finish('aborted', '', true);
         } else {
           const errObj = turn.error as { message?: string } | undefined;
-          finish('failed', errObj?.message || 'Codex 轮次执行失败');
+          finish('failed', errObj?.message || 'Codex 轮次执行失败', true);
         }
       }
+    };
+
+    // A single stdout chunk can contain the turn/start reply AND the entire
+    // turn. Promise continuations run only after readline emits all its lines.
+    let earlyMessages: Record<string, unknown>[] | null = null;
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rlRef = rl;
+    rl.on('error', err => finish(interrupted || this.processes.closing ? 'aborted' : 'failed', err.message));
+    rl.on('line', (line) => {
+      if (finished || !line.trim()) return;
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg !== 'object') return;
+      if (!('method' in msg) && typeof msg.id === 'number') {
+        const entry = pendingRpc.get(msg.id);
+        if (entry) {
+          clearTimeout(entry.timer);
+          pendingRpc.delete(msg.id);
+          if (msg.error) {
+            const errObj = msg.error as { message?: string };
+            entry.reject(new Error(errObj.message || JSON.stringify(msg.error)));
+          } else {
+            entry.resolve(msg.result);
+          }
+        }
+        return;
+      }
+      if (earlyMessages) earlyMessages.push(msg);
+      else handleTurnMessage(msg);
     });
 
-    child.on('exit', (code) => {
+    // Wait until stdout has drained before deciding a final frame was lost.
+    child.on('close', (code) => {
       rl.close();
       if (!finished) {
-        if (interrupted) finish('aborted');
+        if (interrupted || this.processes.closing) finish('aborted');
         else finish('failed', stderrBuf.trim() || `Codex 进程异常退出 (exit ${code ?? 'unknown'})`);
       }
     });
@@ -1484,44 +1709,40 @@ export class CodexBridge {
     (async () => {
       try {
         await call('initialize', {
-          clientInfo: { name: 'agent-supervisor', title: 'Agent监管器', version: '1.0.0' },
+          clientInfo: { name: 'agent-supervisor', title: 'Agent监管器', version: PLUGIN_VERSION },
           capabilities: { experimentalApi: false },
         });
-        if (interrupted || finished) {
+        if (interrupted || finished || this.processes.closing) {
           finish('aborted');
           return;
         }
         send({ method: 'initialized' });
 
-        const sb = resolveSandboxPolicy(opts.mode, opts.sandbox || 'inherit');
         const threadParams: Record<string, unknown> = {
           cwd: opts.workdir,
-          ephemeral: false,
         };
-        if (sb.sandbox) threadParams.sandbox = sb.sandbox;
-        let effectiveApproval: string | undefined;
-        if (opts.approval && opts.approval !== 'inherit') {
-          effectiveApproval = opts.approval;
-        } else if (sb.approvalPolicy) {
-          effectiveApproval = sb.approvalPolicy;
-        }
-        if (effectiveApproval) {
-          threadParams.approvalPolicy = effectiveApproval;
-        }
+        if (sandbox) threadParams.sandbox = sandbox;
+        if (approvalPolicy) threadParams.approvalPolicy = approvalPolicy;
         if (opts.model) threadParams.model = opts.model;
-        if (opts.speed === 'fast') threadParams.serviceTier = 'fast';
-        else if (opts.speed === 'standard') threadParams.serviceTier = 'default';
+        const effectiveServiceTier =
+          opts.speed === 'fast' ? 'fast' : opts.speed === 'standard' ? 'default' : undefined;
+        if (effectiveServiceTier) threadParams.serviceTier = effectiveServiceTier;
 
-        let threadRes: { thread: { id: string } };
-        if (opts.resumeSessionId) {
-          threadParams.threadId = opts.resumeSessionId;
-          threadRes = (await call('thread/resume', threadParams)) as { thread: { id: string } };
-        } else {
-          threadRes = (await call('thread/start', threadParams)) as { thread: { id: string } };
-        }
-        if (interrupted || finished) {
+        if (opts.resumeSessionId) threadParams.threadId = opts.resumeSessionId;
+        else threadParams.ephemeral = false;
+        const threadRes = await call(opts.resumeSessionId ? 'thread/resume' : 'thread/start', threadParams) as {
+          thread: { id: string }; sandbox?: { type: string }; approvalPolicy?: unknown;
+        };
+        if (interrupted || finished || this.processes.closing) {
           finish('aborted');
           return;
+        }
+        if (!threadRes.thread?.id || (threadId && threadRes.thread.id !== threadId)) {
+          throw new Error('Codex 未返回匹配的原生会话 ID。');
+        }
+        if (readOnly && ((threadRes.sandbox && threadRes.sandbox.type !== 'readOnly') ||
+            (threadRes.approvalPolicy != null && threadRes.approvalPolicy !== 'never'))) {
+          throw new Error('Codex 返回的权限与只读保护不符，已阻止启动。');
         }
         threadId = threadRes.thread.id;
 
@@ -1529,17 +1750,25 @@ export class CodexBridge {
           threadId,
           input: codexInput(opts.prompt, opts.attachments),
         };
+        if (opts.model) turnParams.model = opts.model;
         if (opts.effort) turnParams.effort = opts.effort;
-        if (effectiveApproval) turnParams.approvalPolicy = effectiveApproval;
+        if (approvalPolicy) turnParams.approvalPolicy = approvalPolicy;
+        if (readOnly) turnParams.sandboxPolicy = { type: 'readOnly', networkAccess: false };
+        if (effectiveServiceTier) turnParams.serviceTier = effectiveServiceTier;
+        earlyMessages = [];
         const turnRes = (await call('turn/start', turnParams)) as { turn: { id: string } };
-        if (interrupted || finished) {
+        if (interrupted || finished || this.processes.closing) {
           finish('aborted');
           return;
         }
+        if (!turnRes.turn?.id) throw new Error('Codex 未返回轮次 ID。');
         turnId = turnRes.turn.id;
         callbacks.onSessionReady(threadId, turnId);
+        const buffered = earlyMessages;
+        earlyMessages = null;
+        for (const msg of buffered) handleTurnMessage(msg);
       } catch (err) {
-        if (interrupted) finish('aborted');
+        if (interrupted || this.processes.closing) finish('aborted');
         else finish('failed', err instanceof Error ? err.message : String(err));
       }
     })();
@@ -1547,7 +1776,7 @@ export class CodexBridge {
     return {
       dispatchId: opts.dispatchId,
       steer: async (message: string, attachments?: StoredAttachment[]) => {
-        if (finished || !threadId || !turnId) {
+        if (interrupted || finished || this.processes.closing || !threadId || !turnId) {
           return { ok: false, error: '当前轮次尚未就绪或已结束' };
         }
         try {
@@ -1556,12 +1785,13 @@ export class CodexBridge {
             expectedTurnId: turnId,
             input: codexInput(message, attachments),
           });
+          if (finished) return { ok: true };
           callbacks.onEvent({
             id: `steer-${Date.now()}`,
             ts: Date.now(),
             kind: 'steer',
             title: '插队指令已送达',
-            text: message,
+            text: clipText(message, 12_000),
             status: 'ok',
           });
           return { ok: true };
@@ -1570,6 +1800,7 @@ export class CodexBridge {
         }
       },
       interrupt: async () => {
+        if (interrupted || finished) return;
         interrupted = true;
         for (const [qid, info] of pendingQuestions.entries()) {
           if (info.kind === 'approval') {
@@ -1592,8 +1823,13 @@ export class CodexBridge {
           try {
             await call('turn/interrupt', { threadId, turnId }, 4000);
           } catch {
-            // fallback to kill
+            if (!finished) finish('aborted');
+            return;
           }
+        } else if (!finished) {
+          // Cancel while booting without sending an unrelated turn/interrupt.
+          finish('aborted');
+          return;
         }
         if (!finished && !interruptTimer) {
           interruptTimer = setTimeout(() => {
@@ -1603,7 +1839,7 @@ export class CodexBridge {
         }
       },
       answerQuestion: async (questionId: string, answers: Record<string, string[]> | string) => {
-        if (finished || !child.stdin.writable) return false;
+        if (interrupted || finished || this.processes.closing || !child.stdin.writable) return false;
         const entry = pendingQuestions.get(questionId);
         if (!entry) return false;
         let result: Record<string, unknown>;
@@ -1654,11 +1890,9 @@ export class CodexBridge {
                 const raw = Array.isArray(v) ? (v.length <= 1 ? v[0] : v) : v;
                 assignField(fid, raw);
               }
-              for (const fid of entry.fieldIds) {
-                if (!(fid in content)) {
-                  const firstVal = Object.values(answers).flat();
-                  if (firstVal.length) assignField(fid, firstVal[0]);
-                }
+              if (Object.keys(content).length === 0) {
+                const firstVal = Object.values(answers).flat();
+                if (firstVal.length && entry.fieldIds[0]) assignField(entry.fieldIds[0], firstVal[0]);
               }
             }
             const missing = entry.elicitation.requiredFieldIds.filter((fid) => !(fid in content));
@@ -1678,17 +1912,19 @@ export class CodexBridge {
               const targetKey = k === 'answer' && knownIds[0] ? knownIds[0] : k;
               payload[targetKey] = { answers: Array.isArray(v) ? v : [String(v)] };
             }
-            for (const fid of knownIds) {
-              if (!payload[fid]) {
-                const firstVal = Object.values(answers).flat();
-                if (firstVal.length > 0) payload[fid] = { answers: firstVal.map(String) };
-              }
+            if (Object.keys(payload).length === 0 || knownIds.every((fid) => !payload[fid])) {
+              const firstVal = Object.values(answers).flat();
+              if (firstVal.length > 0 && knownIds[0]) payload[knownIds[0]] = { answers: firstVal.map(String) };
             }
           }
           result = { answers: payload };
         }
         const delivered = send({ id: entry.rpcId, result });
         if (!delivered) return false;
+        if (entry.kind === 'approval' && entry.fileItemId && result.decision === 'decline') {
+          const file = items.get(entry.fileItemId);
+          if (file) file.status = 'declined';
+        }
         pendingQuestions.delete(questionId);
         callbacks.onQuestionResolved(questionId);
         return true;
@@ -1697,16 +1933,18 @@ export class CodexBridge {
   }
 
   async compactThread(threadId: string, workdir: string): Promise<ContextUsage> {
-    const { path: cliPath } = this.detectCli();
+    const { path: cliPath } = await this.detectCliAsync();
     if (!cliPath) throw new Error('未检测到本机 Codex CLI');
-    const child = this.spawnAppServer(cliPath, workdir || os.homedir());
+    const child = this.spawnAppServer(cliPath, workdir || os.homedir(), 'compact');
     const pending = new Map<number, PendingRpc>();
     let seq = 0;
     let closed = false;
     let doneSettled = false;
+    let compactRequested = false;
+    let compactTurnId = '';
 
+    child.stderr.on('error', () => {});
     child.stderr.resume();
-    child.stdin.on('error', () => {});
 
     const send = (m: Record<string, unknown>): boolean => {
       if (!closed && child.stdin.writable) {
@@ -1721,7 +1959,7 @@ export class CodexBridge {
     };
     const call = (method: string, params: Record<string, unknown>, timeoutMs = 30_000): Promise<unknown> =>
       new Promise((resolve, reject) => {
-        if (closed || !child.stdin.writable) return reject(new Error('Codex 进程已关闭'));
+        if (closed || this.processes.closing || !child.stdin.writable) return reject(new Error('Codex 进程已关闭'));
         const id = ++seq;
         const timer = setTimeout(() => {
           pending.delete(id);
@@ -1736,22 +1974,44 @@ export class CodexBridge {
       });
 
     let latestUsage: ContextUsage = { usedTokens: 0, limitTokens: 0, percent: null, compactions: 1, updatedMs: Date.now() };
+    let sawCompacted = false;
+    let compactGraceTimer: NodeJS.Timeout | null = null;
+    const clearCompactGrace = () => {
+      if (compactGraceTimer) {
+        clearTimeout(compactGraceTimer);
+        compactGraceTimer = null;
+      }
+    };
     let resolveDone!: () => void;
     let rejectDone!: (e: Error) => void;
     const donePromise = new Promise<void>((res, rej) => {
       resolveDone = () => {
         if (doneSettled) return;
         doneSettled = true;
+        clearCompactGrace();
         res();
       };
       rejectDone = (e: Error) => {
         if (doneSettled) return;
         doneSettled = true;
+        clearCompactGrace();
         rej(e);
       };
     });
     // Prevent unhandledRejection if turn/completed fails before Promise.race is reached
     donePromise.catch(() => {});
+
+    const markCompacted = () => {
+      sawCompacted = true;
+      if (!compactGraceTimer && !doneSettled) {
+        // Brief grace so a trailing thread/tokenUsage/updated is captured before terminating the child.
+        compactGraceTimer = setTimeout(() => {
+          compactGraceTimer = null;
+          resolveDone();
+        }, 150);
+        compactGraceTimer.unref?.();
+      }
+    };
 
     const abortAll = (msg: string) => {
       closed = true;
@@ -1763,9 +2023,10 @@ export class CodexBridge {
       rejectDone(new Error(msg));
     };
     child.on('error', (err) => abortAll(`Codex 压缩进程启动失败: ${err.message}`));
-    child.on('exit', (code) => abortAll(`Codex 压缩进程提前退出 (exit ${code ?? 'unknown'})`));
+    child.on('close', (code) => abortAll(`Codex 压缩进程提前退出 (exit ${code ?? 'unknown'})`));
 
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on('error', err => abortAll(err.message));
     rl.on('line', (line) => {
       if (!line.trim()) return;
       try {
@@ -1785,6 +2046,11 @@ export class CodexBridge {
         }
         const method = String(msg.method || '');
         const params = (msg.params || {}) as Record<string, unknown>;
+        if (!compactRequested || params.threadId !== threadId) return;
+        // thread/compact/start returns {}, so bind to the subsequent turn/started.
+        const eventTurnId = String(params.turnId || (params.turn as { id?: string })?.id || '');
+        if (compactTurnId && eventTurnId !== compactTurnId) return;
+        if (method === 'turn/started') compactTurnId = eventTurnId;
         if (method === 'thread/tokenUsage/updated') {
           const snap = (params.tokenUsage || {}) as Record<string, unknown>;
           const last = (snap.last || {}) as Record<string, unknown>;
@@ -1794,9 +2060,18 @@ export class CodexBridge {
             usedTokens: used,
             limitTokens: limit,
             percent: limit > 0 ? Math.min(100, Math.round((used / limit) * 1000) / 10) : null,
+            lastOutput: Number(last.outputTokens || 0),
+            lastReasoning: Number(last.reasoningOutputTokens || 0),
+            cacheRead: Number(last.cachedInputTokens || 0),
             compactions: 1,
             updatedMs: Date.now(),
           };
+          if (sawCompacted) resolveDone();
+        } else if (method === 'thread/compacted') {
+          markCompacted();
+        } else if (method === 'item/completed') {
+          const item = (params.item && typeof params.item === 'object' ? params.item : null) as Record<string, unknown> | null;
+          if (item?.type === 'contextCompaction') markCompacted();
         } else if (method === 'turn/completed') {
           const turn = (params.turn || {}) as Record<string, unknown>;
           if (turn.status === 'completed') resolveDone();
@@ -1809,9 +2084,10 @@ export class CodexBridge {
 
     let compactTimeout: NodeJS.Timeout | null = null;
     try {
-      await call('initialize', { clientInfo: { name: 'agent-supervisor', version: '1.0.0' }, capabilities: {} });
+      await call('initialize', { clientInfo: { name: 'agent-supervisor', version: PLUGIN_VERSION }, capabilities: {} });
       send({ method: 'initialized' });
       await call('thread/resume', { threadId, excludeTurns: true });
+      compactRequested = true;
       await call('thread/compact/start', { threadId });
       await Promise.race([
         donePromise,
@@ -1821,6 +2097,7 @@ export class CodexBridge {
       ]);
       return latestUsage;
     } finally {
+      clearCompactGrace();
       if (compactTimeout) clearTimeout(compactTimeout);
       for (const [, p] of pending) clearTimeout(p.timer);
       pending.clear();
@@ -1830,7 +2107,7 @@ export class CodexBridge {
       } catch {
         // ignore
       }
-      terminateChildProcess(child, 300, 1500);
+      void this.processes.stop(child, 0, 1000);
     }
   }
 
@@ -1840,96 +2117,119 @@ export class CodexBridge {
       const id = res?.thread?.id;
       if (!id) throw new Error('Codex 未返回分叉后的会话 ID');
       return id;
-    });
+    }, false, 'turn');
   }
 
-  deleteNativeSession(threadId: string): { ok: boolean; deletedFiles: number } {
+  deleteNativeSession(threadId: string): { ok: boolean; deletedFiles: number; error?: string } {
     const sid = (threadId || '').trim();
     // Codex thread IDs are UUIDs. Reject non-UUID inputs so they can never be used for
     // substring path matching or accidental native session removal.
     if (!isValidCodexThreadId(sid)) return { ok: false, deletedFiles: 0 };
     const home = codexHomeDir();
-    const resolvedHome = path.resolve(home);
+    const realHome = (() => {
+      try {
+        return fs.realpathSync(home);
+      } catch {
+        return path.resolve(home);
+      }
+    })();
     let deletedRow = false;
     let deletedFiles = 0;
     const rolloutPaths = new Set<string>();
 
+    const safeMtime = (p: string): number => {
+      try {
+        return fs.statSync(p).mtimeMs;
+      } catch {
+        return 0;
+      }
+    };
     let files: string[] = [];
     try {
       files = fs
         .readdirSync(home)
         .filter((f) => /^state_\d+\.sqlite$/.test(f))
         .map((f) => path.join(home, f))
-        .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+        .sort((a, b) => safeMtime(b) - safeMtime(a));
     } catch {
       files = [];
     }
 
+    // Two-phase multi-DB deletion: open & acquire BEGIN IMMEDIATE across ALL state_*.sqlite files first
+    // so a failure in DB2 rolls back DB1 without losing rollout_path on retry!
+    const openDbs: Array<{ file: string; db: DatabaseSync }> = [];
     let dbHadError = false;
-    for (const dbFile of files) {
-      let db: DatabaseSync | null = null;
-      try {
-        db = new DatabaseSync(dbFile, { open: true, readOnly: false });
+    try {
+      for (const dbFile of files) {
+        const db = new DatabaseSync(dbFile, { open: true, readOnly: false });
+        openDbs.push({ file: dbFile, db });
         db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
         db.exec('BEGIN IMMEDIATE');
+        const row = db.prepare('SELECT rollout_path FROM threads WHERE id = ?').get(sid) as
+          | { rollout_path?: string }
+          | undefined;
+        if (row?.rollout_path) rolloutPaths.add(String(row.rollout_path));
+      }
+      // Phase 2: All DBs acquired write lock cleanly -> execute deletes and commit each DB
+      for (const { db } of openDbs) {
         try {
-          const row = db.prepare('SELECT rollout_path FROM threads WHERE id = ?').get(sid) as
-            | { rollout_path?: string }
-            | undefined;
-          if (row?.rollout_path) rolloutPaths.add(String(row.rollout_path));
-          try {
-            db.prepare('DELETE FROM thread_spawn_edges WHERE parent_thread_id = ? OR child_thread_id = ?').run(sid, sid);
-          } catch {
-            // table may not exist on older codex builds
-          }
-          try {
-            db.prepare('DELETE FROM thread_read_receipts WHERE thread_id = ?').run(sid);
-          } catch {
-            // ignore
-          }
-          try {
-            db.prepare('DELETE FROM session_model_ids WHERE session_id = ?').run(sid);
-          } catch {
-            // ignore
-          }
-          const res = db.prepare('DELETE FROM threads WHERE id = ?').run(sid);
-          db.exec('COMMIT');
-          if (Number(res.changes) > 0) deletedRow = true;
-        } catch (innerErr) {
-          try {
-            db.exec('ROLLBACK');
-          } catch {
-            // ignore
-          }
-          throw innerErr;
+          db.prepare('DELETE FROM thread_spawn_edges WHERE parent_thread_id = ? OR child_thread_id = ?').run(sid, sid);
+        } catch {
+          // table may not exist on older codex builds
         }
-      } catch {
-        dbHadError = true;
-      } finally {
         try {
-          db?.close();
+          db.prepare('DELETE FROM thread_read_receipts WHERE thread_id = ?').run(sid);
+        } catch {
+          // ignore
+        }
+        try {
+          db.prepare('DELETE FROM session_model_ids WHERE session_id = ?').run(sid);
+        } catch {
+          // ignore
+        }
+        const res = db.prepare('DELETE FROM threads WHERE id = ?').run(sid);
+        if (Number(res.changes) > 0) deletedRow = true;
+      }
+      for (const { db } of openDbs) {
+        db.exec('COMMIT');
+      }
+    } catch {
+      dbHadError = true;
+      for (const { db } of openDbs) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {
+          // ignore
+        }
+      }
+    } finally {
+      for (const { db } of openDbs) {
+        try {
+          db.close();
         } catch {
           // ignore
         }
       }
     }
 
-    // Do NOT delete rollout .jsonl files if a state DB failed to delete the thread row (avoids dangling references)
-    if (dbHadError && !deletedRow) {
-      return { ok: false, deletedFiles: 0 };
+    // Do NOT delete rollout .jsonl files if ANY state DB failed (all DB transactions rolled back cleanly for retry)
+    if (dbHadError) {
+      return { ok: false, deletedFiles: 0, error: '部分 Codex 状态库写入失败或被锁定，已全部回滚并保留 rollout 文件以便重试。' };
     }
 
     // Only delete the exact rollout path recorded for this thread row in Codex's own database.
-    // Never sweep directories by substring: without an exact DB row match nothing is deleted.
+    // Never sweep directories by substring, and never follow symlinks or delete outside real CODEX_HOME.
     const removeIfInsideCodex = (targetPath: string) => {
       if (!targetPath) return;
       const abs = path.resolve(targetPath);
-      if (!abs.startsWith(resolvedHome + path.sep)) return;
       try {
-        if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-          fs.rmSync(abs, { force: true });
-          deletedFiles += 1;
-        }
+        const st = fs.lstatSync(abs);
+        if (st.isSymbolicLink() || !st.isFile()) return;
+        const realParent = fs.realpathSync(path.dirname(abs));
+        const realTarget = path.join(realParent, path.basename(abs));
+        if (!realTarget.startsWith(realHome + path.sep)) return;
+        fs.unlinkSync(realTarget);
+        deletedFiles += 1;
       } catch {
         // ignore
       }

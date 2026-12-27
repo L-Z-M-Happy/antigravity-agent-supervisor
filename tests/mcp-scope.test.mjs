@@ -1,0 +1,101 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+test('MCP snapshots stay local, including when a different conversation was recently active', async (t) => {
+  const data = mkdtempSync(join(tmpdir(), 'supervisor-scope-'));
+  const cwd = join(data, 'project');
+  mkdirSync(cwd);
+  const env = {
+    AGENT_SUPERVISOR_DATA_DIR: data, AGENT_SUPERVISOR_CONVERSATION_DB: join(data, 'summaries.db'),
+    HOME: data, PATH: data, XDG_DATA_HOME: data, CODEX_HOME: data,
+  };
+  const client = new Client({ name: 'scope-test', version: '1' });
+  let db;
+  t.after(async () => {
+    await client.close();
+    db?.close();
+    rmSync(data, { recursive: true, force: true });
+  });
+  // A fresh catalog avoids running either executor during inspection.
+  for (const executor of ['codex', 'opencode']) {
+    writeFileSync(join(data, executor + '-inspect-cache.json'), JSON.stringify({
+      directory: cwd, status: { available: false }, models: [], quota: { updatedMs: Date.now() }, fetchedAtMs: Date.now(),
+    }));
+  }
+  const ag = new DatabaseSync(env.AGENT_SUPERVISOR_CONVERSATION_DB);
+  ag.exec(`CREATE TABLE conversation_summaries (
+    conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT,
+    parent_conversation_id TEXT, nesting_depth INTEGER, killed INTEGER,
+    status TEXT, last_modified_time TEXT, last_user_input_time TEXT)`);
+  const putChat = ag.prepare('INSERT INTO conversation_summaries(conversation_id, title, workspace_uris) VALUES (?, ?, ?)');
+  for (const cid of ['chatA', 'chatB', 'empty']) putChat.run(cid, 'Title-' + cid, JSON.stringify([pathToFileURL(cwd).href]));
+  ag.close();
+  const hook = (name) => JSON.parse(execFileSync(process.execPath, [
+    fileURLToPath(new URL('../scripts/hook.mjs', import.meta.url)), 'pre-tool',
+  ], {
+    cwd, env, encoding: 'utf8', input: JSON.stringify({
+      conversationId: 'chatB', cwd, workspacePaths: [cwd],
+      toolCall: { name: 'mcp_agent-supervisor_hub_' + name, args: {} },
+    }),
+  }));
+  assert.equal(hook('open_supervisor').overwrite.conversation_id, 'chatB');
+  assert.equal(hook('list_dispatch_conversations').decision, 'deny');
+  assert.equal(hook('clear_sessions').decision, 'deny');
+  const server = fileURLToPath(new URL('../dist/server.mjs', import.meta.url));
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [server], env, cwd }));
+  const { tools } = await client.listTools();
+  assert.deepEqual(tools.find(x => x.name === 'list_dispatch_conversations')._meta.ui.visibility, ['app']);
+  const call = (name, args = {}) => client.callTool({ name, arguments: args });
+  const read = async (name, args) => {
+    const res = await call(name, args);
+    assert.ok(!res.isError, JSON.stringify(res.content));
+    return res.structuredContent;
+  };
+  db = new DatabaseSync(join(data, 'supervisor.sqlite'));
+  const insert = db.prepare(`INSERT INTO dispatches
+    (dispatch_id,conversation_id,status,executor,prompt,title,source_cwd,workdir,created_ms,updated_ms)
+    VALUES (?,?,'completed',?,?,?,?,?,?,?)`);
+  for (const [id, exec] of [['chatA', 'codex'], ['chatB', 'opencode']]) {
+    insert.run('job-' + id, id, exec, 'private-' + id, 'job-' + id, cwd, cwd, 1, 1);
+    db.prepare(`INSERT INTO questions
+      (question_id,dispatch_id,conversation_id,executor,kind,title,prompt,created_ms)
+      VALUES (?,?,?,?,'approval','question',?,1)`).run('q-' + id,'job-' + id,id,exec,'ask-' + id);
+  }
+  const scope = { conversation_id: 'chatA', cwd };
+  const current = await read('open_supervisor', { ...scope, dispatch_id: 'job-chatB' });
+  assert.equal(current.conversationTitle, 'Title-chatA');
+  assert.equal(current.focusDispatchId, 'job-chatA');
+  assert.deepEqual(current.tasks.map(t => t.dispatchId), ['job-chatA']);
+  assert.deepEqual(current.pendingQuestions.map(q => q.questionId), ['q-chatA']);
+  assert.doesNotMatch(JSON.stringify(current), /chatB|Title-empty|latestActiveConversationId|"conversations"/);
+  const unbound = await read('open_supervisor', { cwd });
+  assert.equal(unbound.conversationId, '_global');
+  assert.deepEqual(unbound.tasks, []);
+  assert.doesNotMatch(JSON.stringify(unbound), /chatA|chatB/);
+  const handshake = await read('ui_handshake');
+  assert.equal(handshake.serverVersion, '1.1.0');
+  const auth = { ...scope, _ui_token: handshake.uiToken };
+  for (const last_fingerprint of ['', current.fingerprint]) {
+    const snapshot = await read('poll_state', { ...auth, history_scope: 'all', last_fingerprint });
+    assert.equal(snapshot.historyScope, 'current');
+    assert.doesNotMatch(JSON.stringify(snapshot), /chatB|Title-empty|"conversations"/);
+  }
+  assert.ok((await call('list_dispatch_conversations', scope)).isError);
+  const preview = await read('list_dispatch_conversations', auth);
+  assert.deepEqual(preview.conversations.map(c => c.title).sort(), ['Title-chatA','Title-chatB']);
+  assert.doesNotMatch(JSON.stringify(preview), /private-|ask-/);
+  const clear = { ...auth, scope: 'all_dispatches', preview_fingerprint: preview.fingerprint };
+  assert.ok((await call('clear_sessions', { ...clear, _ui_token: '' })).isError);
+  assert.ok((await call('clear_sessions', { ...clear, conversation_id: 'chatB' })).isError);
+  assert.ok((await call('clear_sessions', { ...clear, preview_fingerprint: undefined })).isError);
+  assert.equal((await read('clear_sessions', clear)).deletedDispatches, 2);
+  assert.equal((await read('list_dispatch_conversations', auth)).conversations.length, 0);
+});

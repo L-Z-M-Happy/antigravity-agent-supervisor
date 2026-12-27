@@ -3,9 +3,11 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { execFile, execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { countPatchStats, resolveExecutable } from './workspace.js';
+import { ProcessManager } from './process-manager.js';
+import { RESOURCE_MODES, type ResourceMode } from './types.js';
+import { countPatchStats, resolveExecutableAsync } from './workspace.js';
 import { appendFileReferences, type StoredAttachment } from './attachments.js';
 import {
   extractPlanFromToolInput,
@@ -47,10 +49,11 @@ export interface ActiveOpenCodeTurn {
 }
 
 export interface OpenCodeTurnCallbacks {
-  onSessionReady: (sessionId: string) => void;
+  onSessionReady: (sessionId: string, userMessageId?: string) => void;
   onEvent: (event: TimelineEvent) => void;
   onPlanUpdate?: (steps: PlanStep[], explanation?: string) => void;
   onDiffs: (diffs: DiffFile[]) => void;
+  onDiffWarning?: (warning: string) => void;
   onTextDelta: (finalText: string) => void;
   onUsage: (context: ContextUsage | null, tokens: TokenUsage) => void;
   onCompaction: (state: 'started' | 'completed' | 'failed', error?: string) => void;
@@ -67,10 +70,121 @@ export interface OpenCodeTurnOptions {
   title: string;
   workdir: string;
   mode?: TaskMode;
+  gitReview?: boolean;
   model?: string; // format: providerID/modelID
   variant?: string;
   agent?: string;
   resumeSessionId?: string;
+  slashCommand?: { name: string; text: string };
+}
+
+type NativeMessage = {
+  id?: string;
+  type?: string;
+  time?: { created?: number };
+  timeCreated?: number;
+  time_created?: number;
+  content?: unknown;
+  outcome?: string;
+};
+
+type NativeRule = { action: string; resource: string; effect: 'allow' | 'deny' | 'ask' };
+type NativeRevert = { messageID: string; files?: Array<{ file: string }> };
+type NativeSession = {
+  id?: string;
+  time?: { idle?: number; busy?: number };
+  timeIdle?: number;
+  timeBusy?: number;
+  idleOutcome?: string;
+  idle_outcome?: string;
+  outcome?: string;
+  location?: { directory?: string };
+  permissions?: NativeRule[];
+  model?: { providerID: string; id: string; variant?: string };
+  revert?: NativeRevert;
+};
+
+function idleTime(session: NativeSession): number {
+  return Number(session.time?.idle ?? session.timeIdle ?? 0);
+}
+
+function busyTime(session: NativeSession): number {
+  return Number(session.time?.busy ?? session.timeBusy ?? 0);
+}
+
+function messageTime(message: NativeMessage): number {
+  return Number(message.time?.created ?? message.timeCreated ?? message.time_created ?? 0);
+}
+
+function contentText(content: unknown): string {
+  if (!Array.isArray(content)) return '';
+  return content.filter((part) => part?.type === 'text' && typeof part.text === 'string')
+    .map((part) => part.text).join('\n');
+}
+
+function verifyLocation(session: NativeSession, workdir: string): void {
+  const nativeDir = session.location?.directory;
+  if (!nativeDir || !fs.existsSync(nativeDir) || !fs.existsSync(workdir) ||
+      fs.realpathSync(nativeDir) !== fs.realpathSync(workdir)) {
+    throw new Error('OpenCode 原生会话目录与派单目录不一致或已不存在。请在目标目录新建会话。');
+  }
+}
+
+// Session rules override agent rules. Restrict the agent's existing rules to a
+// small set of read-only actions, preserving narrower denials and approval prompts.
+const READ_ONLY_ACTIONS = ['read', 'glob', 'grep', 'list', 'question', 'todowrite'];
+function readOnlyPermissions(agentRules: NativeRule[]): NativeRule[] {
+  const rules: NativeRule[] = [{ action: '*', resource: '*', effect: 'deny' }];
+  for (const action of READ_ONLY_ACTIONS) {
+    for (const rule of agentRules) {
+      if (rule.action === action || rule.action === '*') {
+        rules.push({ action, resource: rule.resource, effect: rule.effect });
+      }
+    }
+  }
+  return rules;
+}
+
+function verifyReadOnly(session: NativeSession, rules: NativeRule[]): void {
+  const actual = session.permissions;
+  if (!actual || actual.length !== rules.length || rules.some((rule, i) =>
+    actual[i]?.action !== rule.action || actual[i]?.resource !== rule.resource || actual[i]?.effect !== rule.effect)) {
+    throw new Error('OpenCode 未确认完整的只读规则，已阻止发送。请更新 OpenCode 并新建只读会话。');
+  }
+}
+
+function formAnswer(fields: QuestionField[], answers: Record<string, string[]> | string): Record<string, unknown> {
+  const values = typeof answers === 'string' ? { [fields[0].id]: [answers] } : answers;
+  const result: Record<string, unknown> = Object.create(null);
+  for (const field of fields) {
+    const items = Object.hasOwn(values, field.id) ? values[field.id] :
+      fields.length === 1 && Object.hasOwn(values, 'answer') ? values.answer : undefined;
+    const empty = !items?.length || items.every((item) => item === '');
+    if (empty && field.required) throw new Error(`请填写「${field.label}」。`);
+    if (field.type === 'multiselect') {
+      result[field.id] = empty ? [] : items;
+      continue;
+    }
+    if (empty || !items) continue;
+    if (items.length !== 1) throw new Error(`「${field.label}」只接受一个值。`);
+    const value = items[0];
+    if (field.type === 'external') {
+      if (value !== 'true') throw new Error(`请先完成「${field.label}」并确认。`);
+      result[field.id] = true;
+    } else if (field.type === 'boolean') {
+      if (!['true', 'false'].includes(value)) throw new Error(`「${field.label}」需要布尔值。`);
+      result[field.id] = value === 'true';
+    } else if (field.type === 'number' || field.type === 'integer') {
+      const n = Number(value);
+      if (!value.trim() || !Number.isFinite(n) || (field.type === 'integer' && !Number.isSafeInteger(n))) {
+        throw new Error(`「${field.label}」需要有效数字。`);
+      }
+      result[field.id] = n;
+    } else {
+      result[field.id] = value;
+    }
+  }
+  return result;
 }
 
 interface ActiveSessionListener {
@@ -92,7 +206,7 @@ function parseModelString(raw: string): { providerID: string; id: string } | nul
 
 export interface OpenCodeCompactionHandle {
   done: Promise<ContextUsage | null>;
-  cancel: () => void;
+  cancel: () => Promise<void> | void;
 }
 
 function extractOpenCodeError(raw: unknown, fallback: string): string {
@@ -104,43 +218,6 @@ function extractOpenCodeError(raw: unknown, fallback: string): string {
     if (typeof code === 'string' && code.trim()) return code.trim();
   }
   return fallback;
-}
-
-function terminateChildProcess(child: ChildProcessWithoutNullStreams, graceMs = 300, termMs = 1500): void {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  let settled = false;
-  let termTimer: NodeJS.Timeout | null = null;
-  let killTimer: NodeJS.Timeout | null = null;
-  const cleanup = () => {
-    settled = true;
-    if (termTimer) clearTimeout(termTimer);
-    if (killTimer) clearTimeout(killTimer);
-    termTimer = null;
-    killTimer = null;
-  };
-  child.once('exit', cleanup);
-  const sendTerm = () => {
-    termTimer = null;
-    if (settled || child.exitCode !== null || child.signalCode !== null) return;
-    try {
-      child.kill('SIGTERM');
-    } catch {
-      // ignore
-    }
-    killTimer = setTimeout(() => {
-      killTimer = null;
-      if (settled || child.exitCode !== null || child.signalCode !== null) return;
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // ignore
-      }
-    }, termMs);
-    killTimer.unref?.();
-  };
-  if (graceMs <= 0) sendTerm();
-  else termTimer = setTimeout(sendTerm, graceMs);
-  termTimer?.unref?.();
 }
 
 function extractSingleDecision(answers: Record<string, string[]> | string): string {
@@ -341,10 +418,34 @@ function opencodeDbPath(): string {
   return path.join(xdgData, 'opencode', 'opencode.db');
 }
 
-const openCodeBridgeInstances = new Set<OpenCodeBridge>();
-let openCodeExitHookInstalled = false;
+const MAX_API_BYTES = 8 * 1024 * 1024;
+const MAX_PATCH_CHARS = 28_000;
+const MAX_DIFF_CHARS = 220_000;
+
+// Copy the short result instead of holding on to a large response through a V8 slice.
+function excerpt(text: string, limit: number, tail = false): string {
+  if (text.length <= limit) return text;
+  const selected = tail ? text.slice(-limit) : text.slice(0, limit);
+  return Buffer.from(selected, 'utf8').toString('utf8');
+}
+
+function parsePositiveIntEnv(name: string, fallback: number, minVal = 50): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < minVal || n > 2_147_483_647) return fallback;
+  return Math.floor(n);
+}
 
 export class OpenCodeBridge {
+  readonly processes = new ProcessManager('opencode');
+  private cliProbe: Promise<{ path: string | null; version: string | null }> | null = null;
+  private readonly requests = new Set<http.ClientRequest>();
+  private resourceMode: ResourceMode = 'balanced';
+  private idleSince?: { wall: number; monotonic: number };
+  private idleDeadlineMs?: number;
+  private idleDeadlineMonotonic?: number;
+  private stopping: Promise<void> | null = null;
   private cliPathCache: { path: string | null; version: string | null; checkedMs: number } | null = null;
   private serverProc: ChildProcessWithoutNullStreams | null = null;
   private serverPort = 0;
@@ -353,6 +454,7 @@ export class OpenCodeBridge {
   private sseReq: http.ClientRequest | null = null;
   private sseReconnectTimer: NodeJS.Timeout | null = null;
   private sessionListeners = new Map<string, Set<ActiveSessionListener>>();
+  private inspectDirectory = '';
   private cachedInspect: OpenCodeInspectResult | null = null;
   private inspectInFlight: Promise<OpenCodeInspectResult> | null = null;
   private statsCache: { stats7d: OpenCodeUsageStats | null; statsToday: OpenCodeUsageStats | null; fetchedAtMs: number } | null =
@@ -360,30 +462,48 @@ export class OpenCodeBridge {
   private warmedDirs = new Set<string>();
   private modelContextMap = new Map<string, number>();
   private cacheDir = '';
+  private onCacheUpdated: (() => void) | null = null;
+  private deferredBgTimer: NodeJS.Timeout | null = null;
+  private idleShutdownTimer: NodeJS.Timeout | null = null;
+  private activeDaemonOps = 0;
+  private daemonUsedForWork = false;
 
   constructor(cacheDir = '') {
     this.cacheDir = cacheDir;
-    this.hydrateCache();
-    openCodeBridgeInstances.add(this);
-    if (!openCodeExitHookInstalled) {
-      openCodeExitHookInstalled = true;
-      // Last-resort synchronous cleanup if the process exits without gracefulExit.
-      process.once('exit', () => {
-        for (const bridge of openCodeBridgeInstances) bridge.killChildSync();
-      });
-    }
   }
 
-  /** Synchronously SIGKILL the OpenCode server child (process-exit safety net). */
-  killChildSync(): void {
-    const proc = this.serverProc;
-    if (proc && proc.exitCode === null && proc.signalCode === null) {
-      try {
-        proc.kill('SIGKILL');
-      } catch {
-        // ignore
-      }
+  setResourceMode(mode: ResourceMode): void {
+    if (mode === this.resourceMode) return;
+    this.resourceMode = mode;
+    this.scheduleIdleShutdownIfIdle();
+  }
+
+  private idlePolicy(): { inspectIdleMs: number; workIdleMs: number } {
+    const mode = RESOURCE_MODES[this.resourceMode];
+    return {
+      inspectIdleMs: parsePositiveIntEnv('AGENT_SUPERVISOR_OPENCODE_INSPECT_IDLE_MS', mode.inspectIdleMs),
+      workIdleMs: parsePositiveIntEnv('AGENT_SUPERVISOR_OPENCODE_IDLE_MS', mode.workIdleMs),
+    };
+  }
+
+  getResourceState() {
+    // Timers use monotonic time. Reproject the displayed deadline after a
+    // clock adjustment or a VM resume without resetting the idle period.
+    if (this.idleDeadlineMonotonic !== undefined && this.idleDeadlineMs !== undefined) {
+      const projected = Date.now() + Math.round(this.idleDeadlineMonotonic - performance.now());
+      if (Math.abs(projected - this.idleDeadlineMs) > 250) this.idleDeadlineMs = projected;
     }
+    return {
+      ...this.idlePolicy(),
+      pid: this.serverProc?.pid,
+      idleDeadlineMs: this.idleDeadlineMs,
+      busy: this.activeDaemonOps > 0 || this.sessionListeners.size > 0 || !!this.inspectInFlight,
+      starting: !!this.serverReadyPromise,
+    };
+  }
+
+  setOnCacheUpdated(fn: (() => void) | null): void {
+    this.onCacheUpdated = fn;
   }
 
   private cacheFile(): string {
@@ -396,6 +516,7 @@ export class OpenCodeBridge {
     try {
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as OpenCodeInspectResult;
       if (!parsed || typeof parsed !== 'object' || !parsed.status || !Array.isArray(parsed.models)) return;
+      if (!('directory' in parsed) || parsed.directory !== this.inspectDirectory) return;
       const caps = (parsed.capabilities || {}) as Partial<OpenCodeCapabilities>;
       parsed.capabilities = {
         agents: Array.isArray(caps.agents) ? caps.agents : [],
@@ -406,6 +527,12 @@ export class OpenCodeBridge {
       };
       if (typeof parsed.fetchedAtMs !== 'number') parsed.fetchedAtMs = 0;
       this.cachedInspect = parsed;
+      if (parsed.stats7d && parsed.statsToday) {
+        const fetchedAtMs = Math.min(parsed.stats7d.updatedMs, parsed.statsToday.updatedMs);
+        if (!this.statsCache || this.statsCache.fetchedAtMs < fetchedAtMs) {
+          this.statsCache = { stats7d: parsed.stats7d, statsToday: parsed.statsToday, fetchedAtMs };
+        }
+      }
       for (const model of parsed.models) {
         if (model.contextWindow) this.modelContextMap.set(model.id, model.contextWindow);
       }
@@ -420,243 +547,237 @@ export class OpenCodeBridge {
     try {
       fs.mkdirSync(this.cacheDir, { recursive: true });
       const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(this.cachedInspect), 'utf8');
+      fs.writeFileSync(tmp, JSON.stringify({ ...this.cachedInspect, directory: this.inspectDirectory }), { mode: 0o600 });
       fs.renameSync(tmp, file);
     } catch {
       // cache is best-effort only
     }
   }
 
-  detectCli(force = false): { path: string | null; version: string | null } {
-    if (!force && this.cliPathCache && Date.now() - this.cliPathCache.checkedMs < 30_000) {
-      return { path: this.cliPathCache.path, version: this.cliPathCache.version };
+  async detectCliAsync(force = false): Promise<{ path: string | null; version: string | null }> {
+    if (this.processes.closing) throw new Error('OpenCode 桥接服务正在关闭。');
+    if (this.cliProbe) return this.cliProbe;
+    const cached = this.cliPathCache;
+    if (!force && cached && Date.now() - cached.checkedMs < 30_000) {
+      return { path: cached.path, version: cached.version };
     }
-    const cliPath = resolveExecutable('opencode', process.env.AGENT_SUPERVISOR_OPENCODE_PATH, [
+    const probe = this.probeCli(force ? null : cached);
+    this.cliProbe = probe;
+    try {
+      return await probe;
+    } finally {
+      if (this.cliProbe === probe) this.cliProbe = null;
+    }
+  }
+
+  private async probeCli(cached: OpenCodeBridge['cliPathCache']): Promise<{ path: string | null; version: string | null }> {
+    const cliPath = await resolveExecutableAsync('opencode', process.env.AGENT_SUPERVISOR_OPENCODE_PATH, [
       path.join(os.homedir(), '.opencode', 'bin', 'opencode'),
     ]);
-    let version: string | null = null;
-    if (cliPath) {
-      try {
-        version = execFileSync(cliPath, ['--version'], {
-          encoding: 'utf8',
-          timeout: 4000,
-          stdio: ['ignore', 'pipe', 'ignore'],
-          windowsHide: true,
-        })
-          .trim()
-          .split(/\r?\n/)[0];
-      } catch {
-        version = null;
-      }
+    if (this.processes.closing) throw new Error('OpenCode 桥接服务正在关闭。');
+    let version = cached && cached.path === cliPath ? cached.version : null;
+    if (cliPath && !version) {
+      const res = await this.processes.execFile(
+        cliPath, ['--version'], { timeout: 4000, maxBuffer: 64 * 1024 }, 'version',
+      ).catch(() => null);
+      version = res?.stdout.trim().split(/\r?\n/)[0] || null;
     }
     this.cliPathCache = { path: cliPath, version, checkedMs: Date.now() };
     return { path: cliPath, version };
   }
 
-  /** Non-blocking CLI version probe for startup/snapshot hot paths. */
-  async detectCliAsync(force = false): Promise<{ path: string | null; version: string | null }> {
-    const now = Date.now();
-    const cached = this.cliPathCache;
-    if (!force && cached && now - cached.checkedMs < 30_000 && (cached.version || !cached.path)) {
-      return { path: cached.path, version: cached.version };
+  isServerAlive(): boolean {
+    return Boolean(!this.processes.closing && this.serverProc && this.serverProc.exitCode === null &&
+      this.serverProc.signalCode === null && this.serverPort > 0);
+  }
+
+  private clearIdleShutdownTimer(): void {
+    if (this.idleShutdownTimer) clearTimeout(this.idleShutdownTimer);
+    this.idleShutdownTimer = null;
+    this.idleDeadlineMs = undefined;
+    this.idleDeadlineMonotonic = undefined;
+  }
+
+  private beginDaemonOp(isWork = true, passive = false): () => void {
+    if (this.processes.closing) throw new Error('OpenCode 桥接服务正在关闭。');
+    this.activeDaemonOps++;
+    if (isWork) this.daemonUsedForWork = true;
+    if (!passive) this.idleSince = undefined;
+    this.clearIdleShutdownTimer();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.activeDaemonOps--;
+      this.scheduleIdleShutdownIfIdle();
+    };
+  }
+
+  private isIdle(): boolean {
+    return !this.activeDaemonOps && !this.sessionListeners.size && !this.inspectInFlight &&
+      !this.serverReadyPromise && this.isServerAlive();
+  }
+
+  private scheduleIdleShutdownIfIdle(): void {
+    if (!this.serverProc && !this.serverReadyPromise && !this.activeDaemonOps) this.daemonUsedForWork = false;
+    if (!this.isIdle()) return;
+    this.clearIdleShutdownTimer();
+    const { inspectIdleMs, workIdleMs } = this.idlePolicy();
+    const delay = this.daemonUsedForWork ? workIdleMs : inspectIdleMs;
+    // A policy change adjusts the deadline from the start of the current idle
+    // period, not from the time the user picked another setting.
+    this.idleSince ??= { wall: Date.now(), monotonic: performance.now() };
+    this.idleDeadlineMs = this.idleSince.wall + delay;
+    this.idleDeadlineMonotonic = this.idleSince.monotonic + delay;
+    this.idleShutdownTimer = setTimeout(() => {
+      void this.releaseIdle().catch(() => {});
+    }, Math.max(0, Math.ceil(this.idleDeadlineMonotonic - performance.now())));
+    this.idleShutdownTimer.unref?.();
+  }
+
+  private disconnect(): void {
+    this.clearIdleShutdownTimer();
+    this.clearDeferredBg();
+    if (this.sseReconnectTimer) clearTimeout(this.sseReconnectTimer);
+    this.sseReconnectTimer = null;
+    const req = this.sseReq;
+    this.sseReq = null;
+    req?.destroy();
+    for (const pending of this.requests) pending.destroy(new Error('OpenCode 服务已关闭。'));
+    this.requests.clear();
+    this.warmedDirs.clear();
+    this.idleSince = undefined;
+    this.daemonUsedForWork = false;
+    this.serverProc = null;
+    this.serverPort = 0;
+    this.serverAuth = '';
+  }
+
+  // Release only this bridge's idle service. The process manager retains ownership
+  // until close, including if an MCP shutdown races a TERM-resistant daemon.
+  async releaseIdle(): Promise<boolean> {
+    const proc = this.serverProc;
+    if (!proc || !this.isIdle()) return false;
+    this.disconnect();
+    const stopping = this.processes.stop(proc);
+    this.stopping = stopping;
+    try {
+      await stopping;
+      return true;
+    } finally {
+      if (this.stopping === stopping) this.stopping = null;
     }
-    const cliPath = resolveExecutable('opencode', process.env.AGENT_SUPERVISOR_OPENCODE_PATH, [
-      path.join(os.homedir(), '.opencode', 'bin', 'opencode'),
-    ]);
-    if (!cliPath) {
-      this.cliPathCache = { path: null, version: null, checkedMs: now };
-      return { path: null, version: null };
-    }
-    let version = cached && cached.path === cliPath && !force ? cached.version : null;
-    if (!version) {
-      version = await new Promise<string | null>((resolve) => {
-        execFile(
-          cliPath,
-          ['--version'],
-          { encoding: 'utf8', timeout: 4000, windowsHide: true },
-          (err, stdout) => {
-            if (err || !stdout) return resolve(null);
-            resolve(stdout.trim().split(/\r?\n/)[0] || null);
-          },
-        );
-      });
-    }
-    this.cliPathCache = { path: cliPath, version, checkedMs: Date.now() };
-    return { path: cliPath, version };
   }
 
   shutdown(): void {
-    if (this.sseReconnectTimer) {
-      clearTimeout(this.sseReconnectTimer);
-      this.sseReconnectTimer = null;
-    }
-    const oldSse = this.sseReq;
-    this.sseReq = null;
-    try {
-      oldSse?.destroy();
-    } catch {
-      // ignore
-    }
-    if (this.serverProc) {
-      const oldProc = this.serverProc;
-      this.serverProc = null;
-      this.serverPort = 0;
-      this.serverAuth = '';
-      this.serverReadyPromise = null;
-      terminateChildProcess(oldProc, 0, 1000);
-    }
+    void this.shutdownAndWait().catch(() => {});
   }
 
-  /** Wait for the OpenCode server child to exit so MCP shutdown never leaks a heavy orphan process. */
   async shutdownAndWait(timeoutMs = 1500): Promise<void> {
-    const proc = this.serverProc;
-    this.shutdown();
-    if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve();
-      };
-      const timer = setTimeout(() => {
-        try {
-          proc.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-        finish();
-      }, timeoutMs);
-      timer.unref?.();
-      proc.once('exit', finish);
-    });
+    const closed = this.processes.shutdownAndWait(timeoutMs);
+    this.disconnect();
+    await closed;
+    this.endSessions('session.execution.interrupted', '监管器正在关闭。');
   }
 
   private scheduleSseReconnect(delayMs: number): void {
     if (this.sseReconnectTimer) return;
-    if (!this.serverProc || this.serverProc.exitCode !== null || !this.serverPort) return;
+    if (!this.isServerAlive()) return;
     this.sseReconnectTimer = setTimeout(() => {
       this.sseReconnectTimer = null;
       this.startSseLoop();
     }, delayMs);
+    this.sseReconnectTimer.unref?.();
   }
 
-  private async ensureServer(): Promise<void> {
-    if (this.serverProc && this.serverProc.exitCode === null && this.serverPort > 0) return;
+  private ensureServer(): Promise<void> {
+    if (this.processes.closing) return Promise.reject(new Error('OpenCode 桥接服务正在关闭。'));
+    if (this.isServerAlive()) return Promise.resolve();
     if (this.serverReadyPromise) return this.serverReadyPromise;
 
-    const cli = this.detectCli();
+    const ready = this.startServer().finally(() => {
+      if (this.serverReadyPromise !== ready) return;
+      this.serverReadyPromise = null;
+      // A cancel while waiting for --version or the startup banner may have
+      // released the last operation before the idle timer could be armed.
+      this.scheduleIdleShutdownIfIdle();
+    });
+    this.serverReadyPromise = ready;
+    return ready;
+  }
+
+  private async startServer(): Promise<void> {
+    if (this.stopping) await this.stopping;
+    const cli = await this.detectCliAsync();
+    if (this.processes.closing) throw new Error('OpenCode 桥接服务正在关闭。');
     if (!cli.path) throw new Error('未检测到本机 OpenCode CLI，请先安装 opencode。');
 
-    this.serverReadyPromise = new Promise<void>((resolve, reject) => {
-      const proc = spawn(cli.path!, ['serve', '--hostname', '127.0.0.1', '--port', '0'], {
-        cwd: os.homedir(),
-        env: { ...process.env },
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-      });
+    await new Promise<void>((resolve, reject) => {
+      const proc = this.processes.spawn(cli.path!, ['serve', '--hostname', '127.0.0.1', '--port', '0'], {
+        cwd: os.homedir(), windowsHide: true,
+      }, 'serve');
       this.serverProc = proc;
-      let buf = '';
-      let port = 0;
-      let pw = '';
-      let settled = false;
-
-      // Always drain stderr so the long-lived daemon never blocks on a full 64KB pipe
       proc.stderr.resume();
       proc.stdin.on('error', () => {});
 
+      let buf = '';
+      let settled = false;
+      const fail = (message: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error(message));
+      };
       const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          if (this.serverProc === proc) this.shutdown();
-          else {
-            try {
-              proc.kill('SIGTERM');
-            } catch {
-              // ignore
-            }
-          }
-          reject(new Error('启动本机 OpenCode v2 服务超时'));
-        }
+        if (settled) return;
+        fail('启动本机 OpenCode v2 服务超时');
+        if (this.serverProc === proc) this.disconnect();
+        void this.processes.stop(proc).catch(() => {});
       }, 15_000);
 
-      proc.on('error', (err) => {
-        if (this.serverProc === proc) {
-          this.serverProc = null;
-          this.serverPort = 0;
-          this.serverAuth = '';
-          this.serverReadyPromise = null;
-          this.warmedDirs.clear();
-        }
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          reject(new Error(`启动 OpenCode 服务失败: ${err.message}`));
-        }
-      });
-
+      proc.once('error', (err) => fail('启动 OpenCode 服务失败：' + err.message));
       const onStdout = (chunk: Buffer) => {
-        if (settled) return;
+        if (settled || this.serverProc !== proc || this.processes.closing) return;
         buf = (buf + chunk.toString('utf8')).slice(-16_384);
-        // Require a trailing newline so chunk boundaries never truncate port or password mid-token
-        const mUrl = buf.match(/listening on http:\/\/127\.0\.0\.1:(\d+)[^\r\n]*\r?\n/);
-        const mPw = buf.match(/password\s+(\S+)[^\r\n]*\r?\n/);
-        if (mUrl) port = Number(mUrl[1]);
-        if (mPw) pw = mPw[1];
-        if (port > 0 && pw && !settled) {
-          settled = true;
-          clearTimeout(timer);
-          buf = '';
-          proc.stdout.off('data', onStdout);
-          proc.stdout.resume();
-          this.serverPort = port;
-          this.serverAuth = 'Basic ' + Buffer.from(`opencode:${pw}`).toString('base64');
-          this.startSseLoop();
-          resolve();
-        }
+        // Require a trailing newline so split chunks never truncate a credential.
+        const port = Number(buf.match(/listening on http:\/\/127\.0\.0\.1:(\d+)[^\r\n]*\r?\n/)?.[1]);
+        const pw = buf.match(/password\s+(\S+)[^\r\n]*\r?\n/)?.[1];
+        if (!port || !pw) return;
+        settled = true;
+        clearTimeout(timer);
+        buf = '';
+        proc.stdout.off('data', onStdout);
+        proc.stdout.resume();
+        this.serverPort = port;
+        this.serverAuth = 'Basic ' + Buffer.from('opencode:' + pw).toString('base64');
+        this.startSseLoop();
+        resolve();
       };
       proc.stdout.on('data', onStdout);
-
-      proc.on('exit', (code) => {
-        if (this.serverProc === proc) {
-          this.serverProc = null;
-          this.serverPort = 0;
-          this.serverAuth = '';
-          this.serverReadyPromise = null;
-          this.warmedDirs.clear();
-          // Fail any active turns listening on this crashed daemon instead of hanging forever
-          for (const [, set] of this.sessionListeners) {
-            for (const l of set) {
-              try {
-                l.onEvent({
-                  type: 'session.execution.failed',
-                  data: { error: `OpenCode 后台服务意外退出 (exit ${code ?? 'unknown'})` },
-                });
-              } catch {
-                // ignore
-              }
-            }
-          }
-        }
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          reject(new Error(`OpenCode 服务异常退出 (exit ${code ?? 'unknown'})`));
-        }
+      proc.once('close', (code) => {
+        const error = 'OpenCode 后台服务退出 (exit ' + (code ?? 'unknown') + ')';
+        fail(error);
+        if (this.serverProc !== proc) return;
+        this.disconnect();
+        this.endSessions('session.execution.failed', error);
       });
     });
+  }
 
-    try {
-      await this.serverReadyPromise;
-    } catch (err) {
-      this.serverReadyPromise = null;
-      throw err;
+  private endSessions(type: string, error: string): void {
+    for (const listeners of this.sessionListeners.values()) {
+      for (const listener of listeners) {
+        try {
+          listener.onEvent({ type, data: { error } });
+        } catch {
+          // Do not let one consumer prevent another listener from unwinding.
+        }
+      }
     }
   }
 
   private startSseLoop(): void {
-    if (!this.serverPort || !this.serverAuth || !this.serverProc || this.serverProc.exitCode !== null) return;
+    if (!this.isServerAlive() || !this.serverAuth) return;
     if (this.sseReconnectTimer) {
       clearTimeout(this.sseReconnectTimer);
       this.sseReconnectTimer = null;
@@ -764,7 +885,7 @@ export class OpenCodeBridge {
     message: string,
     delivery: 'steer' | 'queue',
     attachments: StoredAttachment[] = [],
-  ): Promise<unknown> {
+  ): Promise<{ data?: { id?: string; sessionID?: string } }> {
     const text = appendFileReferences(message, attachments.filter(({ kind }) => kind === 'file'));
     const files = attachments
       .filter(({ kind }) => kind !== 'file')
@@ -783,7 +904,7 @@ export class OpenCodeBridge {
     timeoutMs = 15_000,
   ): Promise<T> {
     return new Promise((resolve, reject) => {
-      if (!this.serverPort) return reject(new Error('OpenCode 服务未就绪'));
+      if (!this.serverPort || this.processes.closing) return reject(new Error('OpenCode 服务未就绪'));
       const payload = body !== undefined ? JSON.stringify(body) : undefined;
       const headers: Record<string, string | number> = {
         Authorization: this.serverAuth,
@@ -811,16 +932,31 @@ export class OpenCodeBridge {
           path: apiPath,
           method,
           headers,
-          timeout: timeoutMs,
         },
         (res) => {
-          const chunks: Buffer[] = [];
-          res.on('data', (c: Buffer) => chunks.push(c));
+          // Enforce both Content-Length and the streamed count. Never parse a
+          // truncated response as a successful empty result.
+          let size = 0;
+          let text = '';
+          const decoder = new TextDecoder();
+          const rejectOversized = () => {
+            text = '';
+            settleReject(new Error('OpenCode HTTP 响应超过 8 MiB 限制。'));
+            res.destroy();
+          };
+          if (Number(res.headers['content-length']) > MAX_API_BYTES) return rejectOversized();
+          res.on('data', (chunk: Buffer) => {
+            if (done) return;
+            size += chunk.length;
+            if (size > MAX_API_BYTES) return rejectOversized();
+            text += decoder.decode(chunk, { stream: true });
+          });
           res.on('end', () => {
-            const text = Buffer.concat(chunks).toString('utf8');
+            if (done) return;
+            text += decoder.decode();
             const code = res.statusCode ?? 0;
             if (code >= 400) {
-              return settleReject(new Error(`OpenCode API ${method} ${apiPath} HTTP ${code}: ${text.slice(0, 300)}`));
+              return settleReject(new Error(`OpenCode API ${method} ${apiPath} HTTP ${code}: ${excerpt(text, 300)}`));
             }
             if (!text.trim() || code === 204) return settleResolve(undefined as T);
             try {
@@ -837,8 +973,15 @@ export class OpenCodeBridge {
           });
         },
       );
-      req.on('timeout', () => {
+      this.requests.add(req);
+      const timer = setTimeout(() => {
         req.destroy(new Error(`OpenCode API ${method} ${apiPath} 超时`));
+      }, timeoutMs);
+      timer.unref?.();
+      req.once('close', () => {
+        clearTimeout(timer);
+        this.requests.delete(req);
+        if (!done) settleReject(new Error('OpenCode 请求已关闭。'));
       });
       req.on('error', (err) => settleReject(err));
       if (payload !== undefined) req.write(payload);
@@ -867,6 +1010,7 @@ export class OpenCodeBridge {
       }
       for (let i = 0; i < 6; i++) {
         await new Promise((r) => setTimeout(r, 300));
+        if (!this.isServerAlive()) return;
         const res = (await this.apiRequest<{ data?: unknown[] }>('GET', `/api/model?${q}`))?.data;
         if (Array.isArray(res) && res.length > 0) {
           this.markWarmed(safeDir);
@@ -878,69 +1022,276 @@ export class OpenCodeBridge {
     }
   }
 
-  private async fetchStatsCli(days: number, full: boolean): Promise<OpenCodeUsageStats | null> {
-    const cli = this.detectCli();
-    if (!cli.path) return null;
-    return new Promise((resolve) => {
-      const args = ['stats', '--days', String(days), '--cost', '--json'];
-      if (full) args.push('--models', '--tools');
-      execFile(cli.path!, args, { encoding: 'utf8', timeout: 10_000, windowsHide: true }, (err, stdout) => {
-        if (err || !stdout) return resolve(null);
-        try {
-          resolve(parseStatsPayload(JSON.parse(stdout) as Record<string, unknown>));
-        } catch {
-          resolve(null);
-        }
-      });
+  private statsInFlight: Promise<void> | null = null;
+  private statsAttemptMs = 0;
+  private inspectBackoffUntilMs = 0;
+  private inspectGen = 0;
+
+  private async fetchStats(
+    proc: ChildProcessWithoutNullStreams, days: 7 | 0, now: Date,
+  ): Promise<OpenCodeUsageStats | null> {
+    // OpenCode's --days 7 includes today. Calendar subtraction also handles
+    // daylight saving transitions where a day is not exactly 24 hours.
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (days ? days - 1 : 0));
+    const query = new URLSearchParams({
+      from: String(start.getTime()),
+      to: String(now.getTime()),
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+      tools: days ? 'detail' : 'summary',
+    });
+    try {
+      const { data } = await this.apiRequest<{ data?: Record<string, unknown> }>(
+        'GET', '/api/experimental/session/stats?' + query, undefined, 5000,
+      );
+      if (data && typeof data.sessions === 'number' && data.tokens) return parseStatsPayload(data);
+    } catch (error) {
+      if (!/HTTP (404|405|501)\b/.test(String(error))) return null;
+    }
+    // Compatibility fallback for older API implementations. Never run a bare
+    // "opencode stats", which can start a separate daemon for each invocation.
+    const cli = this.cliPathCache?.path;
+    if (!cli || proc !== this.serverProc || !this.isServerAlive()) return null;
+    const credentials = Buffer.from(this.serverAuth.slice(6), 'base64').toString('utf8');
+    const args = ['stats', '--days', String(days), '--cost', '--json', '--server', 'http://127.0.0.1:' + this.serverPort];
+    if (days) args.push('--models', '--tools');
+    try {
+      const { stdout } = await this.processes.execFile(cli, args, {
+        timeout: 5000,
+        env: { ...process.env, OPENCODE_SERVER_USERNAME: 'opencode', OPENCODE_SERVER_PASSWORD: credentials.slice('opencode:'.length) },
+      }, 'stats');
+      return parseStatsPayload(JSON.parse(stdout));
+    } catch {
+      return null;
+    }
+  }
+
+  private refreshStatsBackground(force = false): void {
+    const proc = this.serverProc;
+    if (!proc || !this.isServerAlive() || this.statsInFlight) return;
+    const now = new Date();
+    const ttlMs = this.resourceMode === 'performance' ? 60_000 : 180_000;
+    if (!force && (this.resourceMode === 'eco' ||
+        now.getTime() - this.statsAttemptMs < 30_000 ||
+        (this.statsCache && now.getTime() - this.statsCache.fetchedAtMs < ttlMs))) return;
+    this.statsAttemptMs = now.getTime();
+    // Passive refreshes may delay teardown until their response arrives, but
+    // must not continually push the idle deadline forward.
+    const release = this.beginDaemonOp(false, true);
+    this.statsInFlight = (async () => {
+      const week = await this.fetchStats(proc, 7, now);
+      if (proc !== this.serverProc || !this.isServerAlive()) return;
+      const today = await this.fetchStats(proc, 0, now);
+      if (proc !== this.serverProc || !this.isServerAlive() || (!week && !today)) return;
+      const stats7d = week ?? this.statsCache?.stats7d ?? null;
+      const statsToday = today ?? this.statsCache?.statsToday ?? null;
+      this.statsCache = { stats7d, statsToday, fetchedAtMs: now.getTime() };
+      if (this.cachedInspect) {
+        this.cachedInspect = { ...this.cachedInspect, stats7d, statsToday };
+        this.persistCache();
+      }
+      this.onCacheUpdated?.();
+    })().catch(() => {
+      // Keep the last successful sample when the optional stats API is unavailable.
+    }).finally(() => {
+      this.statsInFlight = null;
+      release();
     });
   }
 
-  private statsInFlight = false;
 
-  private refreshStatsBackground(force = false): void {
-    if (this.statsInFlight) return;
-    if (!force && this.statsCache && Date.now() - this.statsCache.fetchedAtMs < 180_000) return;
-    this.statsInFlight = true;
-    void Promise.all([this.fetchStatsCli(7, true), this.fetchStatsCli(0, false)])
-      .then(([stats7d, statsToday]) => {
-        this.statsCache = { stats7d, statsToday, fetchedAtMs: Date.now() };
-        if (this.cachedInspect) {
-          this.cachedInspect = { ...this.cachedInspect, stats7d, statsToday };
-          this.persistCache();
-        }
-      })
-      .finally(() => {
-        this.statsInFlight = false;
-      });
+  private commitInspectResult(res: OpenCodeInspectResult, force: boolean, gen: number): OpenCodeInspectResult {
+    // Discard stale background inspect results if a newer force/refresh inspect has already started!
+    if (gen < this.inspectGen) {
+      return res;
+    }
+    const prev = this.cachedInspect;
+    const isTransientError = Boolean(res.status.error && res.status.available);
+    if (isTransientError) {
+      this.inspectBackoffUntilMs = Date.now() + 30_000;
+      if (prev && !prev.status.error && (prev.models.length > 0 || prev.capabilities.agents.length > 0)) {
+        return force ? { ...prev, status: { ...prev.status, error: res.status.error } } : prev;
+      }
+      return { ...res, fetchedAtMs: 0 };
+    }
+    this.inspectBackoffUntilMs = 0;
+    if (this.statsCache) {
+      res = { ...res, stats7d: this.statsCache.stats7d, statsToday: this.statsCache.statsToday };
+    }
+    this.cachedInspect = res;
+    this.persistCache();
+    this.onCacheUpdated?.();
+    return res;
   }
 
-  async inspect(cwd = '', force = false): Promise<OpenCodeInspectResult> {
-    const age = this.cachedInspect ? Date.now() - this.cachedInspect.fetchedAtMs : Infinity;
+  private startBackgroundInspect(cwd: string): void {
+    if (this.processes.closing) return;
+    if (this.inspectDirectory !== path.resolve(cwd || os.homedir())) return;
+    if (this.inspectInFlight) return;
+    if (Date.now() < this.inspectBackoffUntilMs) return;
+    const gen = ++this.inspectGen;
+    const bg = this.runInspect(cwd, false)
+      .then((res) => this.commitInspectResult(res, false, gen))
+      .catch(() => this.cachedInspect as OpenCodeInspectResult)
+      .finally(() => {
+        if (this.inspectInFlight === bg) this.inspectInFlight = null;
+        this.scheduleIdleShutdownIfIdle();
+      });
+    this.inspectInFlight = bg;
+  }
+
+  private clearDeferredBg(): void {
+    if (this.deferredBgTimer) {
+      clearTimeout(this.deferredBgTimer);
+      this.deferredBgTimer = null;
+    }
+  }
+
+  private scheduleDeferredBg(delayMs: number, fn: () => void): void {
+    if (this.processes.closing) return;
+    if (this.deferredBgTimer) return;
+    this.deferredBgTimer = setTimeout(() => {
+      this.deferredBgTimer = null;
+      fn();
+    }, delayMs);
+    this.deferredBgTimer.unref?.();
+  }
+
+  async inspect(
+    cwd = '',
+    force = false,
+    opts: { backgroundOnly?: boolean; skipRefresh?: boolean } = {},
+  ): Promise<OpenCodeInspectResult> {
+    if (this.processes.closing) throw new Error('OpenCode 桥接服务正在关闭。');
+    const directory = path.resolve(cwd || os.homedir());
+    if (directory !== this.inspectDirectory) {
+      this.inspectDirectory = directory;
+      this.clearDeferredBg();
+      this.inspectGen++;
+      this.inspectBackoffUntilMs = 0;
+      this.inspectInFlight = null;
+      this.cachedInspect = null;
+      this.hydrateCache();
+    }
+    const staleTtlMs = 1_800_000; // 30 min for static model/agent/command catalog
+    const now = Date.now();
+    const age = this.cachedInspect ? now - this.cachedInspect.fetchedAtMs : Infinity;
+    if (force) {
+      this.clearDeferredBg();
+    }
     if (!force && this.cachedInspect) {
-      if (age >= 120_000 && !this.inspectInFlight) {
-        const bg = this.runInspect(cwd, false).then((res) => {
-          this.cachedInspect = res;
-          this.persistCache();
-          return res;
-        }).finally(() => {
-          if (this.inspectInFlight === bg) this.inspectInFlight = null;
-        });
-        this.inspectInFlight = bg;
+      const hasCachedCatalog =
+        this.cachedInspect.models.length > 0 || this.cachedInspect.capabilities.agents.length > 0;
+      if (!opts.skipRefresh) {
+        if (this.resourceMode === 'performance') this.refreshStatsBackground(false);
+        // Never wake a cold OpenCode daemon solely from opening/polling the side pane when a valid
+        // disk catalog cache already exists; only background-refresh when the daemon is already alive
+        // or the cache has no models/agents yet. Explicit Refresh (force=true) or real tasks wake on demand.
+        if (
+          (!hasCachedCatalog || this.isServerAlive()) &&
+          age >= staleTtlMs &&
+          now >= this.inspectBackoffUntilMs &&
+          !this.inspectInFlight
+        ) {
+          this.scheduleDeferredBg(1500, () => {
+            const curAge = this.cachedInspect ? Date.now() - this.cachedInspect.fetchedAtMs : Infinity;
+            const curHasCatalog = Boolean(
+              this.cachedInspect &&
+                (this.cachedInspect.models.length > 0 || this.cachedInspect.capabilities.agents.length > 0),
+            );
+            if (
+              (!curHasCatalog || this.isServerAlive()) &&
+              curAge >= staleTtlMs &&
+              Date.now() >= this.inspectBackoffUntilMs
+            ) {
+              this.startBackgroundInspect(cwd);
+            }
+          });
+        }
       }
       return this.cachedInspect;
     }
+
+    if (!force && !this.cachedInspect && (opts.skipRefresh || opts.backgroundOnly)) {
+      const cli = await this.detectCliAsync(false);
+      const cfgExtra = readOpenCodeConfigModels();
+      const emptyCaps: OpenCodeCapabilities = {
+        agents: [],
+        commands: [],
+        skills: [],
+        mcps: [],
+        plugins: cfgExtra.plugins,
+      };
+      if (cli.path && !opts.skipRefresh && now >= this.inspectBackoffUntilMs && !this.inspectInFlight) {
+        this.startBackgroundInspect(cwd);
+      }
+      return {
+        status: {
+          available: Boolean(cli.path),
+          path: cli.path,
+          version: cli.version,
+          error: cli.path ? null : '未在 PATH 中找到 opencode CLI',
+        },
+        models: cfgExtra.models,
+        capabilities: emptyCaps,
+        quota: readCachedOpenCodeQuota(),
+        stats7d: this.statsCache?.stats7d || null,
+        statsToday: this.statsCache?.statsToday || null,
+        fetchedAtMs: 0,
+      };
+    }
+
     if (!force && this.inspectInFlight) return this.inspectInFlight;
 
-    const job = this.runInspect(cwd, force);
+    const gen = ++this.inspectGen;
+    const job = this.runInspect(cwd, force).then(res => this.commitInspectResult(res, force, gen));
     this.inspectInFlight = job;
     try {
-      const res = await job;
-      this.cachedInspect = res;
-      this.persistCache();
-      return res;
+      return await job;
     } finally {
       if (this.inspectInFlight === job) this.inspectInFlight = null;
+      this.scheduleIdleShutdownIfIdle();
     }
+  }
+
+  /** Refresh usage stats after a completed OpenCode turn without spawning an idle daemon or re-fetching all 8 endpoints. */
+  refreshUsageAfterTurn(cwd = ''): void {
+    if (!this.isServerAlive() || this.resourceMode === 'eco') return;
+    this.refreshStatsBackground(true);
+    const safeDir = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
+    const q = new URLSearchParams({ 'location[directory]': safeDir }).toString();
+    const releaseOp = this.beginDaemonOp(true);
+    void this.apiRequest<{ data?: Record<string, unknown> | null }>('GET', `/api/experimental/usage/limits?${q}`)
+      .then((res) => {
+        const ul = res?.data;
+        if (!ul || typeof ul !== 'object') return;
+        const windows: QuotaWindow[] = [];
+        for (const [k, v] of Object.entries(ul)) {
+          if (v && typeof v === 'object') {
+            const obj = v as Record<string, unknown>;
+            const pct = typeof obj.percent === 'number' ? obj.percent : obj.usedPercent;
+            if (typeof pct === 'number') {
+              windows.push({
+                key: k,
+                label: k,
+                windowMinutes: null,
+                usedPercent: Math.max(0, Math.min(100, pct)),
+                remainingPercent: Math.max(0, Math.min(100, 100 - pct)),
+                resetsAtMs: typeof obj.resetsAt === 'number' ? obj.resetsAt : null,
+              });
+            }
+          }
+        }
+        if (windows.length > 0 && this.cachedInspect && this.inspectDirectory === safeDir) {
+          this.cachedInspect = {
+            ...this.cachedInspect,
+            quota: { plan: 'OpenCode', windows, updatedMs: Date.now(), source: 'api' },
+          };
+          this.persistCache();
+          this.onCacheUpdated?.();
+        }
+      })
+      .catch(() => {})
+      .finally(releaseOp);
   }
 
   private async runInspect(cwd: string, force: boolean): Promise<OpenCodeInspectResult> {
@@ -960,6 +1311,7 @@ export class OpenCodeBridge {
 
     const safeDir = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
     const q = new URLSearchParams({ 'location[directory]': safeDir }).toString();
+    const releaseOp = this.beginDaemonOp(false);
 
     try {
       await this.ensureServer();
@@ -1144,21 +1496,29 @@ export class OpenCodeBridge {
         statsToday: this.statsCache?.statsToday || null,
         fetchedAtMs: Date.now(),
       };
+    } finally {
+      releaseOp();
     }
   }
 
-  async getSessionDiff(sessionId: string): Promise<DiffFile[]> {
-    if (!sessionId) return [];
+  async getSessionDiff(sessionId: string, opts: { allowSpawn?: boolean } = {}): Promise<DiffFile[] | null> {
+    if (!sessionId) return null;
+    if (opts.allowSpawn === false && !this.isServerAlive()) return null;
+    const releaseOp = this.beginDaemonOp(true);
     try {
       await this.ensureServer();
       const res = await this.apiRequest<{ data?: Array<Record<string, unknown>> }>(
         'GET',
         `/api/session/${encodeURIComponent(sessionId)}/diff?context=3`,
       );
-      return (res?.data || []).map((d) => {
+      if (!Array.isArray(res?.data)) return null;
+      let remaining = MAX_DIFF_CHARS;
+      return res.data.map((d) => {
         const st = String(d.status || 'modified');
         const kind: DiffFile['kind'] = st === 'added' ? 'added' : st === 'deleted' ? 'deleted' : 'modified';
-        const patch = String(d.patch || '');
+        const raw = String(d.patch || '');
+        const patch = excerpt(raw, Math.min(MAX_PATCH_CHARS, remaining));
+        remaining -= patch.length;
         const fallbackCounts = countPatchStats(patch);
         return {
           path: String(d.file || ''),
@@ -1166,17 +1526,21 @@ export class OpenCodeBridge {
           additions: typeof d.additions === 'number' ? d.additions : fallbackCounts.additions,
           deletions: typeof d.deletions === 'number' ? d.deletions : fallbackCounts.deletions,
           patch,
-          truncated: Boolean(d.more),
+          truncated: Boolean(d.more) || raw.length > patch.length,
           source: 'native' as const,
         };
       });
     } catch {
-      return [];
+      return null;
+    } finally {
+      releaseOp();
     }
   }
 
-  async getSessionContextUsage(sessionId: string): Promise<ContextUsage | null> {
+  async getSessionContextUsage(sessionId: string, opts: { allowSpawn?: boolean } = {}): Promise<ContextUsage | null> {
     if (!sessionId) return null;
+    if (opts.allowSpawn === false && !this.isServerAlive()) return null;
+    const releaseOp = this.beginDaemonOp(true);
     try {
       await this.ensureServer();
       const res = await this.apiRequest<{ data?: Record<string, unknown> }>(
@@ -1217,12 +1581,19 @@ export class OpenCodeBridge {
       };
     } catch {
       return null;
+    } finally {
+      releaseOp();
     }
   }
 
   async compactSession(sessionId: string): Promise<void> {
-    await this.ensureServer();
-    await this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/compact`, { delivery: 'steer' });
+    const releaseOp = this.beginDaemonOp(true);
+    try {
+      await this.ensureServer();
+      await this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/compact`, { delivery: 'steer' });
+    } finally {
+      releaseOp();
+    }
   }
 
   /**
@@ -1233,24 +1604,31 @@ export class OpenCodeBridge {
    */
   async startCompaction(
     sessionId: string,
-    opts: { onStarted?: () => void; timeoutMs?: number } = {},
+    opts: { onStarted?: () => void; timeoutMs?: number; allowInterruptOnCancel?: boolean } = {},
   ): Promise<OpenCodeCompactionHandle> {
-    await this.ensureServer();
-    const baselineUsage = await this.getSessionContextUsage(sessionId).catch(() => null);
-    const baselineCompactions = baselineUsage?.compactions ?? 0;
+    const releaseOp = this.beginDaemonOp(true);
+    let baselineUsage: ContextUsage | null = null;
     let baselineMessageId = '';
     try {
-      const res = await this.apiRequest<{ data?: Array<Record<string, unknown>> }>(
-        'GET',
-        `/api/session/${encodeURIComponent(sessionId)}/message?type=compaction&limit=1&order=desc`,
-        undefined,
-        4000,
-      );
-      const first = Array.isArray(res?.data) ? res.data[0] : null;
-      if (first && String(first.type || '') === 'compaction') baselineMessageId = String(first.id || '');
-    } catch {
-      // Baseline lookup is only a fallback optimization.
+      await this.ensureServer();
+      baselineUsage = await this.getSessionContextUsage(sessionId, { allowSpawn: false }).catch(() => null);
+      try {
+        const res = await this.apiRequest<{ data?: Array<Record<string, unknown>> }>(
+          'GET',
+          `/api/session/${encodeURIComponent(sessionId)}/message?type=compaction&limit=1&order=desc`,
+          undefined,
+          4000,
+        );
+        const first = Array.isArray(res?.data) ? res.data[0] : null;
+        if (first && String(first.type || '') === 'compaction') baselineMessageId = String(first.id || '');
+      } catch {
+        // Baseline lookup is only a fallback optimization.
+      }
+    } catch (err) {
+      releaseOp();
+      throw err;
     }
+    const baselineCompactions = baselineUsage?.compactions ?? 0;
 
     let settled = false;
     let resolveDone!: (usage: ContextUsage | null) => void;
@@ -1282,6 +1660,7 @@ export class OpenCodeBridge {
         if (set && set.size === 0) this.sessionListeners.delete(sessionId);
         listener = null;
       }
+      releaseOp();
     };
     const notifyStarted = () => {
       if (sawStarted) return;
@@ -1305,7 +1684,7 @@ export class OpenCodeBridge {
       rejectDone(err);
     };
     const refreshAndSettle = () => {
-      void this.getSessionContextUsage(sessionId)
+      void this.getSessionContextUsage(sessionId, { allowSpawn: false })
         .catch(() => null)
         .then((usage) => settleOk(usage));
     };
@@ -1323,7 +1702,7 @@ export class OpenCodeBridge {
           refreshAndSettle();
         } else if (type === 'session.compaction.failed') {
           settleErr(new Error(extractOpenCodeError(data.error, 'OpenCode 上下文压缩失败')));
-        } else if (type === 'session.execution.failed') {
+        } else if (type === 'session.execution.failed' || type === 'session.execution.interrupted') {
           settleErr(new Error(extractOpenCodeError(data.error, 'OpenCode 上下文压缩中断')));
         }
       },
@@ -1344,7 +1723,7 @@ export class OpenCodeBridge {
       pollInFlight = true;
       void (async () => {
         try {
-          const usage = await this.getSessionContextUsage(sessionId).catch(() => null);
+          const usage = await this.getSessionContextUsage(sessionId, { allowSpawn: false }).catch(() => null);
           if (usage && usage.compactions > baselineCompactions) {
             settleOk(usage);
             return;
@@ -1383,9 +1762,16 @@ export class OpenCodeBridge {
 
     return {
       done,
-      cancel: () => {
+      cancel: async () => {
         if (settled) return;
         settled = true;
+        if (opts.allowInterruptOnCancel) {
+          try {
+            await this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/interrupt`, {}, 4000);
+          } catch {
+            // ignore interrupt error if session already settled or daemon offline
+          }
+        }
         cleanup();
         resolveDone(null);
       },
@@ -1393,64 +1779,104 @@ export class OpenCodeBridge {
   }
 
   async forkSession(sessionId: string): Promise<string> {
-    await this.ensureServer();
-    const res = await this.apiRequest<{ data?: { id?: string } }>(
-      'POST',
-      `/api/session/${encodeURIComponent(sessionId)}/fork`,
-      {},
+    const releaseOp = this.beginDaemonOp(true);
+    try {
+      await this.ensureServer();
+      const res = await this.apiRequest<{ data?: { id?: string } }>(
+        'POST',
+        `/api/session/${encodeURIComponent(sessionId)}/fork`,
+        {},
+      );
+      const id = res?.data?.id;
+      if (!id) throw new Error('OpenCode 未返回分叉后的会话 ID');
+      return id;
+    } finally {
+      releaseOp();
+    }
+  }
+
+  private async latestMessage(sessionId: string, type: 'assistant' | 'user' | 'idle'): Promise<NativeMessage | undefined> {
+    // /message defaults to a descending page of 50. Filter on the server BEFORE limiting.
+    const res = await this.apiRequest<{ data?: NativeMessage[] }>(
+      'GET', `/api/session/${encodeURIComponent(sessionId)}/message?type=${type}&order=desc&limit=1`,
     );
-    const id = res?.data?.id;
-    if (!id) throw new Error('OpenCode 未返回分叉后的会话 ID');
-    return id;
+    if (!Array.isArray(res?.data) || res.data.length > 1) throw new Error('OpenCode 未返回唯一的最新消息。');
+    const msg = res?.data?.[0];
+    if (msg && (msg.type !== type || !msg.id)) throw new Error(`OpenCode 返回了无效的 ${type} 消息。`);
+    return msg;
   }
 
-  async runSlashCommand(sessionId: string, name: string, text = ''): Promise<void> {
-    await this.ensureServer();
-    await this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/command`, {
-      name: name.replace(/^\//, ''),
-      text,
-      delivery: 'steer',
-    });
+  private async readSession(sessionId: string): Promise<NativeSession> {
+    const res = await this.apiRequest<{ data?: NativeSession }>('GET', `/api/session/${encodeURIComponent(sessionId)}`);
+    if (!res?.data || (res.data.id && res.data.id !== sessionId)) throw new Error('无法确认 OpenCode 会话身份。');
+    return res.data;
   }
 
-  async revertSession(sessionId: string, action: 'stage' | 'commit' | 'clear', messageId?: string): Promise<void> {
-    await this.ensureServer();
-    const base = `/api/session/${encodeURIComponent(sessionId)}/revert`;
-    if (action === 'clear') {
-      await this.apiRequest('DELETE', base);
-    } else if (action === 'commit') {
-      await this.apiRequest('POST', `${base}/commit`, {});
-    } else {
-      let targetMsg = messageId;
-      if (!targetMsg) {
-        const msgs = await this.apiRequest<{ data?: Array<Record<string, unknown>> }>(
-          'GET',
-          `/api/session/${encodeURIComponent(sessionId)}/message`,
-        );
-        const userMsg = [...(msgs?.data || [])].reverse().find((m) => m.type === 'user');
-        targetMsg = userMsg ? String(userMsg.id) : undefined;
+  async revertSession(
+    sessionId: string,
+    action: 'stage' | 'commit' | 'clear',
+    messageId?: string,
+    workdir?: string,
+  ): Promise<{ messageId: string; files: string[] }> {
+    const releaseOp = this.beginDaemonOp(true);
+    try {
+      await this.ensureServer();
+      const base = `/api/session/${encodeURIComponent(sessionId)}/revert`;
+      const session = await this.readSession(sessionId);
+      if (workdir) verifyLocation(session, workdir);
+      if (busyTime(session) > idleTime(session)) throw new Error('原生会话仍在运行，无法回滚。');
+      if (action === 'clear') {
+        await this.apiRequest('DELETE', base);
+        return { messageId: '', files: [] };
       }
-      if (!targetMsg) throw new Error('找不到可回滚的 OpenCode 消息节点');
-      await this.apiRequest('POST', `${base}/stage`, { messageID: targetMsg, files: true });
+      const latest = await this.latestMessage(sessionId, 'user');
+      const target = latest?.id;
+      if (!target) throw new Error('找不到可回滚的 OpenCode 用户消息。');
+      if (messageId && messageId !== target) {
+        throw new Error('所选轮次已不是 OpenCode 最新一轮，已拒绝回滚。请先核对最新消息。');
+      }
+      let revert = session.revert;
+      if (action === 'commit') {
+        if (!messageId || revert?.messageID !== messageId) {
+          throw new Error('OpenCode 暂存的回滚目标已变化，请重新暂存并确认。');
+        }
+        await this.apiRequest('POST', `${base}/commit`, {});
+      } else {
+        const staged = await this.apiRequest<{ data?: NativeRevert }>('POST', `${base}/stage`, {
+          messageID: target, files: true,
+        });
+        revert = staged?.data;
+        if (revert?.messageID !== target) {
+          throw new Error('无法确认 OpenCode 返回的暂存目标，请核对原生会话，暂勿提交。');
+        }
+      }
+      return { messageId: target, files: (revert.files || []).map((item) => item.file).filter(Boolean) };
+    } finally {
+      releaseOp();
     }
   }
 
   startTurn(opts: OpenCodeTurnOptions, callbacks: OpenCodeTurnCallbacks): ActiveOpenCodeTurn {
+    const releaseTurnOp = this.beginDaemonOp(true);
     let sessionId = opts.resumeSessionId || '';
     let finished = false;
-    let interrupted = false;
+    let submitting: Promise<void> | undefined;
+    let stopPending = false;
     let textBuf = '';
-    let needsTextBreak = false;
+    // Each text segment belongs to an assistant message + ordinal. The ended
+    // event replaces its deltas, including when the SSE connection dropped.
+    const textMessages = new Map<string, Map<number, { text: string; complete: boolean }>>();
+    let legacyOrdinal = 0;
     let reasoningBuf = '';
     let reasoningId = `oc-r-${Date.now()}`;
     let reasoningStartMs = 0;
     const toolMap = new Map<string, TimelineEvent>();
+    const toolNames = new Map<string, string>();
     const toolStartMs = new Map<string, number>();
     const openPermissions = new Map<string, string>(); // questionId -> permissionID
-    const openForms = new Map<string, { formId: string; fieldIds: string[] }>(); // questionId -> form meta
+    const openForms = new Map<string, { formId: string; fields: QuestionField[] }>();
     let listener: ActiveSessionListener | null = null;
     let pollTimer: NodeJS.Timeout | null = null;
-    let interruptTimer: NodeJS.Timeout | null = null;
     let pollInFlight = false;
     let consecutivePollErrors = 0;
     let consecutiveReconcileErrors = 0;
@@ -1458,6 +1884,10 @@ export class OpenCodeBridge {
     let prevTimeIdle = 0;
     let priorLastAssistantId = '';
     let sawBusySincePrompt = false;
+    let unknownIdleCount = 0;
+    let usageInFlight = false;
+    let latestTokens: TokenUsage;
+    let commandQuietPolls = 0;
     let hasNativePlan = false;
     let lastPlanSig = '';
     let currentPlanSteps: PlanStep[] = [];
@@ -1473,14 +1903,23 @@ export class OpenCodeBridge {
       callbacks.onPlanUpdate?.(steps, explanation);
     };
 
+    const refreshText = () => {
+      const next = Array.from(textMessages.values(), (parts) =>
+        [...parts.entries()].sort(([a], [b]) => a - b).map(([, part]) => part.text).join('\n'),
+      ).filter(Boolean).join('\n\n');
+      if (next === textBuf) return;
+      textBuf = next;
+      callbacks.onTextDelta(textBuf);
+      if (!hasNativePlan && textBuf) {
+        const steps = extractPlanUpdateFromText(textBuf, currentPlanSteps);
+        if (steps && steps.length >= 2) emitPlan(steps, false);
+      }
+    };
+
     const detach = () => {
       if (pollTimer) {
         clearInterval(pollTimer);
         pollTimer = null;
-      }
-      if (interruptTimer) {
-        clearTimeout(interruptTimer);
-        interruptTimer = null;
       }
       if (listener && sessionId) {
         const set = this.sessionListeners.get(sessionId);
@@ -1532,18 +1971,24 @@ export class OpenCodeBridge {
       if (openForms.has(qid)) return;
       const rawFields = Array.isArray(form.fields) ? (form.fields as Array<Record<string, unknown>>) : [];
       const fields: QuestionField[] = rawFields.map((f, idx) => {
-        const fid = String(f.id || f.key || f.name || `field_${idx + 1}`);
+        const fid = String(f.key || f.id || f.name || `field_${idx + 1}`);
+        const type = String(f.type || 'string');
         const optsRaw = Array.isArray(f.options) ? (f.options as Array<Record<string, unknown>>) : [];
+        const options = optsRaw.map((o) => ({
+          label: String(o.label ?? o.value ?? o),
+          value: String(o.value ?? o.label ?? o),
+          description: typeof o.description === 'string' ? o.description : undefined,
+        }));
         return {
           id: fid,
+          type,
+          required: type === 'external' || f.required === true,
+          isSecret: f.isSecret === true || type === 'password',
           label: String(f.label || f.title || fid),
-          prompt: String(f.description || f.prompt || f.label || ''),
-          options: optsRaw.map((o) => ({
-            label: String(o.label || o.value || o),
-            value: String(o.value || o.label || o),
-            description: typeof o.description === 'string' ? o.description : undefined,
-          })),
-          allowFreeText: true,
+          prompt: [f.description || f.prompt || f.label, type === 'external' && f.url].filter(Boolean).join('\n'),
+          options: type === 'external' ? [{ label: '已完成外部操作', value: 'true' }]
+            : type === 'boolean' ? [{ label: '是', value: 'true' }, { label: '否', value: 'false' }] : options,
+          allowFreeText: type !== 'external' && type !== 'boolean' && (!optsRaw.length || f.custom === true),
         };
       });
       if (fields.length === 0) {
@@ -1555,7 +2000,7 @@ export class OpenCodeBridge {
         });
       }
       const firstField = fields[0];
-      openForms.set(qid, { formId, fieldIds: fields.map((f) => f.id) });
+      openForms.set(qid, { formId, fields });
       callbacks.onQuestion({
         questionId: qid,
         kind: 'form',
@@ -1570,7 +2015,7 @@ export class OpenCodeBridge {
         details: form,
         options: firstField?.options || [],
         fields,
-        allowFreeText: true,
+        allowFreeText: firstField.allowFreeText,
         nativeRequestId: formId,
       });
     };
@@ -1657,20 +2102,64 @@ export class OpenCodeBridge {
       ]);
     };
 
+    // A single native request runs per turn, with one dirty bit for edits that
+    // arrive while it is in flight. A Git turn never needs this endpoint:
+    // the coordinator debounces file-change signals against its own baseline.
+    let diffInFlight: Promise<void> | undefined;
+    let diffDirty = false;
+    const publishDiff = (files: DiffFile[] | null) => {
+      if (!files) {
+        callbacks.onDiffWarning?.('无法取得完整的 OpenCode 差异，可能超过响应限制。请检查工作目录。');
+        return;
+      }
+      callbacks.onDiffs?.(files);
+      callbacks.onDiffWarning?.(files.some(file => file.truncated) ? 'OpenCode 补丁预览不完整，请检查实际文件。' : '');
+    };
+    const refreshDiff = () => {
+      if (opts.gitReview) {
+        callbacks.onDiffs?.([]);
+        return;
+      }
+      if (diffInFlight) {
+        diffDirty = true;
+        return;
+      }
+      diffInFlight = this.getSessionDiff(sessionId, { allowSpawn: false })
+        .then(files => { if (!finished) publishDiff(files); })
+        .catch(() => {})
+        .finally(() => {
+          diffInFlight = undefined;
+          if (!finished && diffDirty) {
+            diffDirty = false;
+            refreshDiff();
+          }
+        });
+    };
+    const finalDiff = async () => {
+      if (opts.gitReview) return null;
+      if (diffInFlight) await diffInFlight;
+      return this.getSessionDiff(sessionId, { allowSpawn: false }).catch(() => null);
+    };
+
     const finish = async (status: 'completed' | 'aborted' | 'failed', errMsg = '') => {
+      if (submitting) await submitting.catch(() => {});
       if (finished) return;
       finished = true;
       detach();
-      if (openPermissions.size > 0 || openForms.size > 0) {
-        await cleanupPendingOnDaemon(status === 'aborted' ? 'Interrupted by user' : 'Task finished', 1500);
-      }
-      if (sessionId) {
-        try {
-          const [diffs, ctx] = await Promise.all([
-            this.getSessionDiff(sessionId),
-            this.getSessionContextUsage(sessionId),
+      try {
+        if (!this.processes.closing && (openPermissions.size > 0 || openForms.size > 0)) {
+          await cleanupPendingOnDaemon(status === 'aborted' ? 'Interrupted by user' : 'Task finished', 1500);
+        }
+        const serverAlive = this.isServerAlive();
+        if (sessionId && serverAlive && promptSentMs) {
+          // A dropped tail can leave a non-empty but partial buffer. Reconcile
+          // against a fresh assistant message even when some deltas arrived.
+          const [diffs, ctx, last] = await Promise.all([
+            finalDiff(),
+            this.getSessionContextUsage(sessionId, { allowSpawn: false }).catch(() => null),
+            status === 'completed' ? this.latestMessage(sessionId, 'assistant').catch(() => null) : null,
           ]);
-          if (diffs.length > 0) callbacks.onDiffs(diffs);
+          if (!opts.gitReview) publishDiff(diffs);
           if (ctx) {
             callbacks.onUsage(ctx, {
               input: ctx.usedTokens,
@@ -1681,40 +2170,36 @@ export class OpenCodeBridge {
               total: ctx.usedTokens,
             });
           }
-          if (!textBuf && status === 'completed') {
-            const msgs = await this.apiRequest<{ data?: Array<Record<string, unknown>> }>(
-              'GET',
-              `/api/session/${encodeURIComponent(sessionId)}/message`,
-            );
-            const lastAssistant = [...(msgs?.data || [])].reverse().find((m) => m.type === 'assistant');
-            const lastId = lastAssistant ? String(lastAssistant.id || '') : '';
-            const lastTs = Number(lastAssistant?.timeCreated || lastAssistant?.time_created || 0);
-            const isFreshMsg =
-              Boolean(lastAssistant) &&
-              (!priorLastAssistantId || lastId !== priorLastAssistantId) &&
-              (!lastTs || lastTs >= promptSentMs - 2000);
-            if (isFreshMsg && lastAssistant && Array.isArray(lastAssistant.content)) {
-              const parts = (lastAssistant.content as Array<Record<string, unknown>>)
-                .filter((p) => p.type === 'text' && typeof p.text === 'string')
-                .map((p) => String(p.text));
-              if (parts.length > 0) {
-                textBuf = parts.join('\n');
-                if (!hasNativePlan && textBuf) {
-                  const steps = extractPlanUpdateFromText(textBuf, currentPlanSteps);
-                  if (steps && steps.length >= 2) emitPlan(steps, false);
-                }
-              }
+          if (last?.id && last.id !== priorLastAssistantId &&
+              (messageTime(last) >= promptSentMs || textMessages.has(last.id))) {
+            const full = contentText(last.content);
+            const parts = [...(textMessages.get(last.id)?.values() ?? [])];
+            const confirmed = parts.every(part => part.complete) ? parts.map(part => part.text).join('\n') : '';
+            if (full && full.length >= confirmed.length) {
+              // The final native message describes one assistant step, not all
+              // steps in this turn. Preserve earlier commentary from other steps.
+              if (!textMessages.has(last.id)) textMessages.delete('');
+              textMessages.set(last.id, new Map([[0, { text: full, complete: true }]]));
+              refreshText();
             }
           }
-        } catch {
-          // ignore post-finish fetch errors
         }
+      } catch {
+        // The native turn is already terminal. A supplemental query or a
+        // consumer throwing must not strand the daemon's work reservation.
+        errMsg ||= 'OpenCode 轮次已结束，未能完成结果补充。';
       }
+      textMessages.clear();
+      toolNames.clear();
       toolMap.clear();
       toolStartMs.clear();
       openPermissions.clear();
       openForms.clear();
-      callbacks.onDone(status, textBuf, errMsg);
+      try {
+        callbacks.onDone(status, textBuf, errMsg);
+      } finally {
+        releaseTurnOp();
+      }
     };
 
     const handleEvent = (evt: Record<string, unknown>) => {
@@ -1723,20 +2208,19 @@ export class OpenCodeBridge {
       const data = (evt.data && typeof evt.data === 'object' ? evt.data : {}) as Record<string, unknown>;
       const ts = Date.now();
 
-      if (type === 'session.text.delta') {
-        const delta = String(data.delta || data.text || '');
-        if (delta) {
-          if (needsTextBreak && textBuf && !textBuf.endsWith('\n') && !delta.startsWith('\n')) {
-            textBuf += '\n\n';
-          }
-          needsTextBreak = false;
-          textBuf += delta;
-          callbacks.onTextDelta(textBuf);
-          if (!hasNativePlan && textBuf) {
-            const steps = extractPlanUpdateFromText(textBuf, currentPlanSteps);
-            if (steps && steps.length >= 2) emitPlan(steps, false);
-          }
-        }
+      // Ignore late frames from a prior prompt (including after SSE reconnect).
+      const assistantId = String(data.assistantMessageID || '');
+      if ((assistantId && assistantId === priorLastAssistantId) || (evt.created && Number(evt.created) < promptSentMs)) return;
+      if (type === 'session.text.delta' || type === 'session.text.ended') {
+        const ordinal = typeof data.ordinal === 'number' ? data.ordinal : legacyOrdinal;
+        const parts = textMessages.get(assistantId) || new Map<number, { text: string; complete: boolean }>();
+        const prev = parts.get(ordinal);
+        const completed = type === 'session.text.ended';
+        if (!completed && prev?.complete) return;
+        const text = completed ? String(data.text ?? prev?.text ?? '') : (prev?.text || '') + String(data.delta ?? data.text ?? '');
+        parts.set(ordinal, { text, complete: completed });
+        textMessages.set(assistantId, parts);
+        refreshText();
       } else if (type === 'session.reasoning.started') {
         reasoningId = `oc-r-${Date.now().toString(36)}`;
         reasoningBuf = '';
@@ -1746,35 +2230,51 @@ export class OpenCodeBridge {
         if (delta) {
           if (!reasoningStartMs) reasoningStartMs = ts;
           reasoningBuf += delta;
-          if (reasoningBuf.length > 8000) reasoningBuf = reasoningBuf.slice(-8000);
+          if (reasoningBuf.length > 8000) reasoningBuf = excerpt(reasoningBuf, 8000, true);
           callbacks.onEvent({
             id: reasoningId,
             ts,
             kind: 'reasoning',
             title: '思考过程',
-            text: reasoningBuf.slice(-6000),
+            text: excerpt(reasoningBuf, 6000, true),
             status: 'running',
           });
         }
       } else if (type === 'session.reasoning.ended') {
+        if (typeof data.text === 'string') reasoningBuf = excerpt(data.text, 8000, true);
         if (reasoningBuf) {
           callbacks.onEvent({
             id: reasoningId,
             ts,
             kind: 'reasoning',
             title: '思考过程',
-            text: reasoningBuf.slice(-6000),
+            text: excerpt(reasoningBuf, 6000, true),
             status: 'ok',
             durationMs: reasoningStartMs ? Math.max(1, ts - reasoningStartMs) : undefined,
           });
         }
         reasoningStartMs = 0;
+      } else if (type === 'session.tool.input.started') {
+        const callId = String(data.callID || data.callId || data.id || '');
+        if (callId && data.name) {
+          if (toolNames.size >= 256) {
+            const oldest = toolNames.keys().next().value;
+            if (oldest) {
+              toolNames.delete(oldest);
+              toolStartMs.delete(oldest);
+            }
+          }
+          toolNames.set(callId, excerpt(String(data.name), 256));
+          toolStartMs.set(callId, ts);
+        }
       } else if (type === 'session.tool.called' || type === 'session.tool.input.ended') {
-        if (textBuf) needsTextBreak = true;
+        if (textBuf) legacyOrdinal++;
         const callId = String(data.callID || data.callId || data.id || `tool-${ts}`);
-        const rawName = String(data.tool || data.toolName || data.name || '').trim();
-        const inputObj = data.input && typeof data.input === 'object' ? (data.input as Record<string, unknown>) : null;
-        const inputStr = data.input ? (typeof data.input === 'string' ? data.input : JSON.stringify(data.input)) : '';
+        const rawName = String(data.tool || data.toolName || data.name || toolNames.get(callId) || '').trim();
+        if (rawName) toolNames.set(callId, rawName);
+        const input = data.input ?? data.text;
+        const inputObj = input && typeof input === 'object' ? (input as Record<string, unknown>) : null;
+        const inputStr = input ? (typeof input === 'string' ? input : JSON.stringify(input)) : '';
         const extractedCmd =
           typeof inputObj?.command === 'string'
             ? inputObj.command.trim()
@@ -1790,62 +2290,66 @@ export class OpenCodeBridge {
           id: callId,
           ts,
           kind: isShell ? 'command' : 'tool',
-          title: isShell ? displayCmd.slice(0, 140) || name : `${name}${inputStr ? `: ${inputStr.slice(0, 110)}` : ''}`,
-          command: isShell ? displayCmd : `${name}(${inputStr.slice(0, 240)})`,
+          title: isShell ? excerpt(displayCmd, 140) || name : `${name}${inputStr ? `: ${excerpt(inputStr, 110)}` : ''}`,
+          command: isShell ? excerpt(displayCmd, 8000) : `${name}(${excerpt(inputStr, 240)})`,
           status: 'running',
         };
         toolMap.set(callId, ev);
         if (toolMap.size > 180) {
-          for (const oldKey of Array.from(toolMap.keys()).slice(0, toolMap.size - 120)) toolMap.delete(oldKey);
+          for (const oldKey of Array.from(toolMap.keys()).slice(0, toolMap.size - 120)) {
+            toolMap.delete(oldKey);
+            toolNames.delete(oldKey);
+            toolStartMs.delete(oldKey);
+          }
         }
         callbacks.onEvent(ev);
-        const extractedPlan = extractPlanFromToolInput(rawName || name, data.input);
+        const extractedPlan = extractPlanFromToolInput(rawName || name, input);
         if (extractedPlan) emitPlan(extractedPlan.steps, extractedPlan.isNative);
       } else if (type === 'session.tool.progress') {
-        const callId = String(data.callID || data.callId || '');
+        const callId = String(data.callID || data.callId || data.id || '');
         const existing = toolMap.get(callId);
         if (existing) {
-          const out = String(data.output || data.delta || data.message || '');
-          existing.output = ((existing.output || '') + out).slice(-8000);
+          const metadata = data.metadata as Record<string, unknown> | undefined;
+          const out = String(data.output || data.message || metadata?.output || metadata?.message || '');
+          existing.output = excerpt(out || (existing.output || '') + String(data.delta || ''), 8000, true);
           callbacks.onEvent({ ...existing, ts });
         }
       } else if (type === 'session.tool.success' || type === 'session.tool.failed') {
-        if (textBuf) needsTextBreak = true;
+        if (textBuf) legacyOrdinal++;
         const callId = String(data.callID || data.callId || data.id || `tool-${ts}`);
+        const rawToolName = String(data.tool || data.toolName || data.name || toolNames.get(callId) || '');
         const startedAt = toolStartMs.get(callId) || ts;
         const durationMs = Math.max(1, ts - startedAt);
         const existing = toolMap.get(callId) || {
           id: callId,
           ts,
           kind: 'tool' as const,
-          title: String(data.tool || data.name || 'tool'),
+          title: rawToolName || 'tool',
         };
         const output =
           typeof data.output === 'string'
             ? data.output
             : data.error
               ? String(typeof data.error === 'string' ? data.error : JSON.stringify(data.error))
-              : '';
+              : contentText(data.content);
         existing.status = type === 'session.tool.success' ? 'ok' : 'error';
         existing.durationMs = durationMs;
-        if (output) existing.output = output.slice(-8000);
+        if (output) existing.output = excerpt(output, 8000, true);
         callbacks.onEvent({ ...existing, ts });
-        const rawToolName = String(data.tool || data.toolName || data.name || '');
+        toolNames.delete(callId);
+        toolStartMs.delete(callId);
+        toolMap.delete(callId);
         if (data.input !== undefined) {
           const extractedPlan = extractPlanFromToolInput(rawToolName, data.input);
           if (extractedPlan) emitPlan(extractedPlan.steps, extractedPlan.isNative);
         }
         // Refresh native diffs right after a file-editing tool succeeds
-        const toolName = String(data.tool || existing.title || '').toLowerCase();
+        const toolName = String(rawToolName || existing.title || '').toLowerCase();
         if (
           type === 'session.tool.success' &&
-          (toolName.includes('edit') || toolName.includes('write') || toolName.includes('patch') || toolName.includes('shell'))
+          (toolName.includes('edit') || toolName.includes('write') || toolName.includes('patch') || toolName.includes('shell') || toolName === 'bash' || toolName === 'run_command')
         ) {
-          void this.getSessionDiff(sessionId)
-            .then((d) => {
-              if (!finished && d.length > 0) callbacks.onDiffs(d);
-            })
-            .catch(() => {});
+          refreshDiff();
         }
       } else if (type === 'session.usage.updated') {
         const tok = (data.tokens && typeof data.tokens === 'object' ? data.tokens : {}) as Record<string, unknown>;
@@ -1859,18 +2363,22 @@ export class OpenCodeBridge {
           total: Number(tok.input || 0) + Number(tok.output || 0) + Number(tok.reasoning || 0) + Number(cache.read || 0),
           costUsd: typeof data.cost === 'number' ? data.cost : undefined,
         };
-        void this.getSessionContextUsage(sessionId)
+        latestTokens = tokenUsage;
+        if (usageInFlight) return;
+        usageInFlight = true;
+        void this.getSessionContextUsage(sessionId, { allowSpawn: false })
           .then((ctx) => {
-            if (!finished) callbacks.onUsage(ctx, tokenUsage);
+            if (!finished) callbacks.onUsage(ctx, latestTokens);
           })
-          .catch(() => {});
+          .catch(() => {})
+          .finally(() => { usageInFlight = false; });
       } else if (type === 'session.compaction.started') {
         callbacks.onCompaction('started');
         callbacks.onEvent({ id: `oc-cmp-${ts}`, ts, kind: 'compaction', title: 'OpenCode 正在压缩上下文...', status: 'running' });
       } else if (type === 'session.compaction.ended') {
         callbacks.onCompaction('completed');
         callbacks.onEvent({ id: `oc-cmp-${ts}`, ts, kind: 'compaction', title: 'OpenCode 上下文压缩完成', status: 'ok' });
-        void this.getSessionContextUsage(sessionId)
+        void this.getSessionContextUsage(sessionId, { allowSpawn: false })
           .then((ctx) => {
             if (ctx && !finished) callbacks.onContextUsage?.(ctx);
           })
@@ -1888,7 +2396,7 @@ export class OpenCodeBridge {
       } else if (type === 'permission.asked') {
         emitPermissionQuestion(data);
       } else if (type === 'permission.replied') {
-        const reqId = String(data.id || '');
+        const reqId = String(data.requestID || data.id || '');
         const qid = `oc-perm-${reqId}`;
         if (openPermissions.delete(qid)) callbacks.onQuestionResolved(qid);
       } else if (type === 'form.created') {
@@ -1898,6 +2406,9 @@ export class OpenCodeBridge {
         const formId = String(data.formID || data.id || '');
         const qid = `oc-form-${formId}`;
         if (openForms.delete(qid)) callbacks.onQuestionResolved(qid);
+      } else if (type === 'session.inbox.enqueued') {
+        const item = data.item as { type?: string; id?: string } | undefined;
+        if (item?.type === 'user') recordQueuedMessage({ id: item.id || String(data.inboxID || '') });
       } else if (type === 'session.execution.started' || type === 'session.busy') {
         sawBusySincePrompt = true;
       } else if (type === 'session.execution.succeeded') {
@@ -1915,111 +2426,139 @@ export class OpenCodeBridge {
       }
     };
 
-    (async () => {
+    const evaluateIdle = async (session: NativeSession): Promise<boolean> => {
+      const idle = idleTime(session);
+      const busy = busyTime(session);
+      if (busy >= promptSentMs && busy > prevTimeIdle) sawBusySincePrompt = true;
+      if (idle < busy || idle <= prevTimeIdle || idle < promptSentMs) return false;
+      let outcome = session.outcome || session.idleOutcome || session.idle_outcome;
+      if (!outcome) {
+        const marker = await this.latestMessage(sessionId, 'idle').catch(() => undefined);
+        if (marker && messageTime(marker) >= promptSentMs) outcome = marker.outcome;
+      }
+      if (finished) return true;
+      if (outcome === 'interrupted') void finish('aborted');
+      else if (outcome === 'failed') void finish('failed', 'OpenCode 执行未成功');
+      else if (outcome === 'succeeded' || outcome === 'completed') void finish('completed');
+      else if (++unknownIdleCount >= 3) void finish('failed', 'OpenCode 已空闲，但无法核实本轮执行结果。');
+      return true;
+    };
+
+    const poll = async () => {
+      if (finished || !sessionId || pollInFlight) return;
+      pollInFlight = true;
       try {
+        const session = await this.readSession(sessionId);
+        consecutivePollErrors = 0;
+        const reconciled = await reconcilePendingQuestions(sessionId);
+        if (finished) return;
+        consecutiveReconcileErrors = reconciled ? 0 : consecutiveReconcileErrors + 1;
+        if ((openPermissions.size || openForms.size) && consecutiveReconcileErrors < 3) return;
+        if (await evaluateIdle(session)) return;
+        // /command returns 204 for both synchronous commands and queued prompts.
+        // An empty inbox and two quiet polls distinguish immediate commands
+        // from model work. Never treat a busy session or unknown inbox as done.
+        if (opts.slashCommand && !sawBusySincePrompt && reconciled && busyTime(session) <= idleTime(session)) {
+          const inbox = await this.apiRequest<{ data?: unknown[] }>('GET', `/api/session/${encodeURIComponent(sessionId)}/inbox`);
+          if (finished || sawBusySincePrompt) return;
+          if (inbox?.data?.length === 0) {
+            if (++commandQuietPolls >= 2) {
+              textBuf ||= 'OpenCode 已接受该命令，未产生新的模型轮次。';
+              void finish('completed');
+            }
+          } else commandQuietPolls = 0;
+        }
+      } catch (err) {
+        consecutivePollErrors += 1;
+        if (consecutivePollErrors >= 5 && (!this.serverProc || this.serverProc.exitCode !== null)) {
+          void finish('failed', err instanceof Error ? err.message : 'OpenCode 服务连接断开');
+        }
+      } finally {
+        pollInFlight = false;
+      }
+    };
+
+    let lastQueuedId = '';
+    const recordQueuedMessage = (queued?: { id?: string; sessionID?: string }) => {
+      if (!finished && queued?.id && queued.id !== lastQueuedId && (!queued.sessionID || queued.sessionID === sessionId)) {
+        lastQueuedId = queued.id;
+        callbacks.onSessionReady(sessionId, queued.id);
+      }
+    };
+
+    void (async () => {
+      try {
+        // Let the coordinator register the handle before any validation failure
+        // can synchronously call onDone and remove it again.
+        await Promise.resolve();
+        if (finished) return;
+        const readOnly = opts.mode === 'read-only';
+        const agent = opts.agent?.trim() || (readOnly ? 'plan' : '');
+        if (readOnly && !['plan', 'explore'].includes(agent)) {
+          throw new Error('OpenCode 只读任务仅允许 plan 或 explore。');
+        }
+        if (!fs.existsSync(opts.workdir)) throw new Error('OpenCode 派单目录不存在，请检查原工作区。');
         await this.ensureServer();
-        if (finished || interrupted) {
-          void finish('aborted');
-          return;
-        }
+        if (finished) return;
         await this.warmLocation(opts.workdir);
-        if (finished || interrupted) {
-          void finish('aborted');
-          return;
+        if (finished) return;
+        const q = new URLSearchParams({ 'location[directory]': opts.workdir }).toString();
+        const root = `/api/session/${encodeURIComponent(sessionId)}`;
+        const previous = sessionId ? await this.readSession(sessionId) : undefined;
+        if (finished) return;
+        if (previous) {
+          verifyLocation(previous, opts.workdir);
+          if (busyTime(previous) > idleTime(previous)) throw new Error('OpenCode 原生会话仍在运行，无法续跑。');
+          prevTimeIdle = idleTime(previous);
+          priorLastAssistantId = (await this.latestMessage(sessionId, 'assistant'))?.id || '';
         }
 
-        // Resolve model & variant: even when model follows CLI default, honor user's chosen thinking variant!
-        let parsedModel = opts.model ? parseModelString(opts.model) : null;
-        if (!parsedModel && opts.variant) {
-          let fallbackDefault = this.cachedInspect?.status.defaultModel || '';
-          if (!fallbackDefault) {
-            try {
-              const q = new URLSearchParams({ 'location[directory]': opts.workdir }).toString();
-              const defRes = await this.apiRequest<{ data?: { providerID?: string; id?: string } | null }>(
-                'GET',
-                `/api/model/default?${q}`,
-              );
-              if (defRes?.data?.providerID && defRes.data.id) {
-                fallbackDefault = `${defRes.data.providerID}/${defRes.data.id}`;
-              }
-            } catch {
-              // ignore
-            }
-          }
-          if (fallbackDefault) parsedModel = parseModelString(fallbackDefault);
-        }
-        if (finished || interrupted) {
-          void finish('aborted');
-          return;
-        }
-        const modelRef = parsedModel
-          ? {
-              providerID: parsedModel.providerID,
-              id: parsedModel.id,
-              ...(opts.variant ? { variant: opts.variant } : {}),
-            }
-          : undefined;
-
-        // Enforce read-only agent when mode === 'read-only'
-        let effectiveAgent = opts.agent || '';
-        let effectivePrompt = opts.prompt;
-        if (opts.mode === 'read-only') {
-          const availableAgents = this.cachedInspect?.capabilities.agents.map((a) => a.id) || [];
-          const readonlyAgents = new Set(['plan', 'explore', 'review', 'ask']);
-          if (!readonlyAgents.has(effectiveAgent.toLowerCase())) {
-            if (availableAgents.includes('plan')) effectiveAgent = 'plan';
-            else if (availableAgents.includes('explore')) effectiveAgent = 'explore';
-            else effectiveAgent = 'plan';
-          }
-          effectivePrompt = `[只读审查模式：严禁修改、新建或删除任何文件，仅允许只读分析与检查]\n\n${opts.prompt}`;
+        let permissions: NativeRule[] | undefined;
+        if (readOnly) {
+          const agents = await this.apiRequest<{ data?: Array<{ id: string; permissions?: NativeRule[] }> }>(
+            'GET', `/api/agent?${q}`,
+          );
+          const agentRules = agents?.data?.find((a) => a.id === agent)?.permissions;
+          if (!agentRules?.length) throw new Error('无法确认 OpenCode 只读 Agent 的权限，已取消派单。');
+          permissions = readOnlyPermissions(agentRules);
+          if (previous) verifyReadOnly(previous, permissions);
         }
 
-        if (!sessionId) {
-          const created = await this.apiRequest<{ data?: { id?: string } }>('POST', '/api/session', {
+        // Resolve from the actual destination, never another project's cached model.
+        // The native API requires a concrete model to replace a previous selection.
+        let model = opts.model ? parseModelString(opts.model) : null;
+        if (opts.model && !model) throw new Error('无效的 OpenCode 模型，应为 provider/model。');
+        if (!model && (opts.variant || previous?.model)) {
+          const res = await this.apiRequest<{ data?: NativeSession['model'] }>('GET', `/api/model/default?${q}`);
+          if (!res?.data?.id || !res.data.providerID) throw new Error('无法获取当前工作区的默认模型，请明确选择模型。');
+          model = { id: res.data.id, providerID: res.data.providerID };
+        }
+        const modelRef = model ? { ...model, ...(opts.variant ? { variant: opts.variant } : {}) } : undefined;
+        if (finished) return;
+        if (!previous) {
+          const created = await this.apiRequest<{ data: NativeSession }>('POST', '/api/session', {
             title: opts.title.slice(0, 120),
             location: { directory: opts.workdir },
-            ...(effectiveAgent ? { agent: effectiveAgent } : {}),
+            ...(agent ? { agent } : {}),
             ...(modelRef ? { model: modelRef } : {}),
+            ...(permissions ? { permissions } : {}),
           });
           sessionId = String(created?.data?.id || '');
           if (!sessionId) throw new Error('OpenCode 未返回会话 ID');
+          if (finished) return;
+          if (permissions) verifyReadOnly(created.data, permissions);
+          if (created.data.location) verifyLocation(created.data, opts.workdir);
         } else {
-          // Capture previous idle timestamp & last assistant message ID so resumed turns never reuse prior-turn state
-          try {
-            const [prev, prevMsgs] = await Promise.all([
-              this.apiRequest<{ data?: Record<string, unknown> }>('GET', `/api/session/${encodeURIComponent(sessionId)}`),
-              this.apiRequest<{ data?: Array<Record<string, unknown>> }>(
-                'GET',
-                `/api/session/${encodeURIComponent(sessionId)}/message`,
-              ).catch(() => ({ data: [] })),
-            ]);
-            const ps = prev?.data;
-            if (ps) {
-              prevTimeIdle = Number(ps.timeIdle || (ps.time as Record<string, unknown>)?.idle || 0);
-            }
-            const lastA = [...(prevMsgs?.data || [])].reverse().find((m) => m.type === 'assistant');
-            if (lastA?.id) priorLastAssistantId = String(lastA.id);
-          } catch {
-            prevTimeIdle = 0;
+          if (modelRef && (previous.model?.providerID !== modelRef.providerID ||
+              previous.model.id !== modelRef.id || (previous.model.variant || 'default') !== (modelRef.variant || 'default'))) {
+            await this.apiRequest('POST', `${root}/model`, { model: modelRef });
           }
-          if (finished || interrupted) {
-            void finish('aborted');
-            return;
-          }
-          if (modelRef) {
-            await this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/model`, { model: modelRef });
-          }
-          if (effectiveAgent) {
-            await this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/agent`, { agent: effectiveAgent });
-          }
+          if (finished) return;
+          if (agent) await this.apiRequest('POST', `${root}/agent`, { agent });
         }
 
-        if (finished || interrupted) {
-          void finish('aborted');
-          return;
-        }
-
-        // Attach SSE listener BEFORE posting prompt so no early events are missed
+        if (finished) return;
+        // Register before submission: fast commands may emit events before HTTP returns.
         listener = { dispatchId: opts.dispatchId, sessionId, onEvent: handleEvent };
         let set = this.sessionListeners.get(sessionId);
         if (!set) {
@@ -2028,67 +2567,20 @@ export class OpenCodeBridge {
         }
         set.add(listener);
         callbacks.onSessionReady(sessionId);
-
         promptSentMs = Date.now();
-        await this.sendPrompt(sessionId, effectivePrompt, 'steer', opts.attachments);
-        if (finished || interrupted) {
-          void finish('aborted');
-          return;
-        }
-
-        // Safety fallback poll every 3s: reconciles pending permissions/forms against the daemon API
-        // (so missed SSE replies never strand a turn in running forever) and finishes on fresh idle.
-        pollTimer = setInterval(async () => {
-          if (finished || !sessionId || pollInFlight) return;
-          pollInFlight = true;
-          try {
-            const sRes = await this.apiRequest<{ data?: Record<string, unknown> }>(
-              'GET',
-              `/api/session/${encodeURIComponent(sessionId)}`,
-            );
-            consecutivePollErrors = 0;
-            // Reconcile pending permissions/forms on every poll so missed SSE ask/reply events
-            // can never strand a turn (or hide an approval) forever.
-            const reconciled = await reconcilePendingQuestions(sessionId);
-            if (finished) return;
-            if (reconciled) consecutiveReconcileErrors = 0;
-            else consecutiveReconcileErrors += 1;
-            const s = sRes?.data;
-            if (!s) return;
-            const timeIdle = Number(s.timeIdle || (s.time as Record<string, unknown>)?.idle || 0);
-            const timeBusy = Number(s.timeBusy || (s.time as Record<string, unknown>)?.busy || 0);
-            const outcome = String(s.idleOutcome || s.idle_outcome || '');
-            if (timeBusy >= promptSentMs - 1000 && timeBusy > prevTimeIdle) {
-              sawBusySincePrompt = true;
-            }
-            const isFreshIdle =
-              timeIdle > 0 &&
-              timeIdle >= timeBusy &&
-              (timeIdle > Math.max(prevTimeIdle, promptSentMs - 500) || (sawBusySincePrompt && timeIdle > prevTimeIdle));
-            if (isFreshIdle) {
-              const noLocalPending = openPermissions.size === 0 && openForms.size === 0;
-              if (noLocalPending || (!reconciled && consecutiveReconcileErrors >= 3)) {
-                if (!noLocalPending) {
-                  openPermissions.clear();
-                  openForms.clear();
-                }
-                if (interrupted || outcome === 'interrupted') void finish('aborted');
-                else if (outcome === 'failed') void finish('failed', 'OpenCode 执行未成功');
-                else void finish('completed');
-              }
-            }
-          } catch (err) {
-            consecutivePollErrors += 1;
-            if (consecutivePollErrors >= 5 && (!this.serverProc || this.serverProc.exitCode !== null)) {
-              void finish('failed', err instanceof Error ? err.message : 'OpenCode 服务连接断开');
-            }
-          } finally {
-            pollInFlight = false;
-          }
-        }, 3000);
+        const command = opts.slashCommand;
+        const prompt = readOnly ? `[只读审查模式：严禁修改、新建或删除任何文件，仅允许只读分析与检查]\n\n${opts.prompt}` : opts.prompt;
+        submitting = command
+          ? this.apiRequest<void>('POST', `/api/session/${encodeURIComponent(sessionId)}/command`, {
+              name: command.name.replace(/^\//, ''), text: command.text, delivery: 'steer',
+            })
+          : this.sendPrompt(sessionId, prompt, 'steer', opts.attachments).then((res) => recordQueuedMessage(res?.data));
+        await submitting;
+        submitting = undefined;
+        if (!finished) pollTimer = setInterval(() => void poll(), 3000);
       } catch (err) {
-        if (interrupted) void finish('aborted');
-        else void finish('failed', err instanceof Error ? err.message : String(err));
+        submitting = undefined;
+        if (!finished) void finish('failed', err instanceof Error ? err.message : String(err));
       }
     })();
 
@@ -2098,9 +2590,13 @@ export class OpenCodeBridge {
         return sessionId;
       },
       steer: async (message: string, delivery: 'steer' | 'queue' = 'steer', attachments?: StoredAttachment[]) => {
-        if (finished || !sessionId) return { ok: false, error: '当前 OpenCode 会话未就绪或已结束' };
+        if (finished || !sessionId || !promptSentMs || submitting || stopPending) {
+          return { ok: false, error: '当前 OpenCode 会话未就绪、正在停止或已结束' };
+        }
         try {
-          await this.sendPrompt(sessionId, message, delivery, attachments);
+          const res = await this.sendPrompt(sessionId, message, delivery, attachments);
+          recordQueuedMessage(res?.data);
+          if (finished) return { ok: true };
           callbacks.onEvent({
             id: `oc-steer-${Date.now()}`,
             ts: Date.now(),
@@ -2115,21 +2611,36 @@ export class OpenCodeBridge {
         }
       },
       interrupt: async () => {
-        interrupted = true;
-        if (sessionId && !finished) {
-          // Reject pending permissions / cancel pending forms first so the daemon session cannot stay blocked.
-          await cleanupPendingOnDaemon('Interrupted by user', 3000);
-          try {
-            await this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/interrupt`, {});
-          } catch {
-            // ignore
-          }
+        if (finished) return;
+        if (stopPending) throw new Error('OpenCode 正在等待停止确认。');
+        if (!promptSentMs) {
+          // The startup path checks finished before dispatch. Do not interrupt
+          // an unrelated execution on a resumed session while still booting.
+          await finish('aborted');
+          return;
         }
-        if (!finished && !interruptTimer) {
-          interruptTimer = setTimeout(() => {
-            interruptTimer = null;
-            if (!finished) void finish('aborted');
-          }, 1500);
+        stopPending = true;
+        try {
+          if (submitting) await submitting;
+          if (finished) return;
+          const res = await this.apiRequest<{ interrupted?: boolean }>(
+            'POST', `/api/session/${encodeURIComponent(sessionId)}/interrupt`, {}, 5000,
+          );
+          if (finished) return;
+          // Even an accepted request must not release the write lock before
+          // the terminal SSE event or a fresh idle snapshot confirms shutdown.
+          if (res?.interrupted === true) {
+            for (let i = 0; i < 10 && !finished; i++) await new Promise((r) => setTimeout(r, 100));
+          }
+          if (!finished) await evaluateIdle(await this.readSession(sessionId));
+          if (!finished) throw new Error('尚未收到当前轮次的停止确认');
+        } catch (err) {
+          if (!finished) {
+            const reason = err instanceof Error ? err.message : String(err);
+            throw new Error(`OpenCode 停止未确认，任务仍在监管中，请稍后重试。${reason}`);
+          }
+        } finally {
+          stopPending = false;
         }
       },
       answerQuestion: async (questionId: string, answers: Record<string, string[]> | string) => {
@@ -2148,25 +2659,7 @@ export class OpenCodeBridge {
         }
         const formEntry = openForms.get(questionId);
         if (formEntry) {
-          const answerObj: Record<string, unknown> = {};
-          const knownIds = formEntry.fieldIds.length > 0 ? formEntry.fieldIds : ['value'];
-          if (typeof answers === 'string') {
-            for (const fid of knownIds) answerObj[fid] = answers;
-          } else {
-            for (const [k, v] of Object.entries(answers)) {
-              const targetKey = k === 'answer' && knownIds[0] ? knownIds[0] : k;
-              answerObj[targetKey] = Array.isArray(v) ? (v.length === 1 ? v[0] : v) : v;
-            }
-            for (const fid of knownIds) {
-              if (!(fid in answerObj)) {
-                const firstVal = Object.values(answers).flat();
-                if (firstVal.length > 0) answerObj[fid] = firstVal.length === 1 ? firstVal[0] : firstVal;
-              }
-            }
-          }
-          if (Object.keys(answerObj).length === 0 || Object.values(answerObj).every((v) => v === '' || v == null)) {
-            throw new Error('请填写回答内容。');
-          }
+          const answerObj = formAnswer(formEntry.fields, answers);
           await this.apiRequest(
             'POST',
             `/api/session/${encodeURIComponent(sessionId)}/form/${encodeURIComponent(formEntry.formId)}/reply`,
@@ -2181,22 +2674,74 @@ export class OpenCodeBridge {
     };
   }
 
-  async deleteNativeSession(sessionId: string): Promise<{ ok: boolean }> {
+  async deleteNativeSession(
+    sessionId: string,
+    canDeleteSessionId?: (id: string) => boolean,
+  ): Promise<{ ok: boolean; error?: string }> {
     const sid = (sessionId || '').trim();
     if (!sid || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/.test(sid)) return { ok: false };
     let apiDeleted = false;
-    try {
-      await this.ensureServer();
-      await this.apiRequest('DELETE', `/api/session/${encodeURIComponent(sid)}`);
-      apiDeleted = true;
-    } catch {
-      // Fallback to direct SQLite cleanup below if API is unreachable or returned 404
+    let hadError = false;
+    const dbPath = opencodeDbPath();
+
+    // Before using OpenCode's recursive HTTP DELETE API, probe the SQLite session tree read-only
+    // to check whether ANY descendant is still referenced by another kept dispatch. If so, skip
+    // HTTP DELETE (which would cascade-wipe protected subtrees) and run selective SQLite deletion below.
+    // Without a readable session tree a recursive HTTP deletion cannot be scoped
+    // to the sessions included in a cleanup preview.
+    let hasProtectedDescendant = Boolean(canDeleteSessionId && !fs.existsSync(dbPath));
+    if (canDeleteSessionId && fs.existsSync(dbPath)) {
+      let roDb: DatabaseSync | null = null;
+      try {
+        roDb = new DatabaseSync(dbPath, { open: true, readOnly: true });
+        roDb.exec('PRAGMA busy_timeout = 2000;');
+        const rows = roDb
+          .prepare(
+            `WITH RECURSIVE sub(id) AS (
+               SELECT id FROM session_v2 WHERE id = ?
+               UNION
+               SELECT s.id FROM session_v2 s JOIN sub ON s.parent_id = sub.id
+             )
+             SELECT id FROM sub`,
+          )
+          .all(sid) as Array<{ id?: string }>;
+        if (!rows.length) hasProtectedDescendant = true;
+        for (const r of rows) {
+          const id = String(r.id || '');
+          if (id && id !== sid && !canDeleteSessionId(id)) {
+            hasProtectedDescendant = true;
+            break;
+          }
+        }
+      } catch {
+        // Fail safe: if we cannot verify descendants read-only, do not fire recursive HTTP DELETE.
+        hasProtectedDescendant = true;
+      } finally {
+        try {
+          roDb?.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    // Only use the HTTP API when the OpenCode daemon is already running and no descendant needs protection;
+    // never spawn a ~500MB resident daemon just to delete a historical session.
+    if (!hasProtectedDescendant && this.isServerAlive()) {
+      const releaseOp = this.beginDaemonOp(true);
+      try {
+        await this.apiRequest('DELETE', `/api/session/${encodeURIComponent(sid)}`);
+        apiDeleted = true;
+      } catch {
+        // Fallback to direct SQLite cleanup below if API is unreachable or returned 404
+      } finally {
+        releaseOp();
+      }
     }
 
     // Avoid unnecessary SQLite write contention when the live OpenCode daemon already deleted it
     if (apiDeleted) return { ok: true };
 
-    const dbPath = opencodeDbPath();
     if (fs.existsSync(dbPath)) {
       let db: DatabaseSync | null = null;
       try {
@@ -2206,25 +2751,66 @@ export class OpenCodeBridge {
         try {
           const treeRows = db
             .prepare(
-              `WITH RECURSIVE sub(id) AS (
-                 SELECT id FROM session_v2 WHERE id = ?
-                 UNION ALL
-                 SELECT s.id FROM session_v2 s JOIN sub ON s.parent_id = sub.id
+              `WITH RECURSIVE sub(id, parent_id) AS (
+                 SELECT id, parent_id FROM session_v2 WHERE id = ?
+                 UNION
+                 SELECT s.id, s.parent_id FROM session_v2 s JOIN sub ON s.parent_id = sub.id
                )
-               SELECT id FROM sub`,
+               SELECT id, parent_id FROM sub`,
             )
-            .all(sid) as Array<{ id?: string }>;
-          const ids = treeRows.map((r) => String(r.id || '')).filter(Boolean);
-          for (const id of ids.reverse()) {
-            try {
-              db.prepare('DELETE FROM event_sequence WHERE aggregate_id = ?').run(id);
-            } catch {
-              // ignore optional table
+            .all(sid) as Array<{ id?: string; parent_id?: string | null }>;
+          const childrenByParent = new Map<string, string[]>();
+          const knownIds = new Set<string>();
+          for (const row of treeRows) {
+            const id = String(row.id || '');
+            const parentId = row.parent_id == null ? '' : String(row.parent_id);
+            if (!id) continue;
+            knownIds.add(id);
+            if (parentId) {
+              const list = childrenByParent.get(parentId) || [];
+              list.push(id);
+              childrenByParent.set(parentId, list);
             }
-            try {
-              db.prepare('DELETE FROM job WHERE aggregate_id = ?').run(id);
-            } catch {
-              // ignore optional table
+          }
+
+          // Top-down DFS from sid: stopping at any protected node preserves BOTH the protected node
+          // AND its entire descendant subtree (e.g. P -> A(protected) -> B keeps both A and B intact!).
+          const deletableOrder: string[] = [];
+          const protectedRoots = new Set<string>();
+          const visited = new Set<string>();
+          const walk = (id: string) => {
+            if (!knownIds.has(id) || visited.has(id)) return;
+            visited.add(id);
+            if (id !== sid && canDeleteSessionId && !canDeleteSessionId(id)) {
+              protectedRoots.add(id);
+              return;
+            }
+            deletableOrder.push(id);
+            for (const childId of childrenByParent.get(id) || []) {
+              walk(childId);
+            }
+          };
+          walk(sid);
+
+          // Detach protected roots from their deleted parent BEFORE deleting parent rows.
+          for (const pid of protectedRoots) {
+            db.prepare('UPDATE session_v2 SET parent_id = NULL WHERE id = ?').run(pid);
+          }
+
+          for (const id of deletableOrder.reverse()) {
+            const auxDeletes = [
+              ['DELETE FROM event_sequence WHERE aggregate_id = ?', [id]],
+              ['DELETE FROM job WHERE session_id = ? OR child_session_id = ?', [id, id]],
+              ['DELETE FROM blob_v2 WHERE session_id = ?', [id]],
+              ['DELETE FROM artifact WHERE session_id = ?', [id]],
+              ['DELETE FROM automation WHERE session_id = ?', [id]],
+            ] as const;
+            for (const [sql, params] of auxDeletes) {
+              try {
+                db.prepare(sql).run(...params);
+              } catch {
+                // ignore optional table/column across OpenCode schema versions
+              }
             }
             const res = db.prepare('DELETE FROM session_v2 WHERE id = ?').run(id);
             if (Number(res.changes) > 0) apiDeleted = true;
@@ -2238,8 +2824,12 @@ export class OpenCodeBridge {
           }
           throw err;
         }
-      } catch {
-        // ignore if locked or missing
+      } catch (err) {
+        hadError = true;
+        return {
+          ok: false,
+          error: `OpenCode 数据库写入失败：${err instanceof Error ? err.message : String(err)}`,
+        };
       } finally {
         try {
           db?.close();
@@ -2249,6 +2839,6 @@ export class OpenCodeBridge {
       }
     }
 
-    return { ok: apiDeleted };
+    return { ok: apiDeleted, ...(hadError ? { error: 'OpenCode 原生会话删除失败' } : {}) };
   }
 }

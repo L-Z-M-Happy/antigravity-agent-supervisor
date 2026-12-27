@@ -9,9 +9,36 @@ export type CodexSandbox = 'inherit' | 'read-only' | 'workspace-write' | 'danger
 export type CodexApproval = 'inherit' | 'untrusted' | 'on-request' | 'never';
 export type TaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'aborted';
 
-export interface AttachmentUpload {
-  name: string;
-  data: string;
+export type AttachmentUpload = { name: string; data: string } | { name: string; upload_id: string };
+
+export type ResourceMode = 'eco' | 'balanced' | 'performance';
+export const RESOURCE_MODES = {
+  eco: { inspectIdleMs: 5_000, workIdleMs: 15_000 },
+  balanced: { inspectIdleMs: 15_000, workIdleMs: 60_000 },
+  performance: { inspectIdleMs: 60_000, workIdleMs: 300_000 },
+} as const satisfies Record<ResourceMode, { inspectIdleMs: number; workIdleMs: number }>;
+
+export interface ResourceProcess {
+  pid: number;
+  parentPid: number;
+  role: 'server' | 'notifier' | 'codex' | 'opencode';
+  kind: string;
+  bytes: number | null;
+  status: 'resident' | 'busy' | 'idle' | 'starting' | 'stopping' | 'stuck';
+  idleDeadlineMs?: number;
+}
+
+export interface ResourceSnapshot {
+  mode: ResourceMode;
+  inspectIdleMs: number;
+  workIdleMs: number;
+  sampledAtMs: number;
+  metric: 'pss' | 'rss';
+  totalBytes: number;
+  partial: boolean;
+  processes: ResourceProcess[];
+  warnings: string[];
+  message?: string;
 }
 
 /** Per-field change counters used by stream_task so unchanged large payloads are never resent. */
@@ -100,6 +127,9 @@ export interface QuestionOption {
 }
 
 export interface QuestionField {
+  isSecret?: boolean;
+  type?: string;
+  required?: boolean;
   id: string;
   label: string;
   prompt?: string;
@@ -273,6 +303,10 @@ export interface DispatchRecord {
   status: TaskStatus;
   mode: TaskMode;
   prompt: string;
+  attachmentNames?: string[];
+  needsWorkspaceConfirmation?: boolean;
+  diffWarning?: string;
+  requestHash?: string;
   title: string;
   sourceCwd: string;
   workdir: string;
@@ -312,28 +346,13 @@ export interface DispatchRecord {
   eventCount?: number;
 }
 
-export interface AntigravityConversationInfo {
-  conversationId: string;
-  title: string;
-  cwd: string;
-  antigravityStatus: 'running' | 'idle';
-  lastModifiedMs: number;
-  taskCount: number;
-  runningTaskCount: number;
-  codexCount: number;
-  opencodeCount: number;
-  isLatestActive?: boolean;
-}
-
 export interface SupervisorSnapshot {
   changed: boolean;
   fingerprint: string;
   serverTimeMs: number;
   conversationId: string;
   conversationTitle?: string;
-  latestActiveConversationId?: string;
-  conversations?: AntigravityConversationInfo[];
-  historyScope: 'current' | 'all';
+  historyScope: 'current';
   query: string;
   focusDispatchId?: string;
   executors: {
@@ -354,4 +373,19 @@ export interface SupervisorSnapshot {
   pendingQuestions: PendingQuestion[];
   activeCwd: string;
   notifierActive?: boolean;
+}
+
+/** Only returned to the explicit all-conversations view in the cleanup dialog. */
+export interface DispatchConversation {
+  conversationId: string;
+  title: string;
+  updatedMs: number;
+  sessions: Array<{
+    dispatchId: string;
+    executor: Executor | '';
+    title: string;
+    cwd: string;
+    status: TaskStatus;
+    turnCount: number;
+  }>;
 }

@@ -15,24 +15,6 @@ const built = await esbuild.build({
     sourcefile: 'app.ts',
     loader: 'ts',
   },
-  plugins: [
-    {
-      name: 'ext-apps-singlefile',
-      setup(build) {
-        build.onResolve({ filter: /^@modelcontextprotocol\/ext-apps$/ }, () => ({
-          path: 'sdk',
-          namespace: 'ext-apps-singlefile',
-        }));
-        build.onLoad({ filter: /.*/, namespace: 'ext-apps-singlefile' }, () => ({
-          contents: fs.readFileSync(
-            path.join(pluginRoot, 'node_modules/@modelcontextprotocol/ext-apps/dist/src/app-with-deps.js'),
-            'utf8',
-          ),
-          loader: 'js',
-        }));
-      },
-    },
-  ],
   bundle: true,
   format: 'iife',
   target: 'es2020',
@@ -41,7 +23,11 @@ const built = await esbuild.build({
 });
 
 const js = built.outputFiles[0].text.replace(/<\/script>/gi, '<\\/script>');
-const css = fs.readFileSync(path.join(here, 'styles.css'), 'utf8').replace(/<\/style>/gi, '<\\/style>');
+const cssBuilt = await esbuild.transform(fs.readFileSync(path.join(here, 'styles.css'), 'utf8'), {
+  loader: 'css',
+  minify: true,
+});
+const css = cssBuilt.code.replace(/<\/style>/gi, '<\\/style>');
 const logoSvg = fs.readFileSync(path.join(pluginRoot, 'assets', 'logo.svg'), 'utf8').trim();
 
 const html = `<!doctype html>
@@ -78,6 +64,15 @@ const html = `<!doctype html>
 
       <button type="button" class="quiet-pill" id="btn-quota" title="查看实时额度与用量统计">
         <span class="hide-xs">额度</span><strong id="quota-val">—</strong>
+        <svg class="quota-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <circle cx="8" cy="8" r="6"/><path d="M8 2v6h6"/>
+        </svg>
+      </button>
+      <button type="button" class="ghost-btn" id="btn-resources" title="资源监控与空闲进程管理" aria-label="资源监控" aria-haspopup="dialog" aria-controls="modal-resources">
+        <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M1 9h4l2.5-6 3 12 2.5-6h4"/>
+        </svg>
+        <span>资源</span>
       </button>
 
       <button type="button" class="ghost-btn" id="btn-sessions" title="会话管理与清除历史">
@@ -110,14 +105,12 @@ const html = `<!doctype html>
       </nav>
     </div>
     <div class="subbar-right">
-      <button type="button" class="conv-bind-btn" id="btn-conv-bind" aria-expanded="false" title="当前已登记的反重力对话（点击切换独立隔离视图）">
+      <span class="conv-current" id="conv-current" title="当前反重力对话">
         <span class="conv-bind-ico" aria-hidden="true">
           <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 9.5l3-3"/><path d="M9 5.5l1.2-1.2a2.5 2.5 0 0 1 3.5 3.5L12.5 9"/><path d="M7 10.5l-1.2 1.2a2.5 2.5 0 1 1-3.5-3.5L3.5 7"/></svg>
         </span>
         <span class="conv-bind-label" id="conv-bind-label">当前对话</span>
-        <span class="conv-bind-hint-dot" id="conv-bind-hint-dot" hidden title="有其他反重力对话处于活跃或运行状态"></span>
-        <svg class="chev" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></svg>
-      </button>
+      </span>
       <button type="button" class="quiet-pill" id="btn-workspace" title="点击切换 Git 工作区策略：智能 / Worktree / 原地">
         <span id="ws-val">智能工作区</span>
       </button>
@@ -129,7 +122,6 @@ const html = `<!doctype html>
         </svg>
       </button>
     </div>
-    <div class="conv-bind-popover" id="conv-bind-popover" hidden></div>
     <div class="turn-jump-popover" id="turn-jump-popover" hidden></div>
   </div>
 
@@ -158,6 +150,7 @@ const html = `<!doctype html>
 
     <div class="composer-card" id="composer-card">
       <div class="composer-attachments" id="composer-attachments" aria-label="待发送附件" hidden></div>
+      <div class="composer-upload" id="composer-upload" role="status"></div>
       <div class="composer-error" id="composer-error" role="alert" hidden></div>
       <div class="composer-input-row">
         <textarea class="composer-input" id="composer-input" rows="1" placeholder="输入任务指令，或对当前会话继续追问 / 运行中插队…"></textarea>
@@ -201,7 +194,10 @@ const html = `<!doctype html>
           </button>
         </div>
 
-        <div style="display:flex;align-items:center;gap:5px">
+        <div class="composer-right">
+          <button type="button" class="inline-trigger mode-trigger" id="btn-composer-mode" title="点击切换发送模式：续聊 → 新建会话 → 只读审查">
+            <span class="inline-trigger-label" id="composer-mode-label">续聊</span>
+          </button>
           <button type="button" class="inline-trigger perm-trigger" id="btn-codex-perm" aria-expanded="false" hidden title="设置 Codex 会话权限（沙盒与审批策略）">
             <svg class="perm-ico" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8 13 3.8v4c0 3.2-2.1 5.6-5 6.5-2.9-.9-5-3.3-5-6.5v-4L8 1.8Z"/></svg>
             <span class="inline-trigger-label" id="codex-perm-label">默认权限</span>
@@ -226,6 +222,37 @@ const html = `<!doctype html>
   <div class="modal-foot">
     <button type="button" class="btn subtle" id="modal-quota-refresh">刷新数据</button>
     <button type="button" class="btn primary" id="modal-quota-ok">关闭</button>
+  </div>
+</dialog>
+
+<dialog class="modal" id="modal-resources" aria-labelledby="resource-title">
+  <div class="modal-head">
+    <h3 id="resource-title">资源监控</h3>
+    <span id="resource-sample"></span>
+    <button type="button" class="ghost-btn" id="resource-close" aria-label="关闭资源监控">✕</button>
+  </div>
+  <div class="modal-body">
+    <section id="resource-overview" aria-label="内存占用">
+      <div class="resource-caption"><span>监管器总内存</span><span id="resource-metric"></span></div>
+      <div class="resource-summary"><strong id="resource-total">—</strong><span id="resource-count"></span></div>
+      <div id="resource-meter" aria-hidden="true"></div>
+    </section>
+    <div id="resource-processes"></div>
+    <div id="resource-warnings" role="alert" hidden></div>
+    <section aria-label="资源模式">
+      <div class="resource-caption"><span>资源模式</span><span>全局生效</span></div>
+      <div class="resource-modes" role="group" aria-label="切换资源模式">
+        <button type="button" data-resource-mode="eco" aria-pressed="false" disabled>节能</button>
+        <button type="button" data-resource-mode="balanced" aria-pressed="false" disabled>均衡</button>
+        <button type="button" data-resource-mode="performance" aria-pressed="false" disabled>性能</button>
+      </div>
+      <p id="resource-policy"></p>
+    </section>
+    <div id="resource-feedback" class="sess-feedback" role="status" hidden></div>
+  </div>
+  <div class="modal-foot">
+    <button type="button" class="btn subtle" id="resource-release" disabled>释放空闲进程</button>
+    <button type="button" class="btn primary" id="resource-done">关闭</button>
   </div>
 </dialog>
 

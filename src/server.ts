@@ -1,12 +1,17 @@
+import { version as PLUGIN_VERSION } from '../package.json';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { RootsListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { RESOURCE_MIME_TYPE, RESOURCE_URI_META_KEY } from '@modelcontextprotocol/ext-apps/server';
 import { z } from 'zod';
 import { SupervisorCoordinator, type CallScope } from './coordinator.js';
+import { AttachmentStager, UPLOAD_CHUNK_BYTES, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_COUNT, MAX_TOTAL_ATTACHMENT_BYTES } from './attachments.js';
 import type {
+  AttachmentUpload,
   CodexApproval,
   CodexSandbox,
   CodexSpeed,
@@ -34,15 +39,37 @@ const PANE_META: Record<string, unknown> = {
 
 const MODEL_AND_APP_META: Record<string, unknown> = { ui: { visibility: ['model', 'app'] } };
 const APP_ONLY_META: Record<string, unknown> = { ui: { visibility: ['app'] } };
+// Per-process random capability token issued ONLY via the APP_ONLY `ui_handshake` tool (never embedded in
+// `resources/read` HTML and never returned by any model-visible tool such as `open_supervisor`).
+// Every APP_ONLY tool verifies this token as a second line of defense beyond _meta.ui.visibility and hooks.
+const UI_SESSION_TOKEN = crypto.randomBytes(24).toString('hex');
+const UI_TOKEN_BUF = Buffer.from(UI_SESSION_TOKEN, 'utf8');
+const uiTokenField = z.string().optional();
+
+function isValidUiToken(raw: unknown): boolean {
+  if (typeof raw !== 'string' || !raw) return false;
+  const buf = Buffer.from(raw, 'utf8');
+  if (buf.length !== UI_TOKEN_BUF.length) return false;
+  return crypto.timingSafeEqual(buf, UI_TOKEN_BUF);
+}
+
+function requireUiToken(raw: unknown): void {
+  if (!isValidUiToken(raw)) {
+    throw new Error('该操作仅允许由用户在 Agent监管器 侧边栏面板内触发，已拒绝模型直接调用。');
+  }
+}
 const attachmentsSchema = z
   .array(
-    z.object({
-      name: z.string().min(1).max(255),
-      data: z.string(),
-    }),
+    z.union([
+      z.object({ name: z.string().min(1).max(255), data: z.string() }),
+      z.object({ name: z.string().min(1).max(255), upload_id: z.string().uuid() }),
+    ]),
   )
+  .max(MAX_ATTACHMENT_COUNT)
   .optional()
-  .describe('侧边栏上传的附件，包含原文件名和 Base64 内容（不限制数量与总大小）。');
+  .describe(
+    `侧边栏上传的附件，包含原文件名和 Base64 内容（单次最多 ${MAX_ATTACHMENT_COUNT} 个文件，单文件 ≤ ${Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024))} MiB，总计 ≤ ${Math.round(MAX_TOTAL_ATTACHMENT_BYTES / (1024 * 1024))} MiB）。`,
+  );
 
 function requireScope(args: { conversation_id?: string; cwd?: string }, requireCwd = false): CallScope {
   const conversationId = (args.conversation_id || '').trim();
@@ -53,18 +80,31 @@ function requireScope(args: { conversation_id?: string; cwd?: string }, requireC
 }
 
 const coordinator = new SupervisorCoordinator();
+const stager = new AttachmentStager(coordinator.store.dataDir);
+function uploadScope(args: { conversation_id?: string; cwd?: string }): string {
+  const scope = requireScope(args, true);
+  return JSON.stringify([scope.conversationId, path.resolve(scope.cwd!)]);
+}
+function uploadsFor(args: { conversation_id?: string; cwd?: string; attachments?: AttachmentUpload[]; _ui_token?: string }) {
+  const uploads = args.attachments ?? [];
+  if (uploads.some(u => 'upload_id' in u)) {
+    requireUiToken(args._ui_token);
+    return stager.resolve(uploadScope(args), uploads);
+  }
+  return stager.resolve('', uploads);
+}
 
 const server = new McpServer(
   {
     name: 'agent-supervisor',
-    version: '1.0.0',
+    version: PLUGIN_VERSION,
   },
   {
     instructions:
       'Agent监管器 (Agent Supervisor) dispatches and supervises local Codex and OpenCode tasks with live progress, ' +
       'unified Diff code review, model/thinking selection, context length monitoring & compaction, and quota tracking. ' +
       'Use open_supervisor to open the side pane or launch a new scoped task, continue_task to follow up in the same ' +
-      'session, steer_task to inject mid-turn guidance, reply_question for user decisions/approvals, cancel_task to ' +
+      'session, steer_task for mid-turn guidance, ask users to approve in the panel, cancel_task to ' +
       'stop a run, get_task_status and get_task_diff to inspect progress and diffs, set_executor to switch between ' +
       'codex and opencode, and list_models to read live models, reasoning efforts, and OpenCode agents/commands.',
   },
@@ -86,13 +126,27 @@ function errResult(err: unknown) {
   };
 }
 
+let cachedAppHtml: { target: string; mtimeMs: number; size: number; html: string } | null = null;
+
 function readAppHtml(): string {
   const override = process.env.AGENT_SUPERVISOR_UI_HTML?.trim();
   const target = override && fs.existsSync(override) ? override : path.join(PLUGIN_ROOT, 'ui', 'app.html');
-  if (!fs.existsSync(target)) {
+  try {
+    const st = fs.statSync(target);
+    if (
+      cachedAppHtml &&
+      cachedAppHtml.target === target &&
+      cachedAppHtml.mtimeMs === st.mtimeMs &&
+      cachedAppHtml.size === st.size
+    ) {
+      return cachedAppHtml.html;
+    }
+    const html = fs.readFileSync(target, 'utf8');
+    cachedAppHtml = { target, mtimeMs: st.mtimeMs, size: st.size, html };
+    return html;
+  } catch {
     return '<!doctype html><html><body><p>Agent监管器 UI 尚未构建，请运行 npm run build。</p></body></html>';
   }
-  return fs.readFileSync(target, 'utf8');
 }
 
 function addTool<T extends z.ZodRawShape>(
@@ -124,7 +178,13 @@ function addTool<T extends z.ZodRawShape>(
       annotations: config.annotations,
       _meta: config.meta,
     },
-    (rawArgs: unknown) => handler((rawArgs ?? {}) as z.infer<z.ZodObject<T>>),
+    (rawArgs: unknown) => {
+      if (exitInProgress) return Promise.resolve(errResult('监管器正在关闭。'));
+      if (name !== 'stream_task' && name !== 'stage_attachment' && name !== 'resource_monitor') {
+        coordinator.syncResourceMode();
+      }
+      return handler((rawArgs ?? {}) as z.infer<z.ZodObject<T>>);
+    },
   );
 }
 
@@ -135,7 +195,7 @@ server.registerResource(
   {
     description: 'Agent监管器交互面板（支持 Codex 与 OpenCode 任务监控、Diff 代码审查、选模与思考强度、上下文与额度）。',
     mimeType: RESOURCE_MIME_TYPE,
-    _meta: { ui: { prefersBorder: false } },
+    _meta: { ui: { prefersBorder: false, permissions: { clipboardWrite: {} } } },
   },
   async () => ({
     contents: [
@@ -143,7 +203,7 @@ server.registerResource(
         uri: APP_URI,
         mimeType: RESOURCE_MIME_TYPE,
         text: readAppHtml(),
-        _meta: { ui: { prefersBorder: false } },
+        _meta: { ui: { prefersBorder: false, permissions: { clipboardWrite: {} } } },
       },
     ],
   }),
@@ -166,36 +226,46 @@ addTool(
       cwd: z.string().optional().describe('目标工作区绝对路径。'),
       executor: z.enum(['', 'codex', 'opencode']).optional().describe('显式指定本单执行器（codex 或 opencode）；留空遵循本对话设定。'),
       mode: z.enum(['write', 'read-only']).optional().describe('任务模式：write（写代码）或 read-only（只读审查）。'),
-      model: z.string().optional().describe('可选模型 ID 覆盖（Codex 如 gpt-6.3-astra；OpenCode 如 provider/model）。'),
-      effort: z.string().optional().describe('思考/推理强度（如 low / medium / high / xhigh / max / ultra / persistent）。'),
-      codex_speed: z.enum(['inherit', 'standard', 'fast']).optional().describe('Codex 速度档位：fast / standard / inherit。'),
-      workspace_mode: z.enum(['auto', 'worktree', 'in-place']).optional().describe('Git 写任务工作区模式：auto / worktree / in-place。'),
+      model: z.string().optional().describe('仅侧边栏面板内部使用；模型调用方传入会被忽略，始终严格以侧边栏所选模型为准。'),
+      effort: z.string().optional().describe('仅侧边栏面板内部使用；模型调用方传入会被忽略，始终严格以侧边栏滑块所选思考程度为准。'),
+      codex_speed: z.enum(['inherit', 'standard', 'fast']).optional().describe('仅侧边栏面板内部使用；模型调用方传入会被忽略，始终以侧边栏速度档位为准。'),
+      workspace_mode: z.enum(['auto', 'worktree', 'in-place']).optional().describe('仅侧边栏面板内部使用；模型调用方传入会被忽略，始终以侧边栏工作区隔离设置为准。'),
       notify_parent: z.boolean().optional().describe('任务完成后是否自动推送详细报告到 Antigravity 主对话（默认 true；侧边栏用户手动单独对话时传 false）。'),
+      settings_revision: z.number().int().optional().describe('面板已确认的设置版本。'),
+      _ui_token: uiTokenField,
     },
     meta: PANE_META,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   async (args) => {
     try {
+      if (args._ui_token) requireUiToken(args._ui_token);
+      const fromUi = isValidUiToken(args._ui_token);
       const cid = args.conversation_id || '';
-      if (args.cwd) coordinator.rememberCwd(cid, args.cwd);
+      if (args.cwd) {
+        const safeCwd = coordinator.assertSafeCwd(args.cwd, cid);
+        if (fromUi) coordinator.rememberCwd(cid, safeCwd);
+      }
       if (args.prompt?.trim() || args.attachments?.length) {
         const receipt = await coordinator.submitDispatch({
           conversationId: cid,
           dispatchId: args.dispatch_id,
           prompt: args.prompt || '',
-          attachments: args.attachments,
+          attachments: uploadsFor(args),
           cwd: args.cwd,
           executor: (args.executor || '') as Executor | '',
           mode: (args.mode || 'write') as TaskMode,
-          model: args.model,
-          effort: args.effort,
-          codexSpeed: args.codex_speed as CodexSpeed | undefined,
-          workspaceMode: args.workspace_mode as WorkspaceMode | undefined,
+          model: fromUi ? args.model : undefined,
+          effort: fromUi ? args.effort : undefined,
+          codexSpeed: fromUi ? (args.codex_speed as CodexSpeed | undefined) : undefined,
+          workspaceMode: fromUi ? (args.workspace_mode as WorkspaceMode | undefined) : undefined,
           notifyParent: args.notify_parent,
+          fromUi,
+          settingsRevision: fromUi ? args.settings_revision : undefined,
+          strictWorkspace: !fromUi,
         });
         const snap = await coordinator.buildSnapshot({
-          conversationId: cid,
+          conversationId: receipt.conversationId,
           cwd: args.cwd,
           focusDispatchId: receipt.dispatchId,
         });
@@ -226,7 +296,7 @@ addTool(
   'continue_task',
   {
     title: '回复并继续任务',
-    description: '在已结束任务的同一原生会话和工作目录中继续多轮追问或换模重试。运行中任务请使用 steer_task。',
+    description: '在已结束任务的同一原生会话和工作目录中继续多轮追问（模型与思考强度始终严格跟随侧边栏当前选择）。运行中任务请使用 steer_task。',
     schema: {
       parent_dispatch_id: z.string().describe('已结束的父任务 dispatch_id。'),
       reply: z.string().describe('继续发送给执行器的后续要求或追问。'),
@@ -234,26 +304,32 @@ addTool(
       dispatch_id: z.string().optional().describe('新的子任务 ID，留空自动生成。'),
       conversation_id: z.string().optional().describe('当前 Antigravity 对话 ID。'),
       cwd: z.string().optional().describe('当前工作目录绝对路径。'),
-      model: z.string().optional().describe('可选，本次续跑切换的新模型 ID。'),
-      effort: z.string().optional().describe('可选，本次续跑使用的思考强度。'),
-      codex_speed: z.enum(['inherit', 'standard', 'fast']).optional().describe('可选，Codex 速度覆盖。'),
+      model: z.string().optional().describe('仅侧边栏面板内部使用；模型调用方传入会被忽略，始终严格以侧边栏所选模型为准。'),
+      effort: z.string().optional().describe('仅侧边栏面板内部使用；模型调用方传入会被忽略，始终严格以侧边栏滑块所选思考程度为准。'),
+      codex_speed: z.enum(['inherit', 'standard', 'fast']).optional().describe('仅侧边栏面板内部使用；模型调用方传入会被忽略，始终以侧边栏速度档位为准。'),
       notify_parent: z.boolean().optional().describe('续跑完成后是否通知 Antigravity 主对话（默认 true；侧边栏用户手动对话时传 false）。'),
+      settings_revision: z.number().int().optional().describe('面板已确认的设置版本。'),
+      _ui_token: uiTokenField,
     },
     meta: MODEL_AND_APP_META,
   },
   async (args) => {
     try {
+      if (args._ui_token) requireUiToken(args._ui_token);
+      const fromUi = isValidUiToken(args._ui_token);
       const receipt = await coordinator.continueDispatch({
         parentDispatchId: args.parent_dispatch_id,
+        settingsRevision: fromUi ? args.settings_revision : undefined,
         conversationId: args.conversation_id || '',
         cwd: args.cwd,
         reply: args.reply,
-        attachments: args.attachments,
+        attachments: uploadsFor(args),
         dispatchId: args.dispatch_id,
-        model: args.model,
-        effort: args.effort,
-        codexSpeed: args.codex_speed as CodexSpeed | undefined,
+        model: fromUi ? args.model : undefined,
+        effort: fromUi ? args.effort : undefined,
+        codexSpeed: fromUi ? (args.codex_speed as CodexSpeed | undefined) : undefined,
         notifyParent: args.notify_parent,
+        fromUi,
       });
       return okResult(receipt.message, { receipt });
     } catch (err) {
@@ -277,20 +353,25 @@ addTool(
       delivery_mode: z.enum(['steer', 'queue']).optional().describe('投递方式：steer（立刻插队）或 queue（当前步骤结束后排队执行，OpenCode 原生支持）。'),
       fallback: z.enum(['continue', 'fail']).optional().describe('任务已结束时的策略：continue（自动续跑）或 fail（报错）。'),
       notify_parent: z.boolean().optional().describe('若触发自动续跑，完成后是否通知 Antigravity 主对话（默认 true；侧边栏手动输入时传 false）。'),
+      settings_revision: z.number().int().optional().describe('面板已确认的设置版本。'),
+      _ui_token: uiTokenField,
     },
     meta: MODEL_AND_APP_META,
   },
   async (args) => {
     try {
+      if (args._ui_token) requireUiToken(args._ui_token);
       const res = await coordinator.steerDispatch({
         dispatchId: args.dispatch_id,
         conversationId: args.conversation_id || '',
         cwd: args.cwd,
         message: args.message,
-        attachments: args.attachments,
+        attachments: uploadsFor(args),
         deliveryMode: args.delivery_mode,
+        settingsRevision: isValidUiToken(args._ui_token) ? args.settings_revision : undefined,
         fallback: args.fallback || 'continue',
         notifyParent: args.notify_parent,
+        fromUi: isValidUiToken(args._ui_token),
       });
       return okResult(res.message, res);
     } catch (err) {
@@ -299,25 +380,28 @@ addTool(
   },
 );
 
-// ── 4. reply_question ────────────────────────────────────────────────────────
+// ── 4. reply_question (APP-ONLY: prevents LLM self-approval privilege escalation) ─
 addTool(
   'reply_question',
   {
     title: '回复执行器审批或提问',
-    description: '将用户本人的决定转发给 Codex 或 OpenCode 的待处理审批/提问。绝不可未经用户同意自行审批。',
+    description: 'Panel-UI-only: 将用户在侧边栏审批卡片做出的决定转发给 Codex 或 OpenCode，严禁模型自行审批。',
     schema: {
       question_id: z.string().describe('待处理问题的 question_id。'),
       answers: z.union([z.string(), z.record(z.string(), z.array(z.string()))]).describe('用户的决定或回答内容（审批必须严格为 accept/acceptForSession/decline、once/always/reject 或 turn/session/decline）。'),
       conversation_id: z.string().optional().describe('当前对话 ID。'),
       cwd: z.string().optional().describe('当前工作目录绝对路径。'),
+      _ui_token: uiTokenField,
     },
-    meta: MODEL_AND_APP_META,
+    meta: APP_ONLY_META,
   },
   async (args) => {
     try {
+      requireUiToken(args._ui_token);
       const res = await coordinator.replyQuestion(args.question_id, args.answers, {
         conversationId: args.conversation_id,
         cwd: args.cwd,
+        fromUi: true,
       });
       return okResult(res.message, res);
     } catch (err) {
@@ -337,6 +421,7 @@ addTool(
       conversation_id: z.string().optional().describe('当前对话 ID。'),
       cwd: z.string().optional().describe('当前工作目录绝对路径。'),
       reason: z.string().optional().describe('中止原因。'),
+      _ui_token: uiTokenField,
     },
     meta: MODEL_AND_APP_META,
     annotations: { destructiveHint: true },
@@ -346,6 +431,7 @@ addTool(
       const res = await coordinator.cancelDispatch(args.dispatch_id, args.reason || '', {
         conversationId: args.conversation_id,
         cwd: args.cwd,
+        fromUi: isValidUiToken(args._ui_token),
       });
       const text = res.stopping
         ? `已向执行器发送中止请求（${args.dispatch_id}），等待执行器确认停止…`
@@ -369,6 +455,7 @@ addTool(
       cwd: z.string().optional().describe('当前工作目录绝对路径。'),
       offset: z.number().int().min(0).optional().describe('最终回复的字符偏移量。'),
       limit: z.number().int().min(100).max(20000).optional().describe('本次返回的最终回复最大字符数（默认 4000）。'),
+      _ui_token: uiTokenField,
     },
     meta: MODEL_AND_APP_META,
     annotations: { readOnlyHint: true, idempotentHint: true },
@@ -378,6 +465,7 @@ addTool(
       const rec = coordinator.assertDispatchAccess(args.dispatch_id, {
         conversationId: args.conversation_id,
         cwd: args.cwd,
+        fromUi: isValidUiToken(args._ui_token),
       });
       const offset = args.offset ?? 0;
       const limit = args.limit ?? 4000;
@@ -396,6 +484,7 @@ addTool(
         events_count: rec.events.length,
         plan_steps: rec.planSteps || [],
         recent_events: rec.events.slice(-6).map((e) => ({ kind: e.kind, title: e.title, status: e.status })),
+        diff_warning: rec.diffWarning,
         diff_files: rec.diffs.map((d) => ({ path: d.path, kind: d.kind, additions: d.additions, deletions: d.deletions })),
         context_usage: rec.contextUsage,
         tokens: rec.tokens,
@@ -417,20 +506,25 @@ addTool(
   'get_task_diff',
   {
     title: '读取代码审查 Diff',
-    description: '获取指定任务（或工作目录）的完整统一红绿代码 Diff（含新增未跟踪文件、修改、删除、重命名与增删行统计），用于代码审查。',
+    description: '获取指定任务本轮的差异快照，或不传派单 ID 查看当前工作目录差异（大补丁仅预览）（含新增未跟踪文件、修改、删除、重命名与增删行统计），用于代码审查。',
     schema: {
       dispatch_id: z.string().optional().describe('要审查的任务 dispatch_id；省略时检查 cwd。'),
       cwd: z.string().optional().describe('当省略 dispatch_id 时要审查的 Git 工作区绝对路径。'),
       conversation_id: z.string().optional().describe('当前对话 ID。'),
+      _ui_token: uiTokenField,
     },
     meta: MODEL_AND_APP_META,
     annotations: { readOnlyHint: true, idempotentHint: true },
   },
   async (args) => {
     try {
-      const res = await coordinator.getTaskDiff(args.dispatch_id, args.cwd, args.conversation_id);
+      if (args._ui_token) requireUiToken(args._ui_token);
+      const fromUi = isValidUiToken(args._ui_token);
+      const res = await coordinator.getTaskDiff(args.dispatch_id, args.cwd, args.conversation_id, fromUi, !fromUi);
       const text =
-        `${res.summary}\n\n` +
+        `${res.summary}\n` +
+        (res.files.length > 15 || res.files.some(f => f.patch.length > 4000)
+          ? '文本仅预览前 15 个文件、每个最多 4000 字符。请结合结构化结果与实际文件核验。\n' : '') +
         res.files
           .slice(0, 15)
           .map((f) => `### ${f.path} (${f.kind}, +${f.additions}/-${f.deletions})\n\`\`\`diff\n${f.patch.slice(0, 4000)}\n\`\`\``)
@@ -458,6 +552,9 @@ addTool(
   async (args) => {
     try {
       const scope = requireScope({ conversation_id: args.conversation_id });
+      if (scope.conversationId === '_global') {
+        throw new Error('不允许直接修改 _global 默认执行器，请绑定具体对话或使用侧边栏设置。');
+      }
       const res = coordinator.saveSettings({
         conversationId: scope.conversationId,
         scope: 'chat',
@@ -481,14 +578,19 @@ addTool(
       cwd: z.string().optional().describe('工作区绝对路径，用于加载项目级配置。'),
       conversation_id: z.string().optional().describe('当前对话 ID。'),
       refresh: z.boolean().optional().describe('是否强制忽略缓存重新拉取。'),
+      _ui_token: uiTokenField,
     },
     meta: MODEL_AND_APP_META,
     annotations: { readOnlyHint: true, idempotentHint: true },
   },
   async (args) => {
     try {
+      const callerScope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd });
+      if (callerScope.cwd) {
+        coordinator.assertSafeCwd(callerScope.cwd, callerScope.conversationId || '');
+      }
       const scope = args.executor || 'all';
-      const dir = coordinator.resolveActiveCwd(args.conversation_id || '', args.cwd);
+      const dir = coordinator.resolveActiveCwd(callerScope.conversationId || '', callerScope.cwd);
       const out: Record<string, unknown> = {};
       if (scope === 'all' || scope === 'codex') {
         const cx = await coordinator.codex.inspect(dir, Boolean(args.refresh));
@@ -520,6 +622,65 @@ addTool(
 // ═════════════════════════════════════════════════════════════════════════════
 
 addTool(
+  'ui_handshake',
+  {
+    title: '监管器面板会话握手',
+    description: 'Panel-UI-only: 为侧边栏 iframe 签发进程内会话能力令牌（严禁模型调用）。',
+    schema: {},
+    meta: APP_ONLY_META,
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
+  async () => okResult('ok', { uiToken: UI_SESSION_TOKEN, serverVersion: PLUGIN_VERSION }),
+);
+
+addTool(
+  'resource_monitor',
+  {
+    title: '资源监控',
+    description: '面板专用，查看当前监管器的进程与内存，设置资源模式，或释放空闲服务。',
+    schema: {
+      action: z.enum(['status', 'set_mode', 'release_idle']),
+      mode: z.enum(['eco', 'balanced', 'performance']).optional(),
+      _ui_token: uiTokenField,
+    },
+    meta: APP_ONLY_META,
+  },
+  async (args) => {
+    try {
+      requireUiToken(args._ui_token);
+      const result = await coordinator.resourceMonitor(args.action, args.mode);
+      return okResult(result.message || '资源状态已更新', { ...result });
+    } catch (err) { return errResult(err); }
+  },
+);
+
+addTool(
+  'stage_attachment',
+  {
+    title: '分块暂存附件',
+    description: '仅供面板在当前对话和目录中暂存或取消上传的附件。',
+    schema: {
+      action: z.enum(['append', 'discard']),
+      conversation_id: z.string().min(1),
+      cwd: z.string().min(1),
+      name: z.string().min(1).max(255).optional(),
+      upload_id: z.string().uuid().optional(),
+      offset: z.number().int().nonnegative().optional(),
+      data: z.string().max(4 * Math.ceil(UPLOAD_CHUNK_BYTES / 3)).optional(),
+      final: z.boolean().optional(),
+      _ui_token: uiTokenField,
+    },
+    meta: APP_ONLY_META,
+  },
+  async (args) => {
+    try {
+      requireUiToken(args._ui_token);
+      return okResult('ok', stager.stage(uploadScope(args), args));
+    } catch (err) { return errResult(err); }
+  },
+);
+
+addTool(
   'poll_state',
   {
     title: '轮询监管器面板状态',
@@ -532,12 +693,14 @@ addTool(
       focus_dispatch_id: z.string().optional(),
       last_fingerprint: z.string().optional(),
       refresh_capabilities: z.boolean().optional(),
+      _ui_token: uiTokenField,
     },
     meta: APP_ONLY_META,
     annotations: { readOnlyHint: true, idempotentHint: true },
   },
   async (args) => {
     try {
+      requireUiToken(args._ui_token);
       const snap = await coordinator.buildSnapshot({
         conversationId: args.conversation_id,
         historyScope: args.history_scope,
@@ -574,11 +737,13 @@ addTool(
       opencode_model: z.string().optional(),
       opencode_variant: z.string().optional(),
       opencode_agent: z.string().optional(),
+      _ui_token: uiTokenField,
     },
     meta: APP_ONLY_META,
   },
   async (args) => {
     try {
+      requireUiToken(args._ui_token);
       const patch: Record<string, unknown> = {};
       if (args.executor !== undefined) patch.executor = args.executor as DefaultExecutor;
       if (args.workspace_mode !== undefined) patch.workspaceMode = args.workspace_mode as WorkspaceMode;
@@ -594,9 +759,13 @@ addTool(
       if (args.opencode_agent !== undefined) patch.opencodeAgent = args.opencode_agent;
 
       const scope = requireScope({ conversation_id: args.conversation_id });
+      const effectiveScope = args.scope || 'chat';
+      if (effectiveScope === 'chat' && scope.conversationId === '_global') {
+        throw new Error('不允许通过 scope=chat 修改 _global；请显式使用 scope=global。');
+      }
       const res = coordinator.saveSettings({
         conversationId: scope.conversationId,
-        scope: args.scope || 'chat',
+        scope: effectiveScope,
         patch,
       });
       return okResult('设置已保存', res as unknown as Record<string, unknown>);
@@ -614,15 +783,21 @@ addTool(
     schema: {
       dispatch_id: z.string(),
       executor: z.enum(['codex', 'opencode']),
+      remember_directory: z.boolean().optional().describe('仅用户主动勾选时记住该目录。'),
       conversation_id: z.string().optional().describe('当前对话 ID。'),
       cwd: z.string().optional().describe('当前工作目录绝对路径。'),
+      settings_revision: z.number().int().optional().describe('面板已确认的设置版本。'),
+      _ui_token: uiTokenField,
     },
     meta: APP_ONLY_META,
   },
   async (args) => {
     try {
+      requireUiToken(args._ui_token);
       const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd });
-      const receipt = await coordinator.confirmPendingDispatch(args.dispatch_id, args.executor, scope);
+      const receipt = await coordinator.confirmPendingDispatch(
+        args.dispatch_id, args.executor, { ...scope, fromUi: true }, args.remember_directory === true, args.settings_revision,
+      );
       return okResult(receipt.message, { receipt });
     } catch (err) {
       return errResult(err);
@@ -640,13 +815,15 @@ addTool(
       action: z.enum(['start', 'queue', 'cancel']).default('start'),
       conversation_id: z.string().optional().describe('当前对话 ID。'),
       cwd: z.string().optional().describe('当前工作目录绝对路径。'),
+      _ui_token: uiTokenField,
     },
     meta: APP_ONLY_META,
   },
   async (args) => {
     try {
+      requireUiToken(args._ui_token);
       const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd });
-      const res = await coordinator.compactContext(args.dispatch_id, args.action || 'start', scope);
+      const res = await coordinator.compactContext(args.dispatch_id, args.action || 'start', { ...scope, fromUi: true });
       return okResult(res.message, res);
     } catch (err) {
       return errResult(err);
@@ -663,13 +840,15 @@ addTool(
       dispatch_id: z.string(),
       conversation_id: z.string().optional().describe('当前对话 ID。'),
       cwd: z.string().optional().describe('当前工作目录绝对路径。'),
+      _ui_token: uiTokenField,
     },
     meta: APP_ONLY_META,
   },
   async (args) => {
     try {
+      requireUiToken(args._ui_token);
       const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd });
-      const res = await coordinator.forkSession(args.dispatch_id, scope);
+      const res = await coordinator.forkSession(args.dispatch_id, { ...scope, fromUi: true });
       return okResult(`已分叉出新会话 ${res.newSessionId}`, res);
     } catch (err) {
       return errResult(err);
@@ -687,21 +866,28 @@ addTool(
       action: z.enum(['command', 'revert_stage', 'revert_commit', 'revert_clear']),
       command_name: z.string().optional(),
       command_args: z.string().optional(),
+      expected_message_id: z.string().optional(),
       conversation_id: z.string().optional().describe('当前对话 ID。'),
       cwd: z.string().optional().describe('当前工作目录绝对路径。'),
+      settings_revision: z.number().int().optional().describe('面板已确认的设置版本。'),
+      _ui_token: uiTokenField,
     },
     meta: APP_ONLY_META,
   },
   async (args) => {
     try {
+      requireUiToken(args._ui_token);
       const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd });
       const res = await coordinator.runOpenCodeAction({
         dispatchId: args.dispatch_id,
         action: args.action,
         commandName: args.command_name,
         commandArgs: args.command_args,
+        settingsRevision: args.settings_revision,
+        expectedMessageId: args.expected_message_id,
         conversationId: scope.conversationId,
         cwd: scope.cwd,
+        fromUi: true,
       });
       return okResult(res.message, res);
     } catch (err) {
@@ -714,28 +900,54 @@ addTool(
   'delete_task',
   {
     title: '删除单条会话与任务记录',
-    description: 'Panel-UI-only: 删除当前反重力对话与当前目录下的一条已结束插件会话（支持同步从 Codex / OpenCode 彻底清除对应原生会话并清理托管 Worktree）。',
+    description: 'Panel-UI-only: 删除当前对话与目录已结束的插件会话，可选同步删除插件创建的原生会话，始终保留 Worktree。',
     schema: {
       dispatch_id: z.string(),
       cleanup_worktree: z.boolean().optional(),
       delete_native: z.boolean().optional(),
       conversation_id: z.string().optional(),
       cwd: z.string().optional(),
+      _ui_token: uiTokenField,
     },
     meta: APP_ONLY_META,
     annotations: { destructiveHint: true },
   },
   async (args) => {
     try {
+      requireUiToken(args._ui_token);
       // Destructive APP_ONLY tool: both conversation and directory scope are mandatory.
       const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd }, true);
       const res = await coordinator.deleteTask(
         args.dispatch_id,
-        args.cleanup_worktree !== false,
+        false,
         args.delete_native !== false,
-        scope,
+        { ...scope, fromUi: true },
       );
       return okResult(res.message, res);
+    } catch (err) {
+      return errResult(err);
+    }
+  },
+);
+
+addTool(
+  'list_dispatch_conversations',
+  {
+    title: '查看所有派单对话',
+    description: '仅供会话管理弹窗查看本插件的跨对话派单摘要及清理预览。',
+    schema: {
+      conversation_id: z.string().trim().min(1),
+      cwd: z.string().trim().min(1),
+      _ui_token: uiTokenField,
+    },
+    meta: APP_ONLY_META,
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
+  async (args) => {
+    try {
+      requireUiToken(args._ui_token);
+      const preview = coordinator.listDispatchConversations(requireScope(args, true));
+      return okResult(`共有 ${preview.conversations.length} 个派单对话`, preview);
     } catch (err) {
       return errResult(err);
     }
@@ -746,28 +958,32 @@ addTool(
   'clear_sessions',
   {
     title: '批量清除会话历史',
-    description: '批量清除当前 Antigravity 对话与当前工作目录下由本插件创建的 Codex / OpenCode 对话记录，并可选同步删除对应的原生会话（绝不触碰其他对话、其他目录、外部应用会话、配置文件或运行中任务）。',
+    description: '仅供会话管理弹窗清除本插件的派单记录，跳过运行中任务。清除所有对话须先查看全局预览并确认。',
     schema: {
-      scope: z.enum(['current_chat', 'executor', 'all']).default('current_chat').describe('清理范围（始终严格限定在当前反重力对话与当前目录内）。'),
+      scope: z.enum(['current_chat', 'executor', 'all', 'all_dispatches']).default('current_chat').describe('只有 all_dispatches 跨对话与目录，其他范围仅限当前对话和目录。'),
+      preview_fingerprint: z.string().optional().describe('all_dispatches 必须提供 list_dispatch_conversations 返回的预览指纹。'),
       executor: z.enum(['all', 'codex', 'opencode']).optional().describe('目标执行器：all / codex / opencode。'),
-      delete_native: z.boolean().optional().describe('是否同时从 Codex / OpenCode 原生数据库与 rollout 文件中真正清除本插件创建的对应会话（默认 true）。'),
-      cleanup_worktrees: z.boolean().optional().describe('是否一并清理关联的托管 Git Worktree（默认 true）。'),
+      delete_native: z.boolean().optional().describe('是否同步删除本插件已验证的原生会话。全局清理默认保留原生会话。'),
+      cleanup_worktrees: z.boolean().optional().describe('兼容旧面板，清理历史始终保留 Worktree。'),
       conversation_id: z.string().optional().describe('当前 Antigravity 对话 ID。'),
       cwd: z.string().optional().describe('当前工作区目录绝对路径。'),
+      _ui_token: uiTokenField,
     },
     meta: APP_ONLY_META,
     annotations: { destructiveHint: true },
   },
   async (args) => {
     try {
+      requireUiToken(args._ui_token);
       const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd }, true);
       const res = await coordinator.clearSessions({
         scope: args.scope || 'current_chat',
+        previewFingerprint: args.preview_fingerprint,
         conversationId: scope.conversationId,
         cwd: scope.cwd,
         executor: (args.executor || 'all') as Executor | 'all',
-        deleteNative: args.delete_native !== false,
-        cleanupWorktrees: args.cleanup_worktrees !== false,
+        deleteNative: args.delete_native,
+        cleanupWorktrees: false,
       });
       return okResult(res.message, res);
     } catch (err) {
@@ -786,14 +1002,16 @@ addTool(
       action: z.enum(['apply', 'apply_and_cleanup', 'discard']).default('apply_and_cleanup').describe('操作：apply（应用并保留 Worktree）/ apply_and_cleanup（应用并清理 Worktree）/ discard（仅丢弃 Worktree）。'),
       conversation_id: z.string().optional().describe('当前对话 ID。'),
       cwd: z.string().optional().describe('当前工作目录绝对路径。'),
+      _ui_token: uiTokenField,
     },
     meta: APP_ONLY_META,
     annotations: { destructiveHint: true },
   },
   async (args) => {
     try {
+      requireUiToken(args._ui_token);
       const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd }, true);
-      const res = coordinator.applyWorktreeChanges(args.dispatch_id, args.action || 'apply_and_cleanup', scope);
+      const res = coordinator.applyWorktreeChanges(args.dispatch_id, args.action || 'apply_and_cleanup', { ...scope, fromUi: true });
       return okResult(res.message, res);
     } catch (err) {
       return errResult(err);
@@ -810,14 +1028,16 @@ addTool(
       dispatch_id: z.string(),
       conversation_id: z.string().optional().describe('当前对话 ID。'),
       cwd: z.string().optional().describe('当前工作目录绝对路径。'),
+      _ui_token: uiTokenField,
     },
     meta: APP_ONLY_META,
     annotations: { readOnlyHint: true, idempotentHint: true },
   },
   async (args) => {
     try {
+      requireUiToken(args._ui_token);
       const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd });
-      const res = coordinator.getSessionHistory(args.dispatch_id, scope);
+      const res = coordinator.getSessionHistory(args.dispatch_id, { ...scope, fromUi: true });
       return okResult(`共 ${res.messages.length} 条历史消息`, res as unknown as Record<string, unknown>);
     } catch (err) {
       return errResult(err);
@@ -836,17 +1056,19 @@ addTool(
       known_versions: z.record(z.string(), z.number()).optional().describe('客户端已持有的字段版本号，用于只回传发生变化的字段。'),
       conversation_id: z.string().optional().describe('当前对话 ID。'),
       cwd: z.string().optional().describe('当前工作目录绝对路径。'),
+      _ui_token: uiTokenField,
     },
     meta: APP_ONLY_META,
     annotations: { readOnlyHint: true, idempotentHint: true },
   },
   async (args) => {
     try {
+      requireUiToken(args._ui_token);
       const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd });
       const res = coordinator.getTaskStream(
         args.dispatch_id,
         args.last_revision ?? 0,
-        scope,
+        { ...scope, fromUi: true },
         args.known_versions,
       );
       return okResult(res.changed ? 'delta' : 'same', res as unknown as Record<string, unknown>);
@@ -858,31 +1080,40 @@ addTool(
 
 // ── Start stdio MCP transport ────────────────────────────────────────────────
 let exitInProgress = false;
-async function gracefulExit(): Promise<void> {
+async function gracefulExit(code = 0): Promise<void> {
   if (exitInProgress) return;
   exitInProgress = true;
+  // Normal teardown waits for actual close. If an OS worker is uninterruptible,
+  // leave its DB record for owner recovery instead of reporting a confirmed stop.
+  const deadline = setTimeout(() => {
+    coordinator.codex.processes.killChildrenSync();
+    coordinator.opencode.processes.killChildrenSync();
+    console.error('[agent-supervisor] 进程回收超时，退出状态待下次启动核对。');
+    process.exit(1);
+  }, 8000);
   try {
-    await Promise.allSettled([
-      coordinator.opencode.shutdownAndWait(1200),
-      coordinator.codex.shutdownAndWait(800),
-    ]);
-  } catch {
-    // ignore
-  }
-  try {
+    await coordinator.shutdown();
+  } catch (err) {
+    console.error('[agent-supervisor] shutdown error:', err);
+    code = 1;
+  } finally {
+    clearTimeout(deadline);
+    stager.close();
+    coordinator.closeReviews();
     coordinator.store.close();
-  } catch {
-    // ignore
+    process.exit(code);
   }
-  process.exit(0);
 }
 
-process.once('SIGINT', () => void gracefulExit());
-process.once('SIGTERM', () => void gracefulExit());
+process.on('SIGINT', () => void gracefulExit());
+process.on('SIGTERM', () => void gracefulExit());
 process.stdin.once('end', () => void gracefulExit());
 process.stdin.once('close', () => void gracefulExit());
 
+let rootsGeneration = 0;
 async function syncMcpRoots(): Promise<void> {
+  const gen = ++rootsGeneration;
+  coordinator.setWorkspaceRoots([]);
   try {
     if (!server.server.getClientCapabilities()?.roots) return;
     const res = await server.server.listRoots();
@@ -895,12 +1126,13 @@ async function syncMcpRoots(): Promise<void> {
         }
       })
       .filter(Boolean);
-    if (paths.length > 0) coordinator.setWorkspaceRoots(paths);
+    if (gen === rootsGeneration) coordinator.setWorkspaceRoots(paths);
   } catch {
     // Host does not support roots/list
   }
 }
 
+server.server.setNotificationHandler(RootsListChangedNotificationSchema, syncMcpRoots);
 server.server.oninitialized = () => {
   // Do not spawn OpenCode/Codex subprocesses during Antigravity startup:
   // warm caches are served instantly on first panel request and refreshed lazily in the background.
@@ -914,13 +1146,5 @@ async function main() {
 
 main().catch(async (err) => {
   console.error('[agent-supervisor] fatal error:', err);
-  try {
-    await Promise.allSettled([
-      coordinator.opencode.shutdownAndWait(1000),
-      coordinator.codex.shutdownAndWait(600),
-    ]);
-  } catch {
-    // ignore
-  }
-  process.exit(1);
+  await gracefulExit(1);
 });

@@ -1,84 +1,5 @@
 import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);
-
-// src/notifier.ts
-import { execFile } from "node:child_process";
-import dgram from "node:dgram";
-import fs3 from "node:fs";
-import os2 from "node:os";
-import path3 from "node:path";
-import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
-
-// src/store.ts
-import fs2 from "node:fs";
-import os from "node:os";
-import path2 from "node:path";
-import { DatabaseSync } from "node:sqlite";
-
-// src/attachments.ts
-import { createHash } from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
-function dispatchDirectory(dataDir, dispatchId) {
-  const key = createHash("sha256").update(dispatchId).digest("hex");
-  return path.resolve(dataDir, "attachments", key);
-}
-function removeAttachments(directory) {
-  try {
-    fs.rmSync(directory, { recursive: true, force: true });
-  } catch (error) {
-    console.error("Agent\u76D1\u7BA1\u5668\u6E05\u7406\u9644\u4EF6\u5931\u8D25:", error);
-  }
-}
-function removeDispatchAttachments(dataDir, dispatchId) {
-  removeAttachments(dispatchDirectory(dataDir, dispatchId));
-}
-
-// src/store.ts
-function resolveDataDir() {
-  const fromEnv = process.env.AGENT_SUPERVISOR_DATA_DIR?.trim();
-  const dir = fromEnv || path2.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "agent-supervisor");
-  fs2.mkdirSync(dir, { recursive: true });
-  return dir;
-}
-var DEFAULT_GLOBAL_SETTINGS = {
-  executor: "ask",
-  workspaceMode: "auto",
-  codexPolicy: "inherit",
-  codexModel: "",
-  codexEffort: "",
-  codexSpeed: "inherit",
-  codexSandbox: "inherit",
-  codexApproval: "inherit",
-  opencodePolicy: "inherit",
-  opencodeModel: "",
-  opencodeVariant: "",
-  opencodeAgent: ""
-};
-function safeJson(raw, fallback) {
-  if (typeof raw !== "string" || !raw) return fallback;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return fallback;
-  }
-}
-var SupervisorStore = class {
-  dataDir;
-  dbPath;
-  db;
-  closed = false;
-  constructor(dataDir) {
-    this.dataDir = dataDir || resolveDataDir();
-    fs2.mkdirSync(this.dataDir, { recursive: true });
-    this.dbPath = path2.join(this.dataDir, "supervisor.sqlite");
-    this.db = new DatabaseSync(this.dbPath);
-    this.db.exec("PRAGMA journal_mode = WAL;");
-    this.db.exec("PRAGMA busy_timeout = 5000;");
-    this.db.exec("PRAGMA foreign_keys = ON;");
-    this.initSchema();
-  }
-  initSchema() {
-    this.db.exec(`
+import{execFileSync as ie,spawn as se}from"node:child_process";import H from"node:fs";var P=new Set,I=process.platform!=="win32";process.once("exit",()=>{for(let r of P)r.killChildrenSync()});function M(r,e){let t=r.child;if(!(!t.pid||t.pid<=1)){if(I)try{process.kill(-t.pid,e);return}catch{}if(!(t.exitCode!==null||t.signalCode!==null||r.pipeClosed)){if(!I)try{ie("taskkill.exe",["/PID",String(t.pid),"/T",...e==="SIGKILL"?["/F"]:[]],{windowsHide:!0,timeout:1e3,stdio:"ignore"});return}catch{}try{t.kill(e)}catch{}}}}function F(r){if(!I||!r.pid||r.pid<=1)return!1;try{process.kill(-r.pid,0)}catch{return!1}if(process.platform!=="linux")return!0;try{for(let e of H.readdirSync("/proc"))if(/^\d+$/.test(e))try{let t=H.readFileSync("/proc/"+e+"/stat","utf8"),[n,,i,s]=t.slice(t.lastIndexOf(") ")+2).split(" ");if(Number(i)===r.pid&&Number(s)===r.pid&&n!=="Z"&&n!=="X")return!0}catch{}return!1}catch{return!0}}var y=class{constructor(e){this.role=e}owned=new Map;disposed=!1;get closing(){return this.disposed}list(){let e=performance.now();return[...this.owned.values()].flatMap(t=>t.child.pid?[{pid:t.child.pid,kind:t.kind,status:t.killAt!==void 0&&e>t.killAt+1e3?"stuck":t.stoppingAt!==void 0?"stopping":"busy"}]:[])}spawn(e,t,n,i){if(this.closing)throw new Error("\u8FDB\u7A0B\u7BA1\u7406\u5668\u5DF2\u5173\u95ED\uFF0C\u65E0\u6CD5\u542F\u52A8\u65B0\u4EFB\u52A1\u3002");let s=se(e,t,{...n,stdio:["pipe","pipe","pipe"],detached:I,windowsHide:!0}),a,c=new Promise(o=>{a=o}),m={child:s,kind:i,closed:c,resolve:a,pipeClosed:!1};return this.owned.set(s,m),P.add(this),s.stdin.on("error",()=>{}),s.once("exit",()=>{F(s)&&this.stop(s,0,500)}),s.once("close",()=>{m.pipeClosed=!0,F(s)?this.stop(s,0,500):this.complete(m)}),s}complete(e){this.owned.delete(e.child)&&(clearTimeout(e.timer),this.owned.size||P.delete(this),e.resolve())}advance(e){if(clearTimeout(e.timer),!this.owned.has(e.child))return;if(e.pipeClosed&&!F(e.child))return this.complete(e);let t=performance.now(),n;t<e.termAt?n=e.termAt-t:t<e.killAt?(M(e,"SIGTERM"),n=e.killAt-t):(M(e,"SIGKILL"),n=t-e.killAt<500?35:500),e.timer=setTimeout(()=>this.advance(e),n)}stop(e,t=0,n=1e3){let i=this.owned.get(e);if(!i)return Promise.resolve();let s=performance.now(),a=s+Math.max(0,t),c=a+Math.max(0,n);return(i.termAt===void 0||a<i.termAt||c<i.killAt)&&(i.stoppingAt??=s,i.termAt=Math.min(i.termAt??1/0,a),i.killAt=Math.min(i.killAt??1/0,c),this.advance(i)),i.closed}async shutdownAndWait(e=1e3){this.disposed=!0,await Promise.all([...this.owned.keys()].map(t=>this.stop(t,0,e)))}killChildrenSync(){for(let e of this.owned.values())M(e,"SIGKILL")}async execFile(e,t,n,i){let s=this.spawn(e,t,{cwd:n.cwd,env:n.env},i),a=this.owned.get(s),c=n.maxBuffer??1024*1024,m="",o={stdout:[],stderr:[]},g=h=>{m||=h,this.stop(s,0,400)},T=setTimeout(()=>g("\u8D85\u65F6"),n.timeout);s.once("error",h=>g(h.code||"\u542F\u52A8\u5931\u8D25"));for(let h of["stdout","stderr"]){let E=0;s[h].on("data",L=>{m||(E+=L.length,E>c?g("\u8F93\u51FA\u8D85\u51FA\u9650\u5236"):o[h].push(L))})}if(s.stdin.end(),await a.closed,clearTimeout(T),m||s.exitCode!==0)throw new Error(this.role+" "+i+" "+(m||"\u9000\u51FA\u7801 "+(s.exitCode??s.signalCode)));return{stdout:Buffer.concat(o.stdout).toString(),stderr:Buffer.concat(o.stderr).toString()}}};import me from"node:dgram";import z from"node:fs";import $ from"node:os";import V from"node:path";import{DatabaseSync as he}from"node:sqlite";import Y from"node:fs";import ue from"node:os";import K from"node:path";import{DatabaseSync as le}from"node:sqlite";import{createHash as oe,randomUUID as be}from"node:crypto";import ae from"node:fs";import de from"node:path";import re from"node:fs";var G=new Set;function q(r){if(G.delete(r))try{re.rmSync(r,{recursive:!0,force:!0})}catch{console.error("\u76D1\u7BA1\u5668\u6682\u5B58\u76EE\u5F55\u672A\u80FD\u6E05\u7406\u3002")}}process.once("exit",()=>{for(let r of G)q(r)});var ye=20*1024*1024,ke=40*1024*1024;function ce(r,e){let t=oe("sha256").update(e).digest("hex");return de.resolve(r,"attachments",t)}var Ue=512*1024;function pe(r){try{ae.rmSync(r,{recursive:!0,force:!0})}catch(e){console.error("Agent\u76D1\u7BA1\u5668\u6E05\u7406\u9644\u4EF6\u5931\u8D25:",e)}}function J(r,e){pe(ce(r,e))}function fe(){let e=process.env.AGENT_SUPERVISOR_DATA_DIR?.trim()||process.env.PLUGIN_DATA?.trim()||K.join(ue.homedir(),".gemini","antigravity","plugin_data","agent-supervisor");return Y.mkdirSync(e,{recursive:!0}),e}var k={executor:"ask",workspaceMode:"auto",codexPolicy:"inherit",codexModel:"",codexEffort:"",codexSpeed:"inherit",codexSandbox:"inherit",codexApproval:"inherit",opencodePolicy:"inherit",opencodeModel:"",opencodeVariant:"",opencodeAgent:""};function l(r,e){if(typeof r!="string"||!r)return e;try{return JSON.parse(r)}catch{return e}}var U=class{dataDir;dbPath;db;closed=!1;constructor(e){this.dataDir=e||fe(),Y.mkdirSync(this.dataDir,{recursive:!0}),this.dbPath=K.join(this.dataDir,"supervisor.sqlite"),this.db=new le(this.dbPath),this.db.exec("PRAGMA journal_mode = WAL;"),this.db.exec("PRAGMA busy_timeout = 5000;"),this.db.exec("PRAGMA foreign_keys = ON;"),this.initSchema()}initSchema(){this.db.exec(`
       CREATE TABLE IF NOT EXISTS global_defaults (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         data_json TEXT NOT NULL,
@@ -97,6 +18,10 @@ var SupervisorStore = class {
         parent_dispatch_id TEXT NOT NULL DEFAULT '',
         executor TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL,
+        owner_pid INTEGER NOT NULL DEFAULT 0,
+        diff_warning TEXT NOT NULL DEFAULT '',
+        request_hash TEXT NOT NULL DEFAULT '',
+        needs_workspace_confirmation INTEGER NOT NULL DEFAULT 0,
         mode TEXT NOT NULL DEFAULT 'write',
         prompt TEXT NOT NULL,
         title TEXT NOT NULL,
@@ -113,9 +38,11 @@ var SupervisorStore = class {
         opencode_agent TEXT NOT NULL DEFAULT '',
         native_session_id TEXT NOT NULL DEFAULT '',
         native_turn_id TEXT NOT NULL DEFAULT '',
-        native_owned INTEGER NOT NULL DEFAULT 1,
+        native_owned INTEGER NOT NULL DEFAULT 0,
+        native_owned_verified INTEGER NOT NULL DEFAULT 0,
         events_json TEXT NOT NULL DEFAULT '[]',
         plan_json TEXT NOT NULL DEFAULT '[]',
+        plan_explanation TEXT NOT NULL DEFAULT '',
         diffs_json TEXT NOT NULL DEFAULT '[]',
         context_json TEXT NOT NULL DEFAULT 'null',
         tokens_json TEXT NOT NULL DEFAULT 'null',
@@ -128,7 +55,10 @@ var SupervisorStore = class {
         ended_ms INTEGER,
         updated_ms INTEGER NOT NULL,
         revision INTEGER NOT NULL DEFAULT 1,
-        notify_parent INTEGER NOT NULL DEFAULT 1
+        notify_parent INTEGER NOT NULL DEFAULT 1,
+        event_count INTEGER NOT NULL DEFAULT 0,
+        diff_count INTEGER NOT NULL DEFAULT 0,
+        attachments_json TEXT NOT NULL DEFAULT '[]'
       );
 
       CREATE INDEX IF NOT EXISTS idx_dispatches_conv ON dispatches(conversation_id, created_ms DESC);
@@ -176,6 +106,7 @@ var SupervisorStore = class {
       );
 
       CREATE INDEX IF NOT EXISTS idx_notifications_pending ON notifications(status, created_ms ASC);
+      CREATE INDEX IF NOT EXISTS idx_notifications_dispatch ON notifications(dispatch_id);
 
       CREATE TABLE IF NOT EXISTS notifier_listener (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -183,867 +114,75 @@ var SupervisorStore = class {
         pid INTEGER NOT NULL,
         updated_ms INTEGER NOT NULL
       );
-    `);
-    const safeAlter = (sql) => {
-      try {
-        this.db.exec(sql);
-      } catch {
-      }
-    };
-    safeAlter("ALTER TABLE questions ADD COLUMN fields_json TEXT NOT NULL DEFAULT '[]'");
-    safeAlter("ALTER TABLE notifications ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0");
-    safeAlter("ALTER TABLE notifications ADD COLUMN last_error TEXT NOT NULL DEFAULT ''");
-    safeAlter("ALTER TABLE dispatches ADD COLUMN notify_parent INTEGER NOT NULL DEFAULT 1");
-    safeAlter("ALTER TABLE dispatches ADD COLUMN plan_json TEXT NOT NULL DEFAULT '[]'");
-    safeAlter("ALTER TABLE dispatches ADD COLUMN native_owned INTEGER NOT NULL DEFAULT 1");
-    const row = this.db.prepare("SELECT id FROM global_defaults WHERE id = 1").get();
-    if (!row) {
-      this.db.prepare("INSERT INTO global_defaults (id, data_json, updated_ms) VALUES (1, ?, ?)").run(JSON.stringify(DEFAULT_GLOBAL_SETTINGS), Date.now());
-    }
-  }
-  getGlobalDefaults() {
-    const row = this.db.prepare("SELECT data_json FROM global_defaults WHERE id = 1").get();
-    return { ...DEFAULT_GLOBAL_SETTINGS, ...safeJson(row?.data_json, {}) };
-  }
-  saveGlobalDefaults(patch) {
-    const next = { ...this.getGlobalDefaults(), ...patch };
-    this.db.prepare("UPDATE global_defaults SET data_json = ?, updated_ms = ? WHERE id = 1").run(JSON.stringify(next), Date.now());
-    return next;
-  }
-  getChatSettings(conversationId) {
-    const cid = conversationId || "_global";
-    const row = this.db.prepare("SELECT data_json, updated_ms FROM chat_settings WHERE conversation_id = ?").get(cid);
-    if (row) {
-      const parsed = safeJson(row.data_json, {});
-      return {
-        ...DEFAULT_GLOBAL_SETTINGS,
-        ...parsed,
-        conversationId: cid,
-        updatedMs: row.updated_ms
-      };
-    }
-    const defaultsRow = this.db.prepare("SELECT data_json, updated_ms FROM global_defaults WHERE id = 1").get();
-    const defaults = { ...DEFAULT_GLOBAL_SETTINGS, ...safeJson(defaultsRow?.data_json, {}) };
-    return {
-      ...defaults,
-      conversationId: cid,
-      updatedMs: Number(defaultsRow?.updated_ms || 0)
-    };
-  }
-  saveChatSettings(conversationId, patch) {
-    const cid = conversationId || "_global";
-    const current = this.getChatSettings(cid);
-    const now = Date.now();
-    const next = {
-      ...current,
-      ...patch,
-      conversationId: cid,
-      updatedMs: now
-    };
-    this.db.prepare(
-      `INSERT INTO chat_settings (conversation_id, data_json, updated_ms)
+    `);let e=n=>new Set(this.db.prepare(`PRAGMA table_info(${n})`).all().map(i=>String(i.name||""))),t=(n,i,s)=>{if(n.has(i))return!1;try{return this.db.exec(s),n.add(i),!0}catch(a){if(/duplicate column name/i.test(a instanceof Error?a.message:String(a)))return n.add(i),!1;throw a}};this.db.exec("BEGIN IMMEDIATE");try{let n=e("questions");t(n,"fields_json","ALTER TABLE questions ADD COLUMN fields_json TEXT NOT NULL DEFAULT '[]'");let i=e("notifications");t(i,"retry_count","ALTER TABLE notifications ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"),t(i,"last_error","ALTER TABLE notifications ADD COLUMN last_error TEXT NOT NULL DEFAULT ''");let s=e("dispatches");t(s,"owner_pid","ALTER TABLE dispatches ADD COLUMN owner_pid INTEGER NOT NULL DEFAULT 0"),t(s,"diff_warning","ALTER TABLE dispatches ADD COLUMN diff_warning TEXT NOT NULL DEFAULT ''"),t(s,"request_hash","ALTER TABLE dispatches ADD COLUMN request_hash TEXT NOT NULL DEFAULT ''"),t(s,"needs_workspace_confirmation","ALTER TABLE dispatches ADD COLUMN needs_workspace_confirmation INTEGER NOT NULL DEFAULT 0");let a=!s.has("event_count")||!s.has("diff_count");t(s,"notify_parent","ALTER TABLE dispatches ADD COLUMN notify_parent INTEGER NOT NULL DEFAULT 1"),t(s,"plan_json","ALTER TABLE dispatches ADD COLUMN plan_json TEXT NOT NULL DEFAULT '[]'"),t(s,"plan_explanation","ALTER TABLE dispatches ADD COLUMN plan_explanation TEXT NOT NULL DEFAULT ''"),t(s,"native_owned","ALTER TABLE dispatches ADD COLUMN native_owned INTEGER NOT NULL DEFAULT 0"),t(s,"native_owned_verified","ALTER TABLE dispatches ADD COLUMN native_owned_verified INTEGER NOT NULL DEFAULT 0"),t(s,"event_count","ALTER TABLE dispatches ADD COLUMN event_count INTEGER NOT NULL DEFAULT 0"),t(s,"diff_count","ALTER TABLE dispatches ADD COLUMN diff_count INTEGER NOT NULL DEFAULT 0"),t(s,"attachments_json","ALTER TABLE dispatches ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'"),a&&this.db.exec(`
+          UPDATE dispatches SET
+            event_count = CASE WHEN json_valid(events_json) THEN json_array_length(events_json) ELSE 0 END,
+            diff_count = CASE WHEN json_valid(diffs_json) THEN json_array_length(diffs_json) ELSE 0 END
+        `),this.db.prepare("INSERT OR IGNORE INTO global_defaults (id, data_json, updated_ms) VALUES (1, ?, ?)").run(JSON.stringify(k),Date.now()),this.db.exec("COMMIT")}catch(n){try{this.db.exec("ROLLBACK")}catch{}throw n}}getGlobalDefaults(){let e=this.db.prepare("SELECT data_json FROM global_defaults WHERE id = 1").get();return{...k,...l(e?.data_json,{})}}saveGlobalDefaults(e){let t={...this.getGlobalDefaults(),...e};return this.db.prepare("UPDATE global_defaults SET data_json = ?, updated_ms = MAX(updated_ms + 1, ?) WHERE id = 1").run(JSON.stringify(t),Date.now()),t}getChatSettings(e){let t=e||"_global",n=t==="_global"?void 0:this.db.prepare("SELECT data_json, updated_ms FROM chat_settings WHERE conversation_id = ?").get(t);if(n){let a=l(n.data_json,{});return{...k,...a,conversationId:t,updatedMs:n.updated_ms}}let i=this.db.prepare("SELECT data_json, updated_ms FROM global_defaults WHERE id = 1").get();return{...{...k,...l(i?.data_json,{})},conversationId:t,updatedMs:Number(i?.updated_ms||0)}}saveChatSettings(e,t){let n=e||"_global";if(n==="_global")return this.saveGlobalDefaults(t),this.getChatSettings(n);let i=this.getChatSettings(n),s=Math.max(Date.now(),i.updatedMs+1),a={...i,...t,conversationId:n,updatedMs:s};return this.db.prepare(`INSERT INTO chat_settings (conversation_id, data_json, updated_ms)
          VALUES (?, ?, ?)
-         ON CONFLICT(conversation_id) DO UPDATE SET data_json = excluded.data_json, updated_ms = excluded.updated_ms`
-    ).run(cid, JSON.stringify(next), now);
-    if (cid === "_global") {
-      const { conversationId: _c, updatedMs: _u, ...globalPatch } = next;
-      this.saveGlobalDefaults(globalPatch);
-    }
-    return next;
-  }
-  mapDispatchRow(row) {
-    return {
-      dispatchId: String(row.dispatch_id),
-      conversationId: String(row.conversation_id),
-      parentDispatchId: String(row.parent_dispatch_id || ""),
-      executor: row.executor || "",
-      status: row.status,
-      mode: row.mode || "write",
-      prompt: String(row.prompt || ""),
-      title: String(row.title || ""),
-      sourceCwd: String(row.source_cwd || ""),
-      workdir: String(row.workdir || ""),
-      workspaceKind: row.workspace_kind || "in-place",
-      workspaceModeRequested: row.workspace_mode_requested || "",
-      baseCommit: String(row.base_commit || ""),
-      model: String(row.model || ""),
-      effort: String(row.effort || ""),
-      codexSpeed: row.codex_speed || "inherit",
-      codexSandbox: row.codex_sandbox || "inherit",
-      codexApproval: row.codex_approval || "inherit",
-      opencodeAgent: String(row.opencode_agent || ""),
-      nativeSessionId: String(row.native_session_id || ""),
-      nativeTurnId: String(row.native_turn_id || ""),
-      nativeOwned: row.native_owned == null ? true : Number(row.native_owned) !== 0,
-      events: safeJson(row.events_json, []),
-      planSteps: safeJson(row.plan_json, []),
-      diffs: safeJson(row.diffs_json, []),
-      contextUsage: safeJson(row.context_json, null),
-      tokens: safeJson(row.tokens_json, null),
-      finalMessage: String(row.final_message || ""),
-      error: String(row.error || ""),
-      compactingState: row.compacting_state || "idle",
-      compactingError: String(row.compacting_error || ""),
-      createdMs: Number(row.created_ms || 0),
-      startedMs: row.started_ms == null ? null : Number(row.started_ms),
-      endedMs: row.ended_ms == null ? null : Number(row.ended_ms),
-      updatedMs: Number(row.updated_ms || 0),
-      revision: Number(row.revision || 1),
-      notifyParent: row.notify_parent == null ? true : Number(row.notify_parent) !== 0
-    };
-  }
-  createDispatch(rec) {
-    this.db.prepare(
-      `INSERT INTO dispatches (
+         ON CONFLICT(conversation_id) DO UPDATE SET data_json = excluded.data_json, updated_ms = excluded.updated_ms`).run(n,JSON.stringify(a),s),a}mapDispatchRow(e){return{dispatchId:String(e.dispatch_id),conversationId:String(e.conversation_id),parentDispatchId:String(e.parent_dispatch_id||""),executor:e.executor||"",status:e.status,mode:e.mode||"write",prompt:String(e.prompt||""),attachmentNames:l(e.attachments_json,[]),needsWorkspaceConfirmation:!!e.needs_workspace_confirmation,diffWarning:String(e.diff_warning||""),title:String(e.title||""),sourceCwd:String(e.source_cwd||""),workdir:String(e.workdir||""),workspaceKind:e.workspace_kind||"in-place",workspaceModeRequested:e.workspace_mode_requested||"",baseCommit:String(e.base_commit||""),model:String(e.model||""),effort:String(e.effort||""),codexSpeed:e.codex_speed||"inherit",codexSandbox:e.codex_sandbox||"inherit",codexApproval:e.codex_approval||"inherit",opencodeAgent:String(e.opencode_agent||""),nativeSessionId:String(e.native_session_id||""),nativeTurnId:String(e.native_turn_id||""),nativeOwned:Number(e.native_owned??0)!==0&&Number(e.native_owned_verified??0)!==0,events:l(e.events_json,[]),planSteps:l(e.plan_json,[]),planExplanation:String(e.plan_explanation||""),requestHash:String(e.request_hash||""),diffs:l(e.diffs_json,[]),contextUsage:l(e.context_json,null),tokens:l(e.tokens_json,null),finalMessage:String(e.final_message||""),error:String(e.error||""),compactingState:e.compacting_state||"idle",compactingError:String(e.compacting_error||""),createdMs:Number(e.created_ms||0),startedMs:e.started_ms==null?null:Number(e.started_ms),endedMs:e.ended_ms==null?null:Number(e.ended_ms),updatedMs:Number(e.updated_ms||0),revision:Number(e.revision||1),notifyParent:e.notify_parent==null?!0:Number(e.notify_parent)!==0,eventCount:Number(e.event_count??l(e.events_json,[]).length),diffCount:Number(e.diff_count??l(e.diffs_json,[]).length)}}withWriteLock(e){this.db.exec("BEGIN IMMEDIATE");try{let t=e();return this.db.exec("COMMIT"),t}catch(t){throw this.db.exec("ROLLBACK"),t}}createDispatch(e){return this.db.prepare(`INSERT INTO dispatches (
           dispatch_id, conversation_id, parent_dispatch_id, executor, status, mode,
           prompt, title, source_cwd, workdir, workspace_kind, workspace_mode_requested,
           base_commit, model, effort, codex_speed, codex_sandbox, codex_approval,
-          opencode_agent, native_session_id, native_turn_id, native_owned,
-          events_json, plan_json, diffs_json, context_json, tokens_json,
+          opencode_agent, native_session_id, native_turn_id, native_owned, native_owned_verified,
+          events_json, plan_json, plan_explanation, diffs_json, context_json, tokens_json,
           final_message, error, compacting_state, compacting_error,
-          created_ms, started_ms, ended_ms, updated_ms, revision, notify_parent
+          created_ms, started_ms, ended_ms, updated_ms, revision, notify_parent,
+          event_count, diff_count, attachments_json, owner_pid, diff_warning, request_hash, needs_workspace_confirmation
         ) VALUES (
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, 1,
+          ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
-          ?, ?, ?, ?, ?,
-          ?, ?, ?, ?,
-          ?, ?, ?, ?, ?, ?
-        )`
-    ).run(
-      rec.dispatchId,
-      rec.conversationId,
-      rec.parentDispatchId,
-      rec.executor,
-      rec.status,
-      rec.mode,
-      rec.prompt,
-      rec.title,
-      rec.sourceCwd,
-      rec.workdir,
-      rec.workspaceKind,
-      rec.workspaceModeRequested,
-      rec.baseCommit,
-      rec.model,
-      rec.effort,
-      rec.codexSpeed,
-      rec.codexSandbox,
-      rec.codexApproval,
-      rec.opencodeAgent,
-      rec.nativeSessionId,
-      rec.nativeTurnId,
-      rec.nativeOwned === false ? 0 : 1,
-      JSON.stringify(rec.events),
-      JSON.stringify(rec.planSteps || []),
-      JSON.stringify(rec.diffs),
-      JSON.stringify(rec.contextUsage),
-      JSON.stringify(rec.tokens),
-      rec.finalMessage,
-      rec.error,
-      rec.compactingState,
-      rec.compactingError,
-      rec.createdMs,
-      rec.startedMs,
-      rec.endedMs,
-      rec.updatedMs,
-      rec.revision,
-      rec.notifyParent === false ? 0 : 1
-    );
-    return rec;
-  }
-  getDispatch(dispatchId) {
-    if (this.closed) return null;
-    const row = this.db.prepare("SELECT * FROM dispatches WHERE dispatch_id = ?").get(dispatchId);
-    return row ? this.mapDispatchRow(row) : null;
-  }
-  updateDispatch(dispatchId, mutator, minRevision = 0) {
-    if (this.closed) return null;
-    const current = this.getDispatch(dispatchId);
-    if (!current) return null;
-    mutator(current);
-    current.updatedMs = Date.now();
-    current.revision = Math.max(current.revision + 1, minRevision);
-    if (current.events.length > 260) {
-      current.events = current.events.slice(-260);
-    }
-    this.db.prepare(
-      `UPDATE dispatches SET
+          ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?, ?
+        )`).run(e.dispatchId,e.conversationId,e.parentDispatchId,e.executor,e.status,e.mode,e.prompt,e.title,e.sourceCwd,e.workdir,e.workspaceKind,e.workspaceModeRequested,e.baseCommit,e.model,e.effort,e.codexSpeed,e.codexSandbox,e.codexApproval,e.opencodeAgent,e.nativeSessionId,e.nativeTurnId,e.nativeOwned===!1?0:1,JSON.stringify(e.events),JSON.stringify(e.planSteps||[]),e.planExplanation||"",JSON.stringify(e.diffs),JSON.stringify(e.contextUsage),JSON.stringify(e.tokens),e.finalMessage,e.error,e.compactingState,e.compactingError,e.createdMs,e.startedMs,e.endedMs,e.updatedMs,e.revision,e.notifyParent===!1?0:1,e.events.length,e.diffs.length,JSON.stringify(e.attachmentNames||[]),e.status==="running"?process.pid:0,e.diffWarning||"",e.requestHash||"",e.needsWorkspaceConfirmation?1:0),e}changeStamp(){let e=this.db.prepare("SELECT total_changes() AS local, data_version AS external FROM pragma_data_version").get();return String(e.local)+":"+String(e.external)}dispatchVersion(e){if(this.closed)return null;let t=this.db.prepare("SELECT conversation_id, source_cwd, workdir, revision, status FROM dispatches WHERE dispatch_id = ?").get(e);return t?{conversationId:String(t.conversation_id),sourceCwd:String(t.source_cwd),workdir:String(t.workdir),revision:Number(t.revision),status:t.status}:null}getDispatch(e){if(this.closed)return null;let t=this.db.prepare("SELECT * FROM dispatches WHERE dispatch_id = ?").get(e);return t?this.mapDispatchRow(t):null}updateDispatch(e,t,n=0){if(this.closed)return null;let i=this.getDispatch(e);return i?(t(i),i.updatedMs=Date.now(),i.revision=Math.max(i.revision+1,n),i.events.length>260&&(i.events=i.events.slice(-260)),this.db.prepare(`UPDATE dispatches SET
           executor = ?, status = ?, workdir = ?, workspace_kind = ?, base_commit = ?,
           model = ?, effort = ?, codex_speed = ?, codex_sandbox = ?, codex_approval = ?,
-          opencode_agent = ?, native_session_id = ?, native_turn_id = ?, native_owned = ?,
-          events_json = ?, plan_json = ?, diffs_json = ?, context_json = ?, tokens_json = ?,
+          opencode_agent = ?, native_session_id = ?, native_turn_id = ?, native_owned = ?, native_owned_verified = 1,
+          events_json = ?, plan_json = ?, plan_explanation = ?, diffs_json = ?, context_json = ?, tokens_json = ?,
           final_message = ?, error = ?, compacting_state = ?, compacting_error = ?,
-          started_ms = ?, ended_ms = ?, updated_ms = ?, revision = ?
-        WHERE dispatch_id = ?`
-    ).run(
-      current.executor,
-      current.status,
-      current.workdir,
-      current.workspaceKind,
-      current.baseCommit,
-      current.model,
-      current.effort,
-      current.codexSpeed,
-      current.codexSandbox,
-      current.codexApproval,
-      current.opencodeAgent,
-      current.nativeSessionId,
-      current.nativeTurnId,
-      current.nativeOwned === false ? 0 : 1,
-      JSON.stringify(current.events),
-      JSON.stringify(current.planSteps || []),
-      JSON.stringify(current.diffs),
-      JSON.stringify(current.contextUsage),
-      JSON.stringify(current.tokens),
-      current.finalMessage,
-      current.error,
-      current.compactingState,
-      current.compactingError,
-      current.startedMs,
-      current.endedMs,
-      current.updatedMs,
-      current.revision,
-      dispatchId
-    );
-    return current;
-  }
-  mapDispatchSummaryRow(row) {
-    return {
-      dispatchId: String(row.dispatch_id),
-      conversationId: String(row.conversation_id),
-      parentDispatchId: String(row.parent_dispatch_id || ""),
-      executor: row.executor || "",
-      status: row.status,
-      mode: row.mode || "write",
-      prompt: String(row.prompt || ""),
-      title: String(row.title || ""),
-      sourceCwd: String(row.source_cwd || ""),
-      workdir: String(row.workdir || ""),
-      workspaceKind: row.workspace_kind || "in-place",
-      workspaceModeRequested: row.workspace_mode_requested || "",
-      baseCommit: String(row.base_commit || ""),
-      model: String(row.model || ""),
-      effort: String(row.effort || ""),
-      codexSpeed: row.codex_speed || "inherit",
-      codexSandbox: row.codex_sandbox || "inherit",
-      codexApproval: row.codex_approval || "inherit",
-      opencodeAgent: String(row.opencode_agent || ""),
-      nativeSessionId: String(row.native_session_id || ""),
-      nativeTurnId: String(row.native_turn_id || ""),
-      nativeOwned: row.native_owned == null ? true : Number(row.native_owned) !== 0,
-      events: [],
-      planSteps: [],
-      diffs: [],
-      contextUsage: null,
-      tokens: null,
-      finalMessage: "",
-      error: String(row.error || ""),
-      compactingState: row.compacting_state || "idle",
-      compactingError: String(row.compacting_error || ""),
-      createdMs: Number(row.created_ms || 0),
-      startedMs: row.started_ms == null ? null : Number(row.started_ms),
-      endedMs: row.ended_ms == null ? null : Number(row.ended_ms),
-      updatedMs: Number(row.updated_ms || 0),
-      revision: Number(row.revision || 1),
-      notifyParent: row.notify_parent == null ? true : Number(row.notify_parent) !== 0,
-      summaryOnly: true,
-      eventCount: Number(row.event_count || 0),
-      diffCount: Number(row.diff_count || 0)
-    };
-  }
-  /**
-   * Fast path for live task persistence: writes the in-memory live record directly without
-   * reading/parsing the previous events/diffs JSON blob from SQLite.
-   */
-  saveLiveDispatch(rec) {
-    if (this.closed) return;
-    const events = rec.events.length > 260 ? rec.events.slice(-260) : rec.events;
-    this.db.prepare(
-      `UPDATE dispatches SET
+          started_ms = ?, ended_ms = ?, updated_ms = ?, revision = ?,
+          event_count = ?, diff_count = ?, attachments_json = ?, diff_warning = ?, needs_workspace_confirmation = ?,
+          owner_pid = CASE WHEN status = 'pending' AND ? = 'running' THEN ? ELSE owner_pid END
+        WHERE dispatch_id = ?`).run(i.executor,i.status,i.workdir,i.workspaceKind,i.baseCommit,i.model,i.effort,i.codexSpeed,i.codexSandbox,i.codexApproval,i.opencodeAgent,i.nativeSessionId,i.nativeTurnId,i.nativeOwned===!1?0:1,JSON.stringify(i.events),JSON.stringify(i.planSteps||[]),i.planExplanation||"",JSON.stringify(i.diffs),JSON.stringify(i.contextUsage),JSON.stringify(i.tokens),i.finalMessage,i.error,i.compactingState,i.compactingError,i.startedMs,i.endedMs,i.updatedMs,i.revision,i.events.length,i.diffs.length,JSON.stringify(i.attachmentNames||[]),i.diffWarning||"",i.needsWorkspaceConfirmation?1:0,i.status,process.pid,e),i):null}mapDispatchSummaryRow(e){return{dispatchId:String(e.dispatch_id),conversationId:String(e.conversation_id),parentDispatchId:String(e.parent_dispatch_id||""),executor:e.executor||"",status:e.status,mode:e.mode||"write",prompt:String(e.prompt||""),attachmentNames:l(e.attachments_json,[]),needsWorkspaceConfirmation:!!e.needs_workspace_confirmation,diffWarning:String(e.diff_warning||""),title:String(e.title||""),sourceCwd:String(e.source_cwd||""),workdir:String(e.workdir||""),workspaceKind:e.workspace_kind||"in-place",workspaceModeRequested:e.workspace_mode_requested||"",baseCommit:String(e.base_commit||""),model:String(e.model||""),effort:String(e.effort||""),codexSpeed:e.codex_speed||"inherit",codexSandbox:e.codex_sandbox||"inherit",codexApproval:e.codex_approval||"inherit",opencodeAgent:String(e.opencode_agent||""),nativeSessionId:String(e.native_session_id||""),nativeTurnId:String(e.native_turn_id||""),nativeOwned:Number(e.native_owned??0)!==0&&Number(e.native_owned_verified??0)!==0,events:[],planSteps:[],diffs:[],contextUsage:null,tokens:null,finalMessage:"",error:String(e.error||""),compactingState:e.compacting_state||"idle",compactingError:String(e.compacting_error||""),createdMs:Number(e.created_ms||0),startedMs:e.started_ms==null?null:Number(e.started_ms),endedMs:e.ended_ms==null?null:Number(e.ended_ms),updatedMs:Number(e.updated_ms||0),revision:Number(e.revision||1),notifyParent:e.notify_parent==null?!0:Number(e.notify_parent)!==0,summaryOnly:!0,eventCount:Number(e.event_count||0),diffCount:Number(e.diff_count||0)}}saveLiveDispatch(e){if(this.closed)return;let t=e.events.length>260?e.events.slice(-260):e.events;this.db.prepare(`UPDATE dispatches SET
           executor = ?, status = ?, workdir = ?, workspace_kind = ?, base_commit = ?,
           model = ?, effort = ?, codex_speed = ?, codex_sandbox = ?, codex_approval = ?,
-          opencode_agent = ?, native_session_id = ?, native_turn_id = ?, native_owned = ?,
-          events_json = ?, plan_json = ?, diffs_json = ?, context_json = ?, tokens_json = ?,
+          opencode_agent = ?, native_session_id = ?, native_turn_id = ?, native_owned = ?, native_owned_verified = 1,
+          events_json = ?, plan_json = ?, plan_explanation = ?, diffs_json = ?, context_json = ?, tokens_json = ?,
           final_message = ?, error = ?, compacting_state = ?, compacting_error = ?,
           started_ms = ?, ended_ms = ?, updated_ms = ?,
+          event_count = ?, diff_count = ?, diff_warning = ?,
           revision = CASE WHEN revision + 1 > ? THEN revision + 1 ELSE ? END
-        WHERE dispatch_id = ?`
-    ).run(
-      rec.executor,
-      rec.status,
-      rec.workdir,
-      rec.workspaceKind,
-      rec.baseCommit,
-      rec.model,
-      rec.effort,
-      rec.codexSpeed,
-      rec.codexSandbox,
-      rec.codexApproval,
-      rec.opencodeAgent,
-      rec.nativeSessionId,
-      rec.nativeTurnId,
-      rec.nativeOwned === false ? 0 : 1,
-      JSON.stringify(events),
-      JSON.stringify(rec.planSteps || []),
-      JSON.stringify(rec.diffs),
-      JSON.stringify(rec.contextUsage),
-      JSON.stringify(rec.tokens),
-      rec.finalMessage,
-      rec.error,
-      rec.compactingState,
-      rec.compactingError,
-      rec.startedMs,
-      rec.endedMs,
-      Date.now(),
-      rec.revision,
-      rec.revision,
-      rec.dispatchId
-    );
-  }
-  listDispatches(opts = {}) {
-    const limit = opts.noLimit ? Number.POSITIVE_INFINITY : Math.max(1, Math.min(opts.limit ?? 50, 5e3));
-    const q = opts.query?.trim().toLowerCase() || "";
-    const summary = Boolean(opts.summary);
-    const includeFullIds = opts.includeFullIds;
-    const needsFullScan = Boolean(q || opts.filter || opts.noLimit);
-    const summaryCols = `dispatch_id, conversation_id, parent_dispatch_id, executor, status, mode,
-      prompt, title, source_cwd, workdir, workspace_kind, workspace_mode_requested,
+        WHERE dispatch_id = ?`).run(e.executor,e.status,e.workdir,e.workspaceKind,e.baseCommit,e.model,e.effort,e.codexSpeed,e.codexSandbox,e.codexApproval,e.opencodeAgent,e.nativeSessionId,e.nativeTurnId,e.nativeOwned===!1?0:1,JSON.stringify(t),JSON.stringify(e.planSteps||[]),e.planExplanation||"",JSON.stringify(e.diffs),JSON.stringify(e.contextUsage),JSON.stringify(e.tokens),e.finalMessage,e.error,e.compactingState,e.compactingError,e.startedMs,e.endedMs,Date.now(),t.length,e.diffs.length,e.diffWarning||"",e.revision,e.revision,e.dispatchId)}listDispatches(e={}){let t=e.noLimit?Number.POSITIVE_INFINITY:Math.max(1,Math.min(e.limit??50,5e3)),n=e.query?.trim().toLowerCase()||"",i=!!e.summary,s=e.includeFullIds,a=!!(n||e.filter||e.noLimit),c=`dispatch_id, conversation_id, parent_dispatch_id, executor, status, mode,
+      CASE WHEN status = 'pending' THEN prompt ELSE substr(prompt, 1, 400) END AS prompt,
+      attachments_json, diff_warning, needs_workspace_confirmation, title, source_cwd, workdir, workspace_kind, workspace_mode_requested,
       base_commit, model, effort, codex_speed, codex_sandbox, codex_approval,
-      opencode_agent, native_session_id, native_turn_id, native_owned,
+      opencode_agent, native_session_id, native_turn_id, native_owned, native_owned_verified,
       compacting_state, compacting_error, error, created_ms, started_ms, ended_ms,
-      updated_ms, revision, notify_parent,
-      CASE WHEN json_valid(events_json) THEN json_array_length(events_json) ELSE 0 END AS event_count,
-      CASE WHEN json_valid(diffs_json) THEN json_array_length(diffs_json) ELSE 0 END AS diff_count`;
-    if (!needsFullScan) {
-      const cols = summary ? summaryCols : "*";
-      const rows = opts.conversationId ? this.db.prepare(`SELECT ${cols} FROM dispatches WHERE conversation_id = ? ORDER BY created_ms DESC LIMIT ?`).all(opts.conversationId, limit) : this.db.prepare(`SELECT ${cols} FROM dispatches ORDER BY updated_ms DESC LIMIT ?`).all(limit);
-      return rows.map((r) => summary ? this.mapDispatchSummaryRow(r) : this.mapDispatchRow(r));
-    }
-    const metaCols = summary ? summaryCols : "dispatch_id, conversation_id, parent_dispatch_id, title, prompt, model, source_cwd, workdir, executor, native_session_id, status";
-    const metaRows = opts.conversationId ? this.db.prepare(
-      `SELECT ${metaCols}
-             FROM dispatches WHERE conversation_id = ? ORDER BY created_ms DESC`
-    ).all(opts.conversationId) : this.db.prepare(
-      `SELECT ${metaCols}
-             FROM dispatches ORDER BY updated_ms DESC`
-    ).all();
-    const metaById = summary ? /* @__PURE__ */ new Map() : null;
-    const matchedIds = [];
-    for (const r of metaRows) {
-      const dispatchId = String(r.dispatch_id || "");
-      const conversationId = String(r.conversation_id || "");
-      const title = String(r.title || "");
-      const prompt = String(r.prompt || "");
-      const model = String(r.model || "");
-      const sourceCwd = String(r.source_cwd || "");
-      const workdir = String(r.workdir || "");
-      const executor = String(r.executor || "");
-      const nativeSessionId = String(r.native_session_id || "");
-      const status = String(r.status || "");
-      if (q) {
-        const hit = title.toLowerCase().includes(q) || prompt.toLowerCase().includes(q) || model.toLowerCase().includes(q) || sourceCwd.toLowerCase().includes(q) || workdir.toLowerCase().includes(q) || executor.toLowerCase().includes(q) || dispatchId.toLowerCase().includes(q);
-        if (!hit) continue;
-      }
-      if (opts.filter && !opts.filter({
-        dispatchId,
-        conversationId,
-        sourceCwd,
-        workdir,
-        executor,
-        nativeSessionId,
-        status
-      })) {
-        continue;
-      }
-      matchedIds.push(dispatchId);
-      if (summary) metaById.set(dispatchId, r);
-      if (matchedIds.length >= limit) break;
-    }
-    if (matchedIds.length === 0) return [];
-    const byId = /* @__PURE__ */ new Map();
-    const fetchIds = summary ? matchedIds.filter((id) => includeFullIds?.has(id)) : matchedIds;
-    const chunkSize = 400;
-    for (let i = 0; i < fetchIds.length; i += chunkSize) {
-      const chunk = fetchIds.slice(i, i + chunkSize);
-      const placeholders = chunk.map(() => "?").join(",");
-      const fullRows = this.db.prepare(`SELECT * FROM dispatches WHERE dispatch_id IN (${placeholders})`).all(...chunk);
-      for (const fr of fullRows) {
-        const mapped = this.mapDispatchRow(fr);
-        byId.set(mapped.dispatchId, mapped);
-      }
-    }
-    const out = [];
-    for (const id of matchedIds) {
-      const full = byId.get(id);
-      if (full) {
-        out.push(full);
-        continue;
-      }
-      if (summary) {
-        const meta = metaById?.get(id);
-        if (meta) out.push(this.mapDispatchSummaryRow(meta));
-      }
-    }
-    return out;
-  }
-  listDispatchesByNativeSession(executor, nativeSessionId) {
-    if (!executor || !nativeSessionId) return [];
-    const rows = this.db.prepare("SELECT * FROM dispatches WHERE executor = ? AND native_session_id = ? ORDER BY created_ms ASC").all(executor, nativeSessionId);
-    return rows.map((r) => this.mapDispatchRow(r));
-  }
-  hasOtherNativeSessionReference(executor, nativeSessionId, excludingIds) {
-    if (!executor || !nativeSessionId) return false;
-    const rows = this.db.prepare("SELECT dispatch_id FROM dispatches WHERE executor = ? AND native_session_id = ?").all(executor, nativeSessionId);
-    return rows.some((r) => !excludingIds.has(String(r.dispatch_id)));
-  }
-  listDispatchSummaries() {
-    const rows = this.db.prepare(
-      `SELECT dispatch_id, conversation_id, executor, status, title, source_cwd, workdir, native_session_id, updated_ms
-         FROM dispatches ORDER BY updated_ms DESC`
-    ).all();
-    return rows.map((r) => ({
-      dispatchId: String(r.dispatch_id || ""),
-      conversationId: String(r.conversation_id || ""),
-      executor: r.executor || "",
-      status: r.status,
-      title: String(r.title || ""),
-      sourceCwd: String(r.source_cwd || ""),
-      workdir: String(r.workdir || ""),
-      nativeSessionId: String(r.native_session_id || ""),
-      updatedMs: Number(r.updated_ms || 0)
-    }));
-  }
-  listRunningDispatches() {
-    const rows = this.db.prepare("SELECT * FROM dispatches WHERE status = 'running' ORDER BY started_ms ASC").all();
-    return rows.map((r) => this.mapDispatchRow(r));
-  }
-  findLatestInLineage(dispatchId) {
-    const start = this.getDispatch(dispatchId);
-    if (!start) return null;
-    if (!start.nativeSessionId) return start;
-    const row = this.db.prepare(
-      `SELECT * FROM dispatches
+      updated_ms, revision, notify_parent, event_count, diff_count`;if(!a){let d=i?c:"*",f=e.conversationId?this.db.prepare(`SELECT ${d} FROM dispatches WHERE conversation_id = ? ORDER BY created_ms DESC LIMIT ?`).all(e.conversationId,t):this.db.prepare(`SELECT ${d} FROM dispatches ORDER BY updated_ms DESC LIMIT ?`).all(t);if(!i||!s||s.size===0)return f.map(u=>i?this.mapDispatchSummaryRow(u):this.mapDispatchRow(u));let N=f.map(u=>String(u.dispatch_id||"")).filter(u=>!!u&&s.has(u)),D=new Map;if(N.length>0){let u=N.map(()=>"?").join(","),v=this.db.prepare(`SELECT * FROM dispatches WHERE dispatch_id IN (${u})`).all(...N);for(let x of v){let w=this.mapDispatchRow(x);D.set(w.dispatchId,w)}}return f.map(u=>{let v=String(u.dispatch_id||"");return D.get(v)||this.mapDispatchSummaryRow(u)})}let m=i?c+(n?", prompt AS search_prompt":""):"dispatch_id, conversation_id, parent_dispatch_id, title, prompt, model, source_cwd, workdir, executor, native_session_id, status",o=this.db.prepare("SELECT "+m+" FROM dispatches "+(e.conversationId?"WHERE conversation_id = ? ORDER BY created_ms DESC, rowid DESC":"ORDER BY updated_ms DESC, rowid DESC")).iterate(...e.conversationId?[e.conversationId]:[]),g=i?new Map:null,T=[];for(let d of o){let f=String(d.dispatch_id||""),N=String(d.conversation_id||""),D=String(d.title||""),u=String(d.search_prompt||d.prompt||"");n&&i&&delete d.search_prompt;let v=String(d.model||""),x=String(d.source_cwd||""),w=String(d.workdir||""),B=String(d.executor||""),te=String(d.native_session_id||""),ne=String(d.status||"");if(!(n&&!(D.toLowerCase().includes(n)||u.toLowerCase().includes(n)||v.toLowerCase().includes(n)||x.toLowerCase().includes(n)||w.toLowerCase().includes(n)||B.toLowerCase().includes(n)||f.toLowerCase().includes(n)))&&!(e.filter&&!e.filter({dispatchId:f,conversationId:N,sourceCwd:x,workdir:w,executor:B,nativeSessionId:te,status:ne}))&&(T.push(f),i&&g.set(f,d),T.length>=t))break}if(T.length===0)return[];let h=new Map,E=i?T.filter(d=>s?.has(d)):T,L=400;for(let d=0;d<E.length;d+=L){let f=E.slice(d,d+L),N=f.map(()=>"?").join(","),D=this.db.prepare(`SELECT * FROM dispatches WHERE dispatch_id IN (${N})`).all(...f);for(let u of D){let v=this.mapDispatchRow(u);h.set(v.dispatchId,v)}}let A=[];for(let d of T){let f=h.get(d);if(f){A.push(f);continue}if(i){let N=g?.get(d);N&&A.push(this.mapDispatchSummaryRow(N))}}return A}listDispatchesByNativeSession(e,t){return!e||!t?[]:this.db.prepare("SELECT * FROM dispatches WHERE executor = ? AND native_session_id = ? ORDER BY created_ms ASC").all(e,t).map(i=>this.mapDispatchRow(i))}hasOtherNativeSessionReference(e,t,n){return!e||!t?!1:this.db.prepare("SELECT dispatch_id FROM dispatches WHERE executor = ? AND native_session_id = ?").all(e,t).some(s=>!n.has(String(s.dispatch_id)))}listDispatchSummaries(e){return this.db.prepare(`SELECT dispatch_id, conversation_id, parent_dispatch_id, executor, status, title,
+                source_cwd, workdir, workspace_kind, native_session_id, native_owned,
+                native_owned_verified, compacting_state, created_ms, updated_ms
+         FROM dispatches ${e?"WHERE conversation_id = ?":""}
+         ORDER BY created_ms DESC, rowid DESC`).all(...e?[e]:[]).map(n=>({dispatchId:String(n.dispatch_id||""),conversationId:String(n.conversation_id||""),parentDispatchId:String(n.parent_dispatch_id||""),executor:n.executor||"",status:n.status,title:String(n.title||""),sourceCwd:String(n.source_cwd||""),workdir:String(n.workdir||""),workspaceKind:n.workspace_kind,nativeSessionId:String(n.native_session_id||""),nativeOwned:!!(n.native_owned&&n.native_owned_verified),compactingState:n.compacting_state,createdMs:Number(n.created_ms||0),updatedMs:Number(n.updated_ms||0)}))}listRunningDispatches(){return this.db.prepare("SELECT * FROM dispatches WHERE status = 'running' ORDER BY started_ms ASC").all().map(t=>this.mapDispatchRow(t))}findLatestInLineage(e,t){let n=this.getDispatch(e);if(!n)return null;if(!n.nativeSessionId)return n;let i=this.db.prepare(`SELECT * FROM dispatches
          WHERE conversation_id = ? AND executor = ? AND native_session_id = ?
-         ORDER BY created_ms DESC LIMIT 1`
-    ).get(start.conversationId, start.executor, start.nativeSessionId);
-    return row ? this.mapDispatchRow(row) : start;
-  }
-  listSessionLineage(dispatchId) {
-    const start = this.getDispatch(dispatchId);
-    if (!start) return [];
-    if (start.nativeSessionId && start.executor) {
-      const rows = this.db.prepare(
-        `SELECT * FROM dispatches
+         ORDER BY created_ms DESC, rowid DESC`).all(n.conversationId,n.executor,n.nativeSessionId);for(let s of i){let a=this.mapDispatchRow(s);if(!t||t(a))return a}return n}listSessionLineage(e,t){let n=this.getDispatch(e);if(!n)return[];if(n.nativeSessionId&&n.executor){let s=this.db.prepare(`SELECT * FROM dispatches
            WHERE conversation_id = ? AND executor = ? AND native_session_id = ?
-           ORDER BY created_ms ASC`
-      ).all(start.conversationId, start.executor, start.nativeSessionId);
-      if (rows.length > 0) return rows.map((r) => this.mapDispatchRow(r));
-    }
-    return [start];
-  }
-  markOrphanedRunningAsAborted(activeDispatchIds) {
-    const running = this.listRunningDispatches();
-    const now = Date.now();
-    for (const rec of running) {
-      if (!activeDispatchIds.has(rec.dispatchId)) {
-        this.updateDispatch(rec.dispatchId, (d) => {
-          d.status = "aborted";
-          d.endedMs = now;
-          if (!d.error) d.error = "MCP \u670D\u52A1\u91CD\u542F\uFF0C\u5148\u524D\u7684\u540E\u53F0\u8FDB\u7A0B\u5DF2\u7ED3\u675F\u3002";
-        });
-      }
-    }
-  }
-  deleteDispatch(dispatchId) {
-    this.db.prepare("DELETE FROM questions WHERE dispatch_id = ?").run(dispatchId);
-    this.db.prepare("DELETE FROM notifications WHERE dispatch_id = ?").run(dispatchId);
-    const res = this.db.prepare("DELETE FROM dispatches WHERE dispatch_id = ?").run(dispatchId);
-    const deleted = Number(res.changes) > 0;
-    if (deleted) removeDispatchAttachments(this.dataDir, dispatchId);
-    return deleted;
-  }
-  createQuestion(q) {
-    if (this.closed) return q;
-    this.db.prepare(
-      `INSERT OR REPLACE INTO questions (
+           ORDER BY created_ms ASC`).all(n.conversationId,n.executor,n.nativeSessionId).map(a=>this.mapDispatchRow(a)).filter(a=>!t||t(a));if(s.length>0)return s}return[n]}markOrphanedRunningAsAborted(){let e=[],t=this.db.prepare("SELECT dispatch_id, owner_pid FROM dispatches WHERE status = 'running' AND owner_pid > 0").all();for(let{dispatch_id:n,owner_pid:i}of t){try{process.kill(i,0);continue}catch(c){if(c.code!=="ESRCH")continue}let s=Date.now();this.db.prepare(`UPDATE dispatches SET status = 'aborted', ended_ms = ?, updated_ms = ?, revision = revision + 1,
+          compacting_state = 'idle', error = '\u6D3E\u5355\u6240\u5C5E MCP \u8FDB\u7A0B\u5DF2\u9000\u51FA\u3002'
+         WHERE dispatch_id = ? AND status = 'running' AND owner_pid = ?`).run(s,s,n,i).changes&&(this.expireQuestionsForDispatch(n),this.cancelPendingNotificationsForDispatch(n),e.push(n))}return e}deleteDispatch(e){return this.deleteDispatches([e])>0}deleteDispatches(e,t){if(!e.length)return 0;let n=[];this.db.exec("BEGIN IMMEDIATE");try{t?.();let i=this.db.prepare("DELETE FROM questions WHERE dispatch_id = ?"),s=this.db.prepare("DELETE FROM notifications WHERE dispatch_id = ?"),a=this.db.prepare("DELETE FROM dispatches WHERE dispatch_id = ?");for(let c of e)i.run(c),s.run(c),a.run(c).changes&&n.push(c);this.db.exec("COMMIT")}catch(i){throw this.db.exec("ROLLBACK"),i}for(let i of n)J(this.dataDir,i);return n.length}createQuestion(e){return this.closed||this.db.prepare(`INSERT OR REPLACE INTO questions (
           question_id, dispatch_id, conversation_id, executor, kind, title, prompt,
           details_json, options_json, fields_json, allow_free_text, native_request_id, status,
           answer_summary, created_ms, answered_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      q.questionId,
-      q.dispatchId,
-      q.conversationId,
-      q.executor,
-      q.kind,
-      q.title,
-      q.prompt,
-      JSON.stringify(q.details ?? {}),
-      JSON.stringify(q.options ?? []),
-      JSON.stringify(q.fields ?? []),
-      q.allowFreeText === false ? 0 : 1,
-      q.nativeRequestId ?? "",
-      q.status,
-      q.answerSummary ?? "",
-      q.createdMs,
-      q.answeredMs ?? null
-    );
-    return q;
-  }
-  getQuestion(questionId) {
-    if (this.closed) return null;
-    const row = this.db.prepare("SELECT * FROM questions WHERE question_id = ?").get(questionId);
-    return row ? this.mapQuestionRow(row) : null;
-  }
-  mapQuestionRow(row) {
-    return {
-      questionId: String(row.question_id),
-      dispatchId: String(row.dispatch_id),
-      conversationId: String(row.conversation_id),
-      executor: row.executor,
-      kind: row.kind,
-      title: String(row.title || ""),
-      prompt: String(row.prompt || ""),
-      details: safeJson(row.details_json, {}),
-      options: safeJson(row.options_json, []),
-      fields: safeJson(row.fields_json, []),
-      allowFreeText: Number(row.allow_free_text) !== 0,
-      nativeRequestId: String(row.native_request_id || ""),
-      status: row.status,
-      answerSummary: String(row.answer_summary || ""),
-      createdMs: Number(row.created_ms || 0),
-      answeredMs: row.answered_ms == null ? void 0 : Number(row.answered_ms)
-    };
-  }
-  markQuestionAnswered(questionId, summary) {
-    if (this.closed) return;
-    this.db.prepare("UPDATE questions SET status = 'answered', answer_summary = ?, answered_ms = ? WHERE question_id = ?").run(summary, Date.now(), questionId);
-    this.cancelNotification(`q:${questionId}`);
-  }
-  expireQuestionsForDispatch(dispatchId) {
-    if (this.closed) return;
-    this.db.prepare("UPDATE questions SET status = 'expired' WHERE dispatch_id = ? AND status = 'open'").run(dispatchId);
-    this.db.prepare(
-      `UPDATE notifications SET status = 'cancelled'
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(e.questionId,e.dispatchId,e.conversationId,e.executor,e.kind,e.title,e.prompt,JSON.stringify(e.details??{}),JSON.stringify(e.options??[]),JSON.stringify(e.fields??[]),e.allowFreeText===!1?0:1,e.nativeRequestId??"",e.status,e.answerSummary??"",e.createdMs,e.answeredMs??null),e}getQuestion(e){if(this.closed)return null;let t=this.db.prepare("SELECT * FROM questions WHERE question_id = ?").get(e);return t?this.mapQuestionRow(t):null}mapQuestionRow(e){return{questionId:String(e.question_id),dispatchId:String(e.dispatch_id),conversationId:String(e.conversation_id),executor:e.executor,kind:e.kind,title:String(e.title||""),prompt:String(e.prompt||""),details:l(e.details_json,{}),options:l(e.options_json,[]),fields:l(e.fields_json,[]),allowFreeText:Number(e.allow_free_text)!==0,nativeRequestId:String(e.native_request_id||""),status:e.status,answerSummary:String(e.answer_summary||""),createdMs:Number(e.created_ms||0),answeredMs:e.answered_ms==null?void 0:Number(e.answered_ms)}}markQuestionAnswered(e,t){this.closed||(this.db.prepare("UPDATE questions SET status = 'answered', answer_summary = ?, answered_ms = ? WHERE question_id = ?").run(t,Date.now(),e),this.cancelNotification(`q:${e}`))}expireQuestionsForDispatch(e){this.closed||(this.db.prepare("UPDATE questions SET status = 'expired' WHERE dispatch_id = ? AND status = 'open'").run(e),this.db.prepare(`UPDATE notifications SET status = 'cancelled'
          WHERE status = 'pending'
-           AND id IN (SELECT 'q:' || question_id FROM questions WHERE dispatch_id = ? AND status = 'expired')`
-    ).run(dispatchId);
-  }
-  isQuestionOpen(questionId) {
-    if (this.closed) return false;
-    const row = this.db.prepare("SELECT status FROM questions WHERE question_id = ?").get(questionId);
-    return row?.status === "open";
-  }
-  cancelNotification(id) {
-    if (this.closed) return;
-    this.db.prepare("UPDATE notifications SET status = 'cancelled' WHERE id = ? AND status = 'pending'").run(id);
-  }
-  listOpenQuestions(conversationId) {
-    const rows = conversationId ? this.db.prepare("SELECT * FROM questions WHERE conversation_id = ? AND status = 'open' ORDER BY created_ms ASC").all(conversationId) : this.db.prepare("SELECT * FROM questions WHERE status = 'open' ORDER BY created_ms ASC").all();
-    return rows.map((r) => this.mapQuestionRow(r));
-  }
-  listQuestionsForDispatch(dispatchId) {
-    const rows = this.db.prepare("SELECT * FROM questions WHERE dispatch_id = ? ORDER BY created_ms ASC").all(dispatchId);
-    return rows.map((r) => this.mapQuestionRow(r));
-  }
-  setKV(key, value) {
-    this.db.prepare(
-      `INSERT INTO kv (key, value_json, updated_ms) VALUES (?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_ms = excluded.updated_ms`
-    ).run(key, JSON.stringify(value), Date.now());
-  }
-  getKV(key) {
-    const row = this.db.prepare("SELECT value_json, updated_ms FROM kv WHERE key = ?").get(key);
-    if (!row) return null;
-    const value = safeJson(row.value_json, null);
-    if (value === null) return null;
-    return { value, updatedMs: Number(row.updated_ms) };
-  }
-  enqueueNotification(entry) {
-    if (this.closed) return;
-    this.db.prepare(
-      `INSERT OR IGNORE INTO notifications (id, dispatch_id, conversation_id, kind, message, status, attempted_ms, created_ms)
-         VALUES (?, ?, ?, ?, ?, 'pending', 0, ?)`
-    ).run(entry.id, entry.dispatchId, entry.conversationId, entry.kind, entry.message, Date.now());
-  }
-  listPendingNotifications(limit = 20) {
-    const rows = this.db.prepare("SELECT * FROM notifications WHERE status = 'pending' ORDER BY created_ms ASC LIMIT ?").all(limit);
-    return rows.map((r) => ({
-      id: String(r.id),
-      dispatchId: String(r.dispatch_id),
-      conversationId: String(r.conversation_id),
-      kind: String(r.kind),
-      message: String(r.message),
-      attemptedMs: Number(r.attempted_ms || 0),
-      retryCount: Number(r.retry_count || 0),
-      createdMs: Number(r.created_ms || 0)
-    }));
-  }
-  claimNotification(id, expectedAttemptedMs) {
-    if (this.closed) return false;
-    const res = this.db.prepare("UPDATE notifications SET attempted_ms = ? WHERE id = ? AND status = 'pending' AND attempted_ms = ?").run(Date.now(), id, expectedAttemptedMs);
-    return Number(res.changes || 0) === 1;
-  }
-  markNotificationAttempted(id) {
-    if (this.closed) return;
-    this.db.prepare("UPDATE notifications SET attempted_ms = ? WHERE id = ?").run(Date.now(), id);
-  }
-  markNotificationDelivered(id) {
-    if (this.closed) return;
-    this.db.prepare("UPDATE notifications SET status = 'delivered', last_error = '' WHERE id = ? AND status = 'pending'").run(id);
-  }
-  markNotificationRetryFailed(id, errMsg, maxRetries = 10) {
-    if (this.closed) return false;
-    const row = this.db.prepare("SELECT retry_count FROM notifications WHERE id = ?").get(id);
-    const nextRetry = Number(row?.retry_count || 0) + 1;
-    const finalStatus = nextRetry >= maxRetries ? "failed" : "pending";
-    this.db.prepare("UPDATE notifications SET retry_count = ?, last_error = ?, status = ?, attempted_ms = ? WHERE id = ?").run(nextRetry, errMsg.slice(0, 500), finalStatus, Date.now(), id);
-    return finalStatus === "failed";
-  }
-  expireStaleNotifications(ttlMs = 24 * 3600 * 1e3) {
-    const cutoff = Date.now() - ttlMs;
-    const res = this.db.prepare("UPDATE notifications SET status = 'expired' WHERE status = 'pending' AND created_ms < ?").run(cutoff);
-    return Number(res.changes || 0);
-  }
-  pruneFinishedNotifications(olderThanMs = 7 * 24 * 3600 * 1e3) {
-    const cutoff = Date.now() - olderThanMs;
-    const res = this.db.prepare("DELETE FROM notifications WHERE status != 'pending' AND created_ms < ?").run(cutoff);
-    return Number(res.changes || 0);
-  }
-  registerNotifierListener(port, pid) {
-    this.db.prepare(
-      `INSERT INTO notifier_listener (id, port, pid, updated_ms) VALUES (1, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET port = excluded.port, pid = excluded.pid, updated_ms = excluded.updated_ms`
-    ).run(port, pid, Date.now());
-  }
-  unregisterNotifierListener(pid) {
-    this.db.prepare("DELETE FROM notifier_listener WHERE id = 1 AND pid = ?").run(pid);
-  }
-  getActiveNotifierListener() {
-    if (this.closed) return null;
-    const row = this.db.prepare("SELECT port, pid FROM notifier_listener WHERE id = 1").get();
-    if (!row || !row.pid || !row.port) return null;
-    try {
-      process.kill(row.pid, 0);
-      return { port: Number(row.port), pid: Number(row.pid) };
-    } catch {
-      return null;
-    }
-  }
-  close() {
-    if (this.closed) return;
-    this.closed = true;
-    try {
-      this.db.close();
-    } catch {
-    }
-  }
-};
-
-// src/notifier.ts
-var store = new SupervisorStore();
-var idleSince = /* @__PURE__ */ new Map();
-var busy = false;
-var pendingWakeup = false;
-var shuttingDown = false;
-var listenReady = false;
-var activeQueuePromise = null;
-var retryTimer = null;
-var lastMaintenanceMs = 0;
-function resolveAgentApiBin() {
-  const localBin = path3.join(os2.homedir(), ".gemini", "antigravity", "bin", "agentapi");
-  if (fs3.existsSync(localBin)) return localBin;
-  return "agentapi";
-}
-function isConversationIdle(conversationId) {
-  const summaryDbPath = process.env.AGENT_SUPERVISOR_CONVERSATION_DB?.trim() || path3.join(os2.homedir(), ".gemini", "antigravity", "conversation_summaries.db");
-  if (!fs3.existsSync(summaryDbPath)) return true;
-  let db = null;
-  try {
-    db = new DatabaseSync2(summaryDbPath, { readOnly: true });
-    db.exec("PRAGMA busy_timeout = 2000;");
-    const row = db.prepare("SELECT status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ?").get(conversationId);
-    if (!row || !row.status) return true;
-    return row.status === "CASCADE_RUN_STATUS_IDLE" && !Number(row.not_fully_idle || 0);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (/BUSY|LOCKED/i.test(msg)) return false;
-    return true;
-  } finally {
-    try {
-      db?.close();
-    } catch {
-    }
-  }
-}
-function sendViaAgentApi(conversationId, content) {
-  return new Promise((resolve, reject) => {
-    execFile(
-      resolveAgentApiBin(),
-      ["send-message", conversationId, content],
-      { timeout: 6e4, maxBuffer: 4 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        if (err) {
-          reject(new Error(`agentapi failed: ${err.message}${stderr ? ` (${stderr.trim()})` : ""}`));
-          return;
-        }
-        try {
-          const parsed = JSON.parse(stdout);
-          if (parsed?.response?.sendMessage?.recipientId === conversationId) {
-            resolve();
-            return;
-          }
-        } catch {
-        }
-        resolve();
-      }
-    );
-  });
-}
-async function processQueue() {
-  if (shuttingDown) return;
-  if (busy) {
-    pendingWakeup = true;
-    return;
-  }
-  busy = true;
-  let needsQuickRetry = false;
-  const run = (async () => {
-    try {
-      const nowTick = Date.now();
-      if (nowTick - lastMaintenanceMs >= 6e4) {
-        lastMaintenanceMs = nowTick;
-        store.expireStaleNotifications(24 * 3600 * 1e3);
-        store.pruneFinishedNotifications(7 * 24 * 3600 * 1e3);
-      }
-      if (idleSince.size > 200) {
-        for (const key of Array.from(idleSince.keys()).slice(0, idleSince.size - 100)) idleSince.delete(key);
-      }
-      const pending = store.listPendingNotifications(20);
-      for (const item of pending) {
-        if (shuttingDown) break;
-        if (item.id.startsWith("q:")) {
-          const qid = item.id.slice(2);
-          if (!store.isQuestionOpen(qid)) {
-            store.cancelNotification(item.id);
-            idleSince.delete(item.conversationId);
-            continue;
-          }
-        }
-        const now = Date.now();
-        const backoffMs = item.retryCount > 0 ? Math.min(9e4, 1e4 * item.retryCount) : 9e4;
-        if (item.attemptedMs && now - item.attemptedMs < backoffMs) {
-          needsQuickRetry = true;
-          continue;
-        }
-        if (!isConversationIdle(item.conversationId)) {
-          idleSince.delete(item.conversationId);
-          needsQuickRetry = true;
-          continue;
-        }
-        const firstIdle = idleSince.get(item.conversationId);
-        if (!firstIdle) {
-          idleSince.set(item.conversationId, now);
-          needsQuickRetry = true;
-          continue;
-        }
-        if (now - firstIdle < 600) {
-          needsQuickRetry = true;
-          continue;
-        }
-        if (!store.claimNotification(item.id, item.attemptedMs)) {
-          continue;
-        }
-        if (item.id.startsWith("q:") && !store.isQuestionOpen(item.id.slice(2))) {
-          store.cancelNotification(item.id);
-          idleSince.delete(item.conversationId);
-          continue;
-        }
-        try {
-          await sendViaAgentApi(item.conversationId, item.message);
-          store.markNotificationDelivered(item.id);
-          idleSince.delete(item.conversationId);
-        } catch (err) {
-          const errMsg = err instanceof Error ? err.message : String(err);
-          const exhausted = store.markNotificationRetryFailed(item.id, errMsg, 10);
-          console.error(
-            `[agent-supervisor-notifier] delivery ${exhausted ? "permanently failed" : "failed"} for ${item.id} (retry ${item.retryCount + 1}/10):`,
-            errMsg
-          );
-          if (!exhausted) needsQuickRetry = true;
-        }
-      }
-    } catch (err) {
-      if (!shuttingDown) {
-        console.error("[agent-supervisor-notifier] queue error:", err instanceof Error ? err.message : String(err));
-        needsQuickRetry = true;
-      }
-    } finally {
-      busy = false;
-      activeQueuePromise = null;
-      if (!shuttingDown) {
-        if (pendingWakeup) {
-          pendingWakeup = false;
-          setImmediate(() => void processQueue());
-        } else if (needsQuickRetry) {
-          if (retryTimer) clearTimeout(retryTimer);
-          retryTimer = setTimeout(() => void processQueue(), 1200);
-        }
-      }
-    }
-  })();
-  activeQueuePromise = run;
-  await run;
-}
-var sock = dgram.createSocket("udp4");
-sock.on("message", () => {
-  void processQueue();
-});
-sock.on("error", (err) => {
-  console.error("[agent-supervisor-notifier] udp error:", err);
-  if (!listenReady) {
-    process.exit(1);
-  }
-});
-sock.bind(0, "127.0.0.1", () => {
-  listenReady = true;
-  const addr = sock.address();
-  store.registerNotifierListener(addr.port, process.pid);
-  void processQueue();
-});
-var fallbackInterval = setInterval(() => {
-  void processQueue();
-}, 8e3);
-function shutdown() {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  clearInterval(fallbackInterval);
-  if (retryTimer) {
-    clearTimeout(retryTimer);
-    retryTimer = null;
-  }
-  try {
-    store.unregisterNotifierListener(process.pid);
-  } catch {
-  }
-  try {
-    sock.close();
-  } catch {
-  }
-  const finishExit = () => {
-    store.close();
-    process.exit(0);
-  };
-  if (activeQueuePromise) {
-    const grace = setTimeout(finishExit, 5e3);
-    void activeQueuePromise.finally(() => {
-      clearTimeout(grace);
-      finishExit();
-    });
-  } else {
-    finishExit();
-  }
-}
-process.once("SIGINT", shutdown);
-process.once("SIGTERM", shutdown);
+           AND id IN (SELECT 'q:' || question_id FROM questions WHERE dispatch_id = ? AND status = 'expired')`).run(e))}isQuestionOpen(e){return this.closed?!1:this.db.prepare("SELECT status FROM questions WHERE question_id = ?").get(e)?.status==="open"}cancelNotification(e){this.closed||this.db.prepare("UPDATE notifications SET status = 'cancelled' WHERE id = ? AND status = 'pending'").run(e)}cancelPendingNotificationsForDispatch(e){this.closed||this.db.prepare("UPDATE notifications SET status = 'cancelled' WHERE dispatch_id = ? AND status = 'pending'").run(e)}getDispatchStatus(e){if(this.closed)return null;let t=this.db.prepare("SELECT status FROM dispatches WHERE dispatch_id = ?").get(e);return t?.status?String(t.status):null}listOpenQuestions(e){return(e?this.db.prepare("SELECT * FROM questions WHERE conversation_id = ? AND status = 'open' ORDER BY created_ms ASC").all(e):this.db.prepare("SELECT * FROM questions WHERE status = 'open' ORDER BY created_ms ASC").all()).map(n=>this.mapQuestionRow(n))}listQuestionsForDispatch(e){return this.db.prepare("SELECT * FROM questions WHERE dispatch_id = ? ORDER BY created_ms ASC").all(e).map(n=>this.mapQuestionRow(n))}setKV(e,t){this.db.prepare(`INSERT INTO kv (key, value_json, updated_ms) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_ms = excluded.updated_ms`).run(e,JSON.stringify(t),Date.now())}getKV(e){let t=this.db.prepare("SELECT value_json, updated_ms FROM kv WHERE key = ?").get(e);if(!t)return null;let n=l(t.value_json,null);return n===null?null:{value:n,updatedMs:Number(t.updated_ms)}}enqueueNotification(e){this.closed||this.db.prepare(`INSERT OR IGNORE INTO notifications (id, dispatch_id, conversation_id, kind, message, status, attempted_ms, created_ms)
+         VALUES (?, ?, ?, ?, ?, 'pending', 0, ?)`).run(e.id,e.dispatchId,e.conversationId,e.kind,e.message,Date.now())}listPendingNotifications(e=20,t){let n;return t&&typeof t=="object"?n=this.db.prepare(`SELECT * FROM notifications
+           WHERE status = 'pending'
+             AND (created_ms > ? OR (created_ms = ? AND id > ?))
+           ORDER BY created_ms ASC, id ASC
+           LIMIT ?`).all(t.createdMs,t.createdMs,t.id,e):typeof t=="number"&&t>0?n=this.db.prepare("SELECT * FROM notifications WHERE status = 'pending' ORDER BY created_ms ASC, id ASC LIMIT ? OFFSET ?").all(e,t):n=this.db.prepare("SELECT * FROM notifications WHERE status = 'pending' ORDER BY created_ms ASC, id ASC LIMIT ?").all(e),n.map(i=>({id:String(i.id),dispatchId:String(i.dispatch_id),conversationId:String(i.conversation_id),kind:String(i.kind),message:String(i.message),attemptedMs:Number(i.attempted_ms||0),retryCount:Number(i.retry_count||0),createdMs:Number(i.created_ms||0)}))}claimNotification(e,t){if(this.closed)return!1;let n=this.db.prepare("UPDATE notifications SET attempted_ms = ? WHERE id = ? AND status = 'pending' AND attempted_ms = ?").run(Date.now(),e,t);return Number(n.changes||0)===1}markNotificationAttempted(e){this.closed||this.db.prepare("UPDATE notifications SET attempted_ms = ? WHERE id = ?").run(Date.now(),e)}markNotificationDelivered(e){this.closed||this.db.prepare("UPDATE notifications SET status = 'delivered', last_error = '' WHERE id = ? AND status = 'pending'").run(e)}markNotificationRetryFailed(e,t,n=10){if(this.closed)return!1;let i=this.db.prepare("SELECT retry_count FROM notifications WHERE id = ?").get(e),s=Number(i?.retry_count||0)+1,a=s>=n?"failed":"pending";return this.db.prepare("UPDATE notifications SET retry_count = ?, last_error = ?, status = ?, attempted_ms = ? WHERE id = ?").run(s,t.slice(0,500),a,Date.now(),e),a==="failed"}expireStaleNotifications(e=24*3600*1e3){let t=Date.now()-e,n=this.db.prepare("UPDATE notifications SET status = 'expired' WHERE status = 'pending' AND created_ms < ?").run(t);return Number(n.changes||0)}pruneFinishedNotifications(e=168*3600*1e3){let t=Date.now()-e,n=this.db.prepare("DELETE FROM notifications WHERE status != 'pending' AND created_ms < ?").run(t);return Number(n.changes||0)}registerNotifierListener(e,t){this.db.prepare(`INSERT INTO notifier_listener (id, port, pid, updated_ms) VALUES (1, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET port = excluded.port, pid = excluded.pid, updated_ms = excluded.updated_ms`).run(e,t,Date.now())}unregisterNotifierListener(e){this.db.prepare("DELETE FROM notifier_listener WHERE id = 1 AND pid = ?").run(e)}getActiveNotifierListener(){if(this.closed)return null;let e=this.db.prepare("SELECT port, pid FROM notifier_listener WHERE id = 1").get();if(!e||!e.pid||!e.port)return null;try{return process.kill(e.pid,0),{port:Number(e.port),pid:Number(e.pid)}}catch{return null}}close(){if(!this.closed){this.closed=!0;try{this.db.close()}catch{}}}};var p=new U,C=new y("notifier"),_=new Map,j=!1,X=!1,S=!1,Z=!1,W=null,R=null,Q=0;function Ee(){let r=V.join($.homedir(),".gemini","antigravity","bin","agentapi");return z.existsSync(r)?r:"agentapi"}function _e(r){let e=process.env.AGENT_SUPERVISOR_CONVERSATION_DB?.trim()||V.join($.homedir(),".gemini","antigravity","conversation_summaries.db");if(!z.existsSync(e))return!0;let t=null;try{t=new he(e,{readOnly:!0}),t.exec("PRAGMA busy_timeout = 2000;");let n=t.prepare("SELECT status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ?").get(r);return!n||!n.status?!0:n.status==="CASCADE_RUN_STATUS_IDLE"&&!Number(n.not_fully_idle||0)}catch(n){let i=n instanceof Error?n.message:String(n);return!/BUSY|LOCKED/i.test(i)}finally{try{t?.close()}catch{}}}async function ge(r,e){let{stdout:t}=await C.execFile(Ee(),["send-message",r,e],{timeout:6e4,maxBuffer:4194304},"notify"),n=t.trim();if(!n.startsWith("{"))return;let i;try{i=JSON.parse(n)}catch{return}if(i?.error)throw new Error("agentapi reported an error");if(i?.response?.sendMessage&&i.response.sendMessage.recipientId!==r)throw new Error("agentapi recipientId mismatch")}async function b(){if(S)return;if(j){X=!0;return}j=!0;let r=!1,e=(async()=>{try{let t=Date.now();if(t-Q>=6e4&&(Q=t,p.expireStaleNotifications(24*3600*1e3),p.pruneFinishedNotifications(168*3600*1e3)),_.size>200)for(let c of Array.from(_.keys()).slice(0,_.size-100))_.delete(c);let n,i=100,s=0,a=20;for(;!S&&s<a;){let c=p.listPendingNotifications(i,n);if(c.length===0)break;let m=c[c.length-1];n={createdMs:m.createdMs,id:m.id};for(let o of c){if(S||s>=a)break;if(o.kind==="aborted"||p.getDispatchStatus(o.dispatchId)==="aborted"){p.cancelNotification(o.id),_.delete(o.conversationId);continue}if(o.id.startsWith("q:")){let E=o.id.slice(2);if(!p.isQuestionOpen(E)){p.cancelNotification(o.id),_.delete(o.conversationId);continue}}let g=Date.now(),T=o.retryCount>0?Math.min(9e4,1e4*o.retryCount):9e4;if(o.attemptedMs&&g-o.attemptedMs<T){r=!0;continue}if(!_e(o.conversationId)){_.delete(o.conversationId),r=!0;continue}let h=_.get(o.conversationId);if(!h){_.set(o.conversationId,g),r=!0;continue}if(g-h<600){r=!0;continue}if(p.claimNotification(o.id,o.attemptedMs)){if(o.kind==="aborted"||p.getDispatchStatus(o.dispatchId)==="aborted"||o.id.startsWith("q:")&&!p.isQuestionOpen(o.id.slice(2))){p.cancelNotification(o.id),_.delete(o.conversationId);continue}try{await ge(o.conversationId,o.message),p.markNotificationDelivered(o.id),_.delete(o.conversationId),s+=1}catch(E){if(S)break;let L=E instanceof Error?E.message:String(E),A=p.markNotificationRetryFailed(o.id,L,10);console.error(`[agent-supervisor-notifier] delivery ${A?"permanently failed":"failed"} for ${o.id} (retry ${o.retryCount+1}/10):`,L),A||(r=!0)}}}if(c.length<i)break}}catch(t){S||(console.error("[agent-supervisor-notifier] queue error:",t instanceof Error?t.message:String(t)),r=!0)}finally{j=!1,W=null,S||(X?(X=!1,setImmediate(()=>void b())):r&&(R&&clearTimeout(R),R=setTimeout(()=>void b(),1200)))}})();W=e,await e}var O=me.createSocket("udp4");O.on("message",()=>{b()});O.on("error",r=>{console.error("[agent-supervisor-notifier] udp error:",r),Z||process.exit(1)});O.bind(0,"127.0.0.1",()=>{if(S)return;Z=!0;let r=O.address();p.registerNotifierListener(r.port,process.pid),b()});var Te=setInterval(()=>{b()},8e3);async function ee(){if(S)return;S=!0,clearInterval(Te),R&&(clearTimeout(R),R=null);try{p.unregisterNotifierListener(process.pid)}catch{}try{O.close()}catch{}let r=setTimeout(()=>{C.killChildrenSync(),p.close(),process.exit(1)},5e3);r.unref();let e=W;if(e&&C.list().length>0){let t;await Promise.race([e,new Promise(n=>{t=setTimeout(n,1e3)})]),clearTimeout(t)}await C.shutdownAndWait(1e3),await e,clearTimeout(r),p.close(),process.exit(0)}process.on("SIGINT",()=>void ee());process.on("SIGTERM",()=>void ee());
