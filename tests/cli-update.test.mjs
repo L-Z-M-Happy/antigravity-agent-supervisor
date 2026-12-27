@@ -39,6 +39,19 @@ function fixture(t) {
   ]),0o755);
   binary(path.join(project,'bun'));
   binary(path.join(project,'npm'));
+  // OpenCode also needs npm when its own launcher is standalone or pnpm.
+  // Supply the adjacent Node/npm layout instead of depending on the host's
+  // global npm or the ownership of a CI runner's shared tool cache.
+  const originalNode = process.execPath;
+  process.execPath = binary(location('runtime/bin/node'));
+  t.after(() => { process.execPath = originalNode; });
+  const npmScript = write(location('runtime/lib/node_modules/npm/bin/npm-cli.js'),'test');
+  link(location('runtime/bin/npm'),npmScript);
+  const exists = fs.existsSync;
+  t.mock.method(fs,'existsSync',file => {
+    if (typeof file === 'string' && file.endsWith('/bin/npm') && !file.startsWith(home + path.sep)) return false;
+    return exists(file);
+  });
   const global = kind=>{
     const prefix=location(kind==='npm'?'.npm-global':kind==='bun'?'.bun':'.local/share/pnpm');
     const modules=path.join(prefix,kind==='npm'?'lib/node_modules':kind==='bun'?'install/global/node_modules':'global/5/node_modules');
@@ -146,6 +159,7 @@ test('standalone OpenCode uses a verified platform package in private staging be
   const cliPath=binary(location('.opencode/bin/opencode'),'original');
   const source=detectCliInstall('opencode',cliPath);
   assert.equal(source.kind,'standalone');
+  assert.equal(source.command,location('runtime/lib/node_modules/npm/bin/npm-cli.js'));
   for(const fault of ['version','bad-result','target-change','none']){
     let pkgDir;
     const manager={execFile:async(file,args,opts)=>{
