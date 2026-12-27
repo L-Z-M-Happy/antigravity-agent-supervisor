@@ -326,7 +326,10 @@ export class App {
     if (!this.initialized) {
       throw new Error('MCP App 尚未完成初始化握手');
     }
-    return this.sendRequest<ToolCallResult>('tools/call', params, 60_000, true);
+    // While an executor is starting, a compact request may wait for the native
+    // operation. Keep polling independently and leave room for its 180 s deadline.
+    const timeoutMs = params.name === 'compact_context' ? 240_000 : 60_000;
+    return this.sendRequest<ToolCallResult>('tools/call', params, timeoutMs, true);
   }
 
   async request<T = unknown>(req: { method: string; params?: Record<string, unknown> }, _schema?: unknown): Promise<T> {

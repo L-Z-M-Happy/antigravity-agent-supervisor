@@ -11,8 +11,8 @@ async function exercise(html, scenario, serverVersion) {
   const frame = document.querySelector('iframe');
   const $ = (sel) => frame.contentDocument.querySelector(sel);
   const check = (condition, text) => { if (!condition) throw Error(text); };
-  const wait = async (predicate, text) => {
-    for (let i = 0; i < 250; i++) {
+  const wait = async (predicate, text, attempts = 250) => {
+    for (let i = 0; i < attempts; i++) {
       if (predicate()) return;
       await new Promise(r => setTimeout(r, 10));
     }
@@ -89,7 +89,7 @@ async function exercise(html, scenario, serverVersion) {
 }
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-function panelTest(title, scenario, serverVersion = version) {
+function panelTest(title, scenario, serverVersion = version, virtualTimeBudget = '--virtual-time-budget=6500') {
   test(title, t => {
     const browser = process.env.CHROME_BIN || ['google-chrome','chromium','chromium-browser']
       .find(name => spawnSync(name,['--version'],{timeout:5000}).status === 0);
@@ -106,7 +106,7 @@ function panelTest(title, scenario, serverVersion = version) {
     const run = spawnSync(browser, [
       '--headless','--user-data-dir='+join(dir,'profile'),'--no-first-run','--disable-background-networking',
       '--disable-sync','--disable-component-update','--disable-extensions','--disable-gpu',
-      '--virtual-time-budget=6500','--dump-dom',pathToFileURL(file).href,
+      virtualTimeBudget,'--dump-dom',pathToFileURL(file).href,
     ],{encoding:'utf8',timeout:30000,maxBuffer:4*1024*1024});
     if (run.error) throw run.error;
     assert.equal(run.status,0,run.stderr);
@@ -114,6 +114,76 @@ function panelTest(title, scenario, serverVersion = version) {
     assert.equal(decodeURIComponent(result || 'No browser report'),'ok');
   });
 }
+
+panelTest('history grows on demand, keeps waiting approvals visible and resets on search and chat changes', async ({
+  $, check, click, wait, get, input, state, task, question, send, show, flush,
+}) => {
+  const older = { ...task, dispatchId:'older', nativeSessionId:'other-id', title:'Earlier item', createdMs:1 };
+  const additional = { ...task, dispatchId:'waiting', nativeSessionId:'waiting', status:'running', createdMs:2, title:'Waiting' };
+  state.tasks = [...Array.from({length:200},(_,i)=>({...task,dispatchId:'part-'+i,createdMs:201-i})),additional];
+  state.focusDispatchId='part-0';
+  state.pendingQuestions=[question('important',{dispatchId:'waiting',title:'Older approval',kind:'approval',
+    options:[{value:'decline',label:'Deny'}]})];
+  state.hasMore=true;
+  show();
+  await flush();
+  check($('#side-list [data-select-task]').dataset.selectTask==='waiting' &&
+    $('[data-answer-fields="important"]') && $('#pane-inner').textContent.includes('Older approval'), 'Hidden approval');
+  check($('#side-list [data-load-history]') && $('#task-picker-menu [data-load-history]'),'Missing pagination');
+  click('#btn-turn-jump');
+  check($('#turn-jump-popover [data-load-history]'), 'Missing turn pagination');
+  state.hasMore=false;
+  state.tasks.push(older);
+  click('#turn-jump-popover [data-load-history]');
+  await wait(()=>$('#side-list').textContent.includes('Earlier item'),'next page');
+  check(get('poll_state').at(-1).history_limit===400 && !$('[data-load-history]'), 'Incorrect next page');
+  input('#side-search','Earlier');
+  await wait(()=>get('poll_state').at(-1)?.query==='Earlier','search');
+  check(get('poll_state').at(-1).history_limit===200,'Search retained previous page size');
+  state.hasMore=true;
+  show();
+  await flush();
+  click('#side-list [data-load-history]');
+  await wait(()=>get('poll_state').at(-1)?.history_limit===400,'expanded search');
+  state.tasks=[];
+  state.pendingQuestions=[];
+  state.settings.conversationId=state.conversationId='B';
+  send({method:'ui/notifications/tool-input',params:{arguments:{conversation_id:'B',cwd:state.activeCwd}}});
+  show();
+  await flush();
+  click('#btn-refresh');
+  await wait(()=>get('poll_state').at(-1)?.conversation_id==='B','new chat poll');
+  check(get('poll_state').at(-1).history_limit===200 && get('poll_state').at(-1).query==='','Chat retained search limit');
+});
+
+panelTest('manual compaction can acknowledge after 60 seconds while state refresh continues', async ({
+  $,check,click,wait,get,state,task,show,flush,intercept,
+})=>{
+  state.tasks=[task];
+  show();
+  await flush();
+  let ack=false;
+  intercept((name,args,ok)=>{
+    if(name!=='compact_context') return false;
+    task.compactingState='running';
+    task.revision++;
+    setTimeout(()=>{
+      ack=true;
+      task.compactingState='completed';
+      task.revision++;
+      ok({state:'completed'});
+    },65000);
+    return true;
+  });
+  click('[data-compact]');
+  await wait(()=>get('compact_context').length===1,'manual compaction');
+  await new Promise(r=>setTimeout(r,61000));
+  check(!ack && $('#panel-error-bar').hidden && $('.compact-status-btn') && $('[data-fork]').disabled,
+    'Compaction erroneously failed or allowed a fork');
+  await new Promise(r=>setTimeout(r,4500));
+  check(ack && $('#panel-error-bar').hidden && $('[data-compact]') && !$('.compact-status-btn') &&
+        get('compact_context').length===1,'Late confirmation failed to finish compaction');
+},version,'--virtual-time-budget=70000');
 
 panelTest('failed permission save blocks dispatch, retains draft, then uses confirmed revision', async ({
   $,check,click,wait,get,input,state,intercept,
@@ -416,13 +486,15 @@ panelTest('staged uploads send bounded chunks then discard temporary handles', a
     return true;
   });
   click('#composer-send');
-  await wait(() => get('stage_attachment').some(c => c.action === 'discard'), 'discard');
+  // Blob.arrayBuffer() completes on a real I/O thread, independently of the
+  // virtual clock. Allow its three slice reads time to settle under parallel CI.
+  await wait(() => get('stage_attachment').some(c => c.action === 'discard'), 'discard', 2500);
   await flush();
   const final = get('open_supervisor')[0];
   check(issues.length === 0 && uploaded === bytes.length, 'incorrect slice/offset');
   check(final?.attachments[0].upload_id === 'upload' && !('data' in final.attachments[0]), 'attachment content retained in dispatch');
   check(get('stage_attachment').every(c => c.conversation_id === 'A' && c.cwd === '/repo/pkg'), 'upload scope changed');
-});
+},version,'--virtual-time-budget=30000');
 
 panelTest('a failed upload releases its part and leaves draft attachments intact', async ({
   $, check, click, wait, get, intercept,
@@ -440,9 +512,9 @@ panelTest('a failed upload releases its part and leaves draft attachments intact
     return true;
   });
   click('#composer-send');
-  await wait(() => get('stage_attachment').some(c => c.action === 'discard' && c.upload_id === 'part'), 'discard');
+  await wait(() => get('stage_attachment').some(c => c.action === 'discard' && c.upload_id === 'part'), 'discard', 2500);
   check(!get('open_supervisor').length && $('#composer-attachments').innerText.includes('keep.bin'), 'draft lost on upload error');
-});
+},version,'--virtual-time-budget=30000');
 
 panelTest('in-flight memory requests cannot repopulate a reopened dialog', async ({
   $, check, click, wait, get, intercept, flush,
@@ -500,6 +572,64 @@ panelTest('suspended attachment drafts are bounded without evicting earlier sele
   check(['first.bin','second.bin'].every(name => $('#composer-attachments').innerText.includes(name)), 'draft lost');
 });
 
+panelTest('incremental events and text preserve order, discard evictions, and resync on invalid deltas', async ({
+  $,check,click,wait,flush,state,task,show,intercept,
+}) => {
+  const pending=[];
+  intercept((name,args,ok)=>{
+    if (name!=='stream_task') return false;
+    pending.push({args,ok});
+    return true;
+  });
+  const next=async()=>{
+    await wait(()=>pending.length,'stream request');
+    return pending.shift();
+  };
+  const respond=async(req,revision,body,length)=>{
+    req.ok({dispatchId:'ID',changed:true,revision,status:'running',...body,
+      versions:{events:revision,text:revision,textLength:length}});
+    await flush();
+  };
+  const text=()=>$('#live-reply-content')?.textContent.trim();
+  const ids=()=>[...$('#live-act-list').children].map(e=>e.dataset.evId).join(',');
+  const event=(id,title=id,output='')=>({id,title,output,kind:'command',ts:42,status:'ok'});
+  const initial='首段🚀';
+  state.tasks=[{...task,status:'running',summaryOnly:true,finalMessage:''}];
+  show();
+  const first=await next();
+  check(first.args.last_revision===0,'detail did not request full payload');
+  await respond(first,2,{events:[event('old'),event('a'),event('b','previous','stale')],finalMessage:initial},initial.length);
+  click('.activity-fold > summary');
+  await wait(()=>$('[data-ev-id="old"]'),'activity list');
+  const second=await next();
+  check(second.args.known_versions?.textLength===initial.length && second.args.last_revision===2,'missing text offset');
+  const suffix='x'.repeat(90);
+  const current=initial+suffix;
+  await respond(second,3,{
+    baseRevision:2,
+    eventDelta:{ids:['b','a','c'],upserts:[event('b','replacement'),event('c')]},
+    textAppend:{offset:initial.length,text:suffix},
+  },current.length);
+  check(ids()==='b,a,c' && $('[data-ev-id="b"]').textContent.includes('replacement') &&
+    !$('#live-act-list').textContent.includes('stale') && text()===current,'delta did not replace/reorder events and append text');
+  const malformed=[
+    {baseRevision:3,eventDelta:{ids:['missing'],upserts:[]},textAppend:{offset:current.length,text:'bad'}},
+    {baseRevision:3,textAppend:{offset:0,text:'bad'}},
+    {baseRevision:1,textAppend:{offset:current.length,text:'bad'}},
+  ];
+  for (const body of malformed) {
+    await respond(await next(),4,body,0);
+    check(text()===current && ids()==='b,a,c','malformed delta changed the UI');
+  }
+  const fallback=await next();
+  check(!fallback.args.known_versions && fallback.args.last_revision===3,'client retained stale stream versions');
+  const replacement='更新🚀'+suffix;
+  await respond(fallback,4,{events:[event('final')],finalMessage:replacement},replacement.length);
+  check(text()===replacement && ids()==='final','full resync missed same-length text replacement');
+  await respond(await next(),5,{events:[],finalMessage:''},0);
+  check(!$('#live-act-list') && !$('#live-reply-content'),'empty recovery payload retained old content');
+});
+
 panelTest('detail streaming replaces truncated prompts and backs off on silent tasks', async ({
   $, check, wait, get, state, task, show, flush, intercept,
 }) => {
@@ -521,4 +651,37 @@ panelTest('detail streaming replaces truncated prompts and backs off on silent t
   const streams = get('stream_task');
   check(streams.filter(c=>c.last_revision===0).length===1,'repeated full payload');
   check(streams.length>=5 && streams.length<13, 'unexpected poll rate ' + streams.length);
+});
+
+panelTest('worktree actions preview cumulative changes, retain on apply, and close on scope change', async ({
+  $, check, click, wait, get, state, task, show, flush, intercept, send,
+}) => {
+  state.tasks=[{...task,workspaceKind:'worktree',workdir:'/tmp/managed-worktree'}];
+  show();
+  await flush();
+  intercept((name,args,ok)=>{
+    if (name !== 'apply_worktree') return false;
+    if (args.action === 'preview') ok({ok:true, fingerprint:'review-1',message:'累计 1 个文件',target:'/repo',
+      files:[{path:'later', patch:'<img src=x>',kind:'added',additions:1,deletions:0}]});
+    else if (args.action === 'preview_discard') ok({ok:true,warning:'ignored.local',message:'无法清理',files:[]});
+    else ok({ok:true,message:'已应用并保留'});
+    return true;
+  });
+  const calls = () => get('apply_worktree');
+  click('[data-wt-act="preview"]');
+  await wait(()=>$('#modal-worktree summary'),'preview files');
+  check(calls().length===1 && calls()[0].action==='preview','unexpected early apply');
+  check($('#modal-worktree summary').textContent.includes('later') && !$('#modal-worktree img'),'wrong preview content');
+  click('[data-wt-confirm]');
+  await wait(()=>$('#modal-worktree').innerText.includes('已应用并保留'),'applied');
+  check(calls().length===2 && calls()[1].action==='apply' && calls()[1].preview_fingerprint==='review-1'
+    && calls()[1].conversation_id==='A' && calls()[1].dispatch_id==='ID','wrong confirmation');
+  click('[data-wt-close]');
+  await wait(()=>!$('#modal-worktree'),'modal close');
+  click('[data-wt-act="preview_discard"]');
+  await wait(()=>$('#modal-worktree')?.innerText.includes('ignored.local'),'discard warning');
+  check($('[data-wt-confirm]').hidden,'unsafe discard available');
+  send({method:'ui/notifications/tool-input',params:{arguments:{conversation_id:'B',cwd:state.activeCwd}}});
+  await flush();
+  check(!$('#modal-worktree') && calls().length===3,'stale review remained active');
 });

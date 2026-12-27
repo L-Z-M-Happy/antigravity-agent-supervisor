@@ -261,7 +261,7 @@ button, input, select, textarea {
 .ghost-btn.spinning svg { animation: spin 0.7s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
-#btn-resources {
+#btn-resources, #btn-updates {
   display: inline-flex;
   width: auto;
   gap: 4px;
@@ -269,26 +269,37 @@ button, input, select, textarea {
   font-weight: 600;
   white-space: nowrap;
 }
+#btn-updates { position: relative; }
+#updates-dot {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  height: 7px;
+  width: 7px;
+  border-radius: 50%;
+  background: var(--g-red);
+  box-shadow: 0 0 0 2px var(--surface);
+}
 #btn-quota { min-width: 0; }
 #quota-val { overflow: hidden; text-overflow: ellipsis; }
 .quota-icon { display: none; }
 .topbar-right { flex-shrink: 1; }
 .topbar-right > .ghost-btn, .exec-switch, .brand { flex-shrink: 0; }
-@container app (max-width: 605px) {
-  #btn-resources span, #btn-quota .hide-xs { display: none; }
-  #btn-resources { width: 28px; }
+@container app (max-width: 735px) {
+  #btn-resources span, #btn-updates span, #btn-quota .hide-xs { display: none; }
+  #btn-resources, #btn-updates { width: 28px; }
 }
-@container app (max-width: 535px) {
+@container app (max-width: 635px) {
   .brand-title-text { display: none; }
 }
-@container app (max-width: 405px) {
+@container app (max-width: 525px) {
   #btn-quota { width: 28px; height: 28px; justify-content: center; }
   #quota-val { display: none; }
   #btn-quota .quota-icon { display: block; flex-shrink: 0; }
   .brand { gap: 2px; }
   .topbar .exec-btn { padding-inline: 6px; gap: 3px; }
 }
-@container app (max-width: 370px) {
+@container app (max-width: 495px) {
   .brand, .topbar .exec-btn .dot { display: none; }
   .topbar .topbar-right { width: 100%; }
   .topbar .exec-switch { margin-right: auto; grid-template-columns: auto auto; }
@@ -296,10 +307,19 @@ button, input, select, textarea {
   .topbar .exec-btn.active { background: var(--surface); }
   .topbar .exec-cnt { font-size: 9px; padding-inline: 3px; }
 }
-@container app (max-width: 320px) {
+@container app (max-width: 375px) {
   .app-shell .topbar { padding-inline: 6px; }
   .topbar .topbar-right { gap: 1px; }
   .topbar .exec-btn { padding-inline: 4px; }
+  .topbar .exec-cnt { max-width: 26px; overflow: hidden; text-overflow: ellipsis; }
+}
+@container app (max-width: 330px) {
+  .topbar .topbar-right > button,
+  .topbar #btn-resources, .topbar #btn-updates, .topbar #btn-quota {
+    width: 25px;
+    padding-inline: 0;
+    justify-content: center;
+  }
 }
 
 /* ── Minimal Tab Bar ──────────────────────────────────────────────────────── */
@@ -801,6 +821,11 @@ button, input, select, textarea {
   display: flex;
   flex-direction: column;
   gap: 3px;
+}
+.load-history {
+  flex-shrink: 0;
+  margin: 4px auto;
+  color: var(--g-blue-ink);
 }
 .side-item {
   width: 100%;
@@ -2367,6 +2392,75 @@ dialog.modal::backdrop {
   flex-shrink: 0;
 }
 
+/* Updates */
+#modal-updates {
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+#modal-updates .modal-body > * { flex-shrink: 0; }
+#updates-checked { margin-left: auto; padding-inline: 8px; font-size: 11px; color: var(--ink-2); }
+#updates-status { white-space: pre-line; font-weight: 600; }
+#updates-status.busy { color: var(--g-blue-ink); }
+#updates-status.busy::before {
+  display: inline-block;
+  content: "";
+  height: 11px;
+  width: 11px;
+  margin-right: 8px;
+  vertical-align: -1px;
+  border: 1.5px solid var(--g-blue-soft);
+  border-top-color: currentColor;
+  border-right-color: currentColor;
+  border-radius: 50%;
+  animation: spin 0.9s linear infinite;
+}
+.updates-options, .updates-options label, .update-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.updates-options { margin-top: -3px; column-gap: 14px; font-size: 11.5px; color: var(--ink-2); }
+.updates-options label { min-height: 24px; cursor: pointer; }
+.updates-options input { margin: 0; accent-color: var(--g-blue); }
+.update-row { justify-content: space-between; }
+.update-row + .update-row { margin-top: 5px; }
+.update-info { flex: 1; min-width: 90px; }
+.update-version { font-family: var(--mono); color: var(--ink); font-size: 12px; }
+.update-source { color: var(--ink-2); font-size: 11.5px; }
+.update-card {
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-soft);
+  min-width: 0;
+}
+.update-card + .update-card { margin-top: 8px; }
+.update-card .btn.subtle { background: var(--g-blue-soft); color: var(--g-blue-ink); min-height: 29px; }
+.update-badge { font-size: 11px; font-weight: 600; color: var(--ink-2); }
+.update-badge[data-tone="ok"] { color: var(--g-green-ink); }
+.update-badge[data-tone="available"] { color: var(--g-blue-ink); }
+.update-reason, .updates-warning, #updates-feedback {
+  color: var(--g-yellow-ink);
+  white-space: pre-line;
+  margin: 6px 0 0;
+  font-size: 11.5px;
+}
+.update-reason.error, .update-badge[data-tone="error"], #updates-feedback { color: var(--g-red-ink); }
+.update-notes { margin-top: 5px; font-size: 11.5px; }
+.update-notes summary { color: var(--ink-2); cursor: pointer; padding-block: 2px; }
+.update-notes p { white-space: pre-wrap; margin: 5px 0; }
+.update-notes a { color: var(--g-blue-ink); }
+#updates-review p { margin: 0; }
+@media (max-width: 340px) {
+  #modal-updates .modal-body { padding-inline: 10px; }
+  .updates-options { column-gap: 10px; }
+  .update-card { padding: 10px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #updates-status.busy::before { animation: none; }
+}
+
 /* Resource Monitor */
 #modal-resources { font-variant-numeric: tabular-nums; }
 #modal-resources .modal-body > * { flex-shrink: 0; }
@@ -2503,6 +2597,7 @@ dialog.modal::backdrop {
   color: #fff;
 }
 .sess-feedback {
+  overflow-wrap: anywhere;
   padding: 7px 10px;
   border-radius: 8px;
   font-size: 11.5px;
@@ -2544,9 +2639,17 @@ dialog.modal::backdrop {
   font-size: 10.5px;
   color: var(--ink-3);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 5px;
   margin-top: 2px;
+}
+@media (max-width: 360px) {
+  #modal-sessions-body { gap: 8px; padding: 10px; }
+  .sess-stats { gap: 4px; }
+  .sess-stats .badge { padding-inline: 5px; font-size: 10px; }
+  .sess-check { padding: 7px 9px; }
+  .sess-actions .btn { white-space: normal; }
 }
 
 /* Empty State & Toast */

@@ -8,6 +8,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { RESOURCE_MIME_TYPE, RESOURCE_URI_META_KEY } from '@modelcontextprotocol/ext-apps/server';
 import { z } from 'zod';
+import { UpdateService } from './update-service.js';
 import { SupervisorCoordinator, type CallScope } from './coordinator.js';
 import { AttachmentStager, UPLOAD_CHUNK_BYTES, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_COUNT, MAX_TOTAL_ATTACHMENT_BYTES } from './attachments.js';
 import type {
@@ -80,6 +81,7 @@ function requireScope(args: { conversation_id?: string; cwd?: string }, requireC
 }
 
 const coordinator = new SupervisorCoordinator();
+const updates = new UpdateService(coordinator,PLUGIN_ROOT);
 const stager = new AttachmentStager(coordinator.store.dataDir);
 function uploadScope(args: { conversation_id?: string; cwd?: string }): string {
   const scope = requireScope(args, true);
@@ -630,7 +632,38 @@ addTool(
     meta: APP_ONLY_META,
     annotations: { readOnlyHint: true, idempotentHint: true },
   },
-  async () => okResult('ok', { uiToken: UI_SESSION_TOKEN, serverVersion: PLUGIN_VERSION }),
+  async () => {
+    // A new panel can reuse a server that has been running for hours.
+    if (process.env.AGENT_SUPERVISOR_DISABLE_AUTO_CHECK !== '1') updates.start();
+    return okResult('ok', { uiToken: UI_SESSION_TOKEN, serverVersion: PLUGIN_VERSION });
+  },
+);
+
+addTool(
+  'manage_updates',
+  {
+    title: '组件更新管理',
+    description: '仅供监管器面板检查版本、设置检查选项及确认更新。仅接受固定的组件名称。',
+    schema: {
+      action: z.enum(['status','check','settings','install']),
+      auto_check: z.boolean().optional(),
+      prerelease: z.boolean().optional(),
+      components: z.array(z.enum(['codex','opencode','supervisor'])).min(1).max(3).optional(),
+      confirmation: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+      _ui_token: uiTokenField,
+    },
+    meta: APP_ONLY_META,
+    annotations: { destructiveHint: true, openWorldHint: true, idempotentHint: false },
+  },
+  async args => {
+    try {
+      requireUiToken(args._ui_token);
+      const result = await updates.handle(args);
+      return okResult('组件更新状态', {...result});
+    } catch (err) {
+      return errResult(err);
+    }
+  },
 );
 
 addTool(
@@ -687,6 +720,8 @@ addTool(
     description: 'Panel-UI-only: 增量轮询面板快照，指纹未变时返回 changed=false。',
     schema: {
       conversation_id: z.string().optional(),
+      focus_revision: z.number().int().positive().optional(),
+      history_limit: z.number().int().min(1).max(100000).optional(),
       history_scope: z.enum(['current', 'all']).optional(),
       query: z.string().optional(),
       cwd: z.string().optional(),
@@ -704,6 +739,8 @@ addTool(
       const snap = await coordinator.buildSnapshot({
         conversationId: args.conversation_id,
         historyScope: args.history_scope,
+        historyLimit: args.history_limit,
+        focusRevision: args.focus_revision,
         query: args.query,
         cwd: args.cwd,
         focusDispatchId: args.focus_dispatch_id,
@@ -904,6 +941,7 @@ addTool(
     schema: {
       dispatch_id: z.string(),
       cleanup_worktree: z.boolean().optional(),
+      preview_fingerprint: z.string().optional(),
       delete_native: z.boolean().optional(),
       conversation_id: z.string().optional(),
       cwd: z.string().optional(),
@@ -920,8 +958,9 @@ addTool(
       const res = await coordinator.deleteTask(
         args.dispatch_id,
         false,
-        args.delete_native !== false,
+        args.delete_native === true,
         { ...scope, fromUi: true },
+        args.preview_fingerprint,
       );
       return okResult(res.message, res);
     } catch (err) {
@@ -936,6 +975,7 @@ addTool(
     title: '查看所有派单对话',
     description: '仅供会话管理弹窗查看本插件的跨对话派单摘要及清理预览。',
     schema: {
+      scope: z.enum(['current_chat', 'all_dispatches']).default('all_dispatches'),
       conversation_id: z.string().trim().min(1),
       cwd: z.string().trim().min(1),
       _ui_token: uiTokenField,
@@ -946,7 +986,7 @@ addTool(
   async (args) => {
     try {
       requireUiToken(args._ui_token);
-      const preview = coordinator.listDispatchConversations(requireScope(args, true));
+      const preview = coordinator.listDispatchConversations(requireScope(args, true), args.scope);
       return okResult(`共有 ${preview.conversations.length} 个派单对话`, preview);
     } catch (err) {
       return errResult(err);
@@ -961,9 +1001,9 @@ addTool(
     description: '仅供会话管理弹窗清除本插件的派单记录，跳过运行中任务。清除所有对话须先查看全局预览并确认。',
     schema: {
       scope: z.enum(['current_chat', 'executor', 'all', 'all_dispatches']).default('current_chat').describe('只有 all_dispatches 跨对话与目录，其他范围仅限当前对话和目录。'),
-      preview_fingerprint: z.string().optional().describe('all_dispatches 必须提供 list_dispatch_conversations 返回的预览指纹。'),
+      preview_fingerprint: z.string().min(1).describe('所有范围都必须提供 list_dispatch_conversations 返回的预览指纹。'),
       executor: z.enum(['all', 'codex', 'opencode']).optional().describe('目标执行器：all / codex / opencode。'),
-      delete_native: z.boolean().optional().describe('是否同步删除本插件已验证的原生会话。全局清理默认保留原生会话。'),
+      delete_native: z.boolean().optional().describe('是否同步删除本插件已验证的原生会话。默认保留原生会话。'),
       cleanup_worktrees: z.boolean().optional().describe('兼容旧面板，清理历史始终保留 Worktree。'),
       conversation_id: z.string().optional().describe('当前 Antigravity 对话 ID。'),
       cwd: z.string().optional().describe('当前工作区目录绝对路径。'),
@@ -999,7 +1039,9 @@ addTool(
     description: '将隔离 Git Worktree 中的任务改动安全预检并应用回主工作区（仅在用户明确确认后执行），或丢弃 Worktree。',
     schema: {
       dispatch_id: z.string().describe('运行在隔离 Worktree 中的任务 dispatch_id。'),
-      action: z.enum(['apply', 'apply_and_cleanup', 'discard']).default('apply_and_cleanup').describe('操作：apply（应用并保留 Worktree）/ apply_and_cleanup（应用并清理 Worktree）/ discard（仅丢弃 Worktree）。'),
+      action: z.enum(['preview', 'preview_discard', 'apply', 'discard']).default('preview')
+        .describe('预览合回或清理，再确认应用并保留工作树，或单独确认清理。'),
+      preview_fingerprint: z.string().optional(),
       conversation_id: z.string().optional().describe('当前对话 ID。'),
       cwd: z.string().optional().describe('当前工作目录绝对路径。'),
       _ui_token: uiTokenField,
@@ -1011,8 +1053,8 @@ addTool(
     try {
       requireUiToken(args._ui_token);
       const scope = requireScope({ conversation_id: args.conversation_id, cwd: args.cwd }, true);
-      const res = coordinator.applyWorktreeChanges(args.dispatch_id, args.action || 'apply_and_cleanup', { ...scope, fromUi: true });
-      return okResult(res.message, res);
+      const res = coordinator.applyWorktreeChanges(args.dispatch_id, args.action, { ...scope, fromUi: true }, args.preview_fingerprint);
+      return okResult(res.message, { ...res });
     } catch (err) {
       return errResult(err);
     }
@@ -1092,7 +1134,7 @@ async function gracefulExit(code = 0): Promise<void> {
     process.exit(1);
   }, 8000);
   try {
-    await coordinator.shutdown();
+    await Promise.all([updates.close(),coordinator.shutdown()]);
   } catch (err) {
     console.error('[agent-supervisor] shutdown error:', err);
     code = 1;
@@ -1134,8 +1176,8 @@ async function syncMcpRoots(): Promise<void> {
 
 server.server.setNotificationHandler(RootsListChangedNotificationSchema, syncMcpRoots);
 server.server.oninitialized = () => {
-  // Do not spawn OpenCode/Codex subprocesses during Antigravity startup:
-  // warm caches are served instantly on first panel request and refreshed lazily in the background.
+  // Metadata only. Never launch either CLI or wait for a network check during startup.
+  if (process.env.AGENT_SUPERVISOR_DISABLE_AUTO_CHECK !== '1') setImmediate(() => updates.start());
   void syncMcpRoots();
 };
 

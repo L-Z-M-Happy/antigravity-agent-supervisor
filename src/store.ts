@@ -1,8 +1,11 @@
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { alive, birth, liveGroup, RuntimeOwnership, type Recovery } from './ownership.js';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { removeDispatchAttachments } from './attachments.js';
+import type { UpdateComponent, UpdateJob } from './update-types.js';
 import type {
   ChatSettings,
   CodexApproval,
@@ -68,6 +71,8 @@ export class SupervisorStore {
   readonly dbPath: string;
   private db: DatabaseSync;
   private closed = false;
+  private inWrite = false;
+  readonly ownership: RuntimeOwnership;
 
   constructor(dataDir?: string) {
     this.dataDir = dataDir || resolveDataDir();
@@ -78,6 +83,7 @@ export class SupervisorStore {
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.initSchema();
+    this.ownership = new RuntimeOwnership(this.db);
   }
 
   private initSchema(): void {
@@ -190,6 +196,24 @@ export class SupervisorStore {
       CREATE INDEX IF NOT EXISTS idx_notifications_pending ON notifications(status, created_ms ASC);
       CREATE INDEX IF NOT EXISTS idx_notifications_dispatch ON notifications(dispatch_id);
 
+      CREATE TABLE IF NOT EXISTS managed_workers (
+        owner_pid INTEGER NOT NULL, owner_birth TEXT NOT NULL, pid INTEGER PRIMARY KEY,
+        birth TEXT NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL, stopping_ms INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS session_operations (
+        executor TEXT NOT NULL, native_session_id TEXT NOT NULL, operation TEXT NOT NULL,
+        token TEXT NOT NULL UNIQUE, owner_pid INTEGER NOT NULL, owner_birth TEXT NOT NULL,
+        dispatch_id TEXT NOT NULL, PRIMARY KEY(executor, native_session_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_session_operations_dispatch ON session_operations(dispatch_id);
+      CREATE TABLE IF NOT EXISTS notifier_instances (
+        pid INTEGER PRIMARY KEY, birth TEXT NOT NULL, port INTEGER NOT NULL, updated_ms INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS chat_revisions (
+        conversation_id TEXT PRIMARY KEY, revision INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_dispatch_status ON dispatches(status);
+      CREATE INDEX IF NOT EXISTS idx_dispatch_compaction ON dispatches(compacting_state);
       CREATE TABLE IF NOT EXISTS notifier_listener (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         port INTEGER NOT NULL,
@@ -220,6 +244,17 @@ export class SupervisorStore {
     };
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      // Invalidate only the affected chat, even for writes by a second MCP process.
+      for (const table of ['dispatches', 'questions']) {
+        for (const verb of ['INSERT','UPDATE','DELETE']) {
+          const row = verb === 'DELETE' ? 'OLD' : 'NEW';
+          this.db.exec(`CREATE TRIGGER IF NOT EXISTS rev_${table}_${verb} AFTER ${verb} ON ${table}
+            BEGIN
+              INSERT INTO chat_revisions VALUES (${row}.conversation_id,1)
+              ON CONFLICT(conversation_id) DO UPDATE SET revision=revision+1;
+            END;`);
+        }
+      }
       const qCols = tableCols('questions');
       addColIfMissing(qCols, 'fields_json', "ALTER TABLE questions ADD COLUMN fields_json TEXT NOT NULL DEFAULT '[]'");
 
@@ -228,6 +263,7 @@ export class SupervisorStore {
       addColIfMissing(nCols, 'last_error', "ALTER TABLE notifications ADD COLUMN last_error TEXT NOT NULL DEFAULT ''");
 
       const dCols = tableCols('dispatches');
+      addColIfMissing(dCols, 'owner_birth', "ALTER TABLE dispatches ADD COLUMN owner_birth TEXT NOT NULL DEFAULT ''");
       addColIfMissing(dCols, 'owner_pid', 'ALTER TABLE dispatches ADD COLUMN owner_pid INTEGER NOT NULL DEFAULT 0');
       addColIfMissing(dCols, 'diff_warning', "ALTER TABLE dispatches ADD COLUMN diff_warning TEXT NOT NULL DEFAULT ''");
       addColIfMissing(dCols, 'request_hash', "ALTER TABLE dispatches ADD COLUMN request_hash TEXT NOT NULL DEFAULT ''");
@@ -378,9 +414,31 @@ export class SupervisorStore {
     };
   }
 
+  // Terminal callbacks can be replayed from memory. Do not spend the normal
+  // five-second busy timeout blocking unrelated RPCs while another writer runs.
+  tryWrite(fn: () => void): boolean {
+    if (this.inWrite) {
+      fn();
+      return true;
+    }
+    const timeout = Number(this.db.prepare('PRAGMA busy_timeout').get()?.timeout ?? 5000);
+    this.db.exec('PRAGMA busy_timeout=0');
+    try {
+      this.withWriteLock(fn);
+      return true;
+    } catch (err) {
+      const code = Number((err as {errcode?:number}).errcode) & 255;
+      if (code === 5 || code === 6) return false; // SQLITE_BUSY, SQLITE_LOCKED
+      throw err;
+    } finally {
+      this.db.exec('PRAGMA busy_timeout=' + timeout);
+    }
+  }
+
   // Callbacks are synchronous: no lock is held while waiting for a CLI or network.
   withWriteLock<T>(fn: () => T): T {
     this.db.exec('BEGIN IMMEDIATE');
+    this.inWrite = true;
     try {
       const value = fn();
       this.db.exec('COMMIT');
@@ -388,6 +446,8 @@ export class SupervisorStore {
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
+    } finally {
+      this.inWrite = false;
     }
   }
 
@@ -402,7 +462,7 @@ export class SupervisorStore {
           events_json, plan_json, plan_explanation, diffs_json, context_json, tokens_json,
           final_message, error, compacting_state, compacting_error,
           created_ms, started_ms, ended_ms, updated_ms, revision, notify_parent,
-          event_count, diff_count, attachments_json, owner_pid, diff_warning, request_hash, needs_workspace_confirmation
+          event_count, diff_count, attachments_json, owner_pid, owner_birth, diff_warning, request_hash, needs_workspace_confirmation
         ) VALUES (
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
@@ -411,7 +471,7 @@ export class SupervisorStore {
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?, ?, ?
+          ?, ?, ?, ?, ?, ?, ?, ?
         )`,
       )
       .run(
@@ -457,6 +517,7 @@ export class SupervisorStore {
         rec.diffs.length,
         JSON.stringify(rec.attachmentNames || []),
         rec.status === 'running' ? process.pid : 0,
+        rec.status === 'running' ? birth : '',
         rec.diffWarning || '',
         rec.requestHash || '',
         rec.needsWorkspaceConfirmation ? 1 : 0,
@@ -464,10 +525,98 @@ export class SupervisorStore {
     return rec;
   }
 
-  // Changes through this connection and commits from other windows both matter.
-  changeStamp(): string {
-    const row = this.db.prepare('SELECT total_changes() AS local, data_version AS external FROM pragma_data_version').get()!;
-    return String(row.local) + ':' + String(row.external);
+  updateJob(): UpdateJob | null {
+    const job = this.getKV<UpdateJob>('updates.job')?.value;
+    if (!job || !Array.isArray(job.components) || !alive(job.owner, job.birth)) return null;
+    return job;
+  }
+
+  isUpdating(executor: string): boolean {
+    const job = this.updateJob();
+    if (job?.kind === 'install' && (job.components.includes('supervisor') ||
+        (executor === 'codex' || executor === 'opencode') && job.components.includes(executor))) return true;
+    // If an updater died, its installer group may outlive the database lease.
+    // Keep dispatches fenced until owner recovery confirms the group is gone.
+    const workers = this.db.prepare("SELECT pid,birth FROM managed_workers WHERE kind='update' AND role=?").all(executor);
+    return workers.some(w => alive(Number(w.pid),String(w.birth)) || liveGroup(Number(w.pid)));
+  }
+
+  assertUpdateIdle(executor: string): void {
+    if (this.isUpdating(executor)) throw new Error('正在更新组件，请稍后重试。');
+  }
+
+  // Read again inside the same BEGIN IMMEDIATE that reserves the updater.
+  // Pending approvals and operations in *any* window protect their CLI.
+  updateBlock(component: UpdateComponent): string | undefined {
+    const all = component === 'supervisor';
+    const where = all ? '' : ' AND executor=?';
+    const args = all ? [] : [component];
+    if (this.db.prepare(`SELECT 1 FROM dispatches WHERE (status='running'
+          OR compacting_state IN ('running','queued'))${where} LIMIT 1`).get(...args) ||
+        this.db.prepare("SELECT 1 FROM questions WHERE status='open'" + where + ' LIMIT 1').get(...args) ||
+        this.db.prepare('SELECT 1 FROM session_operations WHERE owner_pid>0' + where + ' LIMIT 1').get(...args)) {
+      return '有任务、审批或会话操作尚未完成。';
+    }
+    const workers = this.db.prepare("SELECT owner_pid, role, kind, pid, birth FROM managed_workers" +
+      (all ? '' : ' WHERE role=?')).all(...args);
+    for (const worker of workers) {
+      if (worker.owner_pid === process.pid && worker.role === 'opencode' && worker.kind === 'serve') continue;
+      if (!alive(Number(worker.pid), String(worker.birth)) && !liveGroup(Number(worker.pid))) continue;
+      return worker.owner_pid === process.pid ? '正在使用该组件，请稍后重试。' :
+        '其他窗口正在使用该组件，请等待任务完成或在对应窗口释放空闲进程。';
+    }
+  }
+
+  changeStamp(conversationId: string): number {
+    return Number(this.db.prepare('SELECT revision FROM chat_revisions WHERE conversation_id=?')
+      .get(conversationId)?.revision || 0);
+  }
+
+  // All claim/check/commit operations are made inside a synchronous write transaction.
+  assertSessionsFree(rows: readonly {executor: string; nativeSessionId: string}[]): void {
+    const stmt = this.db.prepare('SELECT operation FROM session_operations WHERE executor=? AND native_session_id=?');
+    for (const rec of rows) {
+      if (!rec.nativeSessionId || !rec.executor) continue;
+      const current = stmt.get(rec.executor, rec.nativeSessionId);
+      if (current) throw new Error(current.operation === 'delete'
+        ? '该原生会话正在清理或上次清理中断，请核对清理结果后重试。' : '该原生会话正在压缩或执行其他操作，请稍后重试。');
+    }
+  }
+
+  claimSession(rec: Pick<DispatchSummary, 'executor' | 'nativeSessionId' | 'dispatchId'>,
+    operation: 'delete' | 'compact' | 'fork' | 'revert'): string {
+    if (!rec.executor || !rec.nativeSessionId) throw new Error('缺少原生会话。');
+    this.assertUpdateIdle(rec.executor);
+    if (operation === 'delete') this.clearInterruptedDeletion(rec);
+    this.assertSessionsFree([rec]);
+    const token = randomUUID();
+    this.db.prepare('INSERT INTO session_operations VALUES (?,?,?,?,?,?,?)')
+      .run(rec.executor, rec.nativeSessionId, operation, token, process.pid, birth, rec.dispatchId);
+    return token;
+  }
+
+  clearInterruptedDeletion(rec: Pick<DispatchSummary, 'executor' | 'nativeSessionId'>): void {
+    this.db.prepare(`DELETE FROM session_operations WHERE executor=? AND native_session_id=?
+      AND operation='delete' AND owner_pid=0`).run(rec.executor,rec.nativeSessionId);
+  }
+
+  markDeletionUncertain(token:string): void {
+    if (this.closed) return;
+    this.withWriteLock(() => {
+      this.db.prepare(`UPDATE dispatches SET error='上次原生清理未确认，请核对后重新清理。', updated_ms=?,revision=revision+1
+        WHERE dispatch_id=(SELECT dispatch_id FROM session_operations WHERE token=? AND operation='delete')`).run(Date.now(),token);
+      this.db.prepare("UPDATE session_operations SET owner_pid=0 WHERE token=? AND operation='delete'").run(token);
+    });
+  }
+
+  releaseSession(token: string): void {
+    if (!this.closed) this.db.prepare('DELETE FROM session_operations WHERE token=? AND owner_pid=? AND owner_birth=?')
+      .run(token,process.pid,birth);
+  }
+
+  busySessions(): Set<string> {
+    return new Set(this.db.prepare('SELECT executor,native_session_id FROM session_operations WHERE owner_pid>0')
+      .all().map(r => r.executor + ':' + r.native_session_id));
   }
 
   dispatchVersion(id: string): Pick<DispatchRecord, 'conversationId' | 'sourceCwd' | 'workdir' | 'revision' | 'status'> | null {
@@ -514,6 +663,7 @@ export class SupervisorStore {
           final_message = ?, error = ?, compacting_state = ?, compacting_error = ?,
           started_ms = ?, ended_ms = ?, updated_ms = ?, revision = ?,
           event_count = ?, diff_count = ?, attachments_json = ?, diff_warning = ?, needs_workspace_confirmation = ?,
+          owner_birth = CASE WHEN status = 'pending' AND ? = 'running' THEN ? ELSE owner_birth END,
           owner_pid = CASE WHEN status = 'pending' AND ? = 'running' THEN ? ELSE owner_pid END
         WHERE dispatch_id = ?`,
       )
@@ -551,6 +701,8 @@ export class SupervisorStore {
         JSON.stringify(current.attachmentNames || []),
         current.diffWarning || '',
         current.needsWorkspaceConfirmation ? 1 : 0,
+        current.status,
+        birth,
         current.status,
         process.pid,
         dispatchId,
@@ -677,16 +829,18 @@ export class SupervisorStore {
     }) => boolean;
     limit?: number;
     noLimit?: boolean;
+    priorityOnly?: boolean;
+    priorityFocus?: string;
     /** Return lightweight metadata rows (no events/diffs/finalMessage/context JSON parsing). */
     summary?: boolean;
     /** When summary=true, fetch full payload only for these dispatch IDs (e.g. selected/focused task). */
     includeFullIds?: Set<string>;
   } = {}): DispatchRecord[] {
-    const limit = opts.noLimit ? Number.POSITIVE_INFINITY : Math.max(1, Math.min(opts.limit ?? 50, 5000));
+    const limit = opts.noLimit ? Number.POSITIVE_INFINITY : Math.max(1, Math.min(opts.limit ?? 50, 100001));
     const q = opts.query?.trim().toLowerCase() || '';
     const summary = Boolean(opts.summary);
     const includeFullIds = opts.includeFullIds;
-    const needsFullScan = Boolean(q || opts.filter || opts.noLimit);
+    const needsFullScan = Boolean(q || opts.filter || opts.noLimit || opts.priorityOnly);
     const summaryCols = `dispatch_id, conversation_id, parent_dispatch_id, executor, status, mode,
       CASE WHEN status = 'pending' THEN prompt ELSE substr(prompt, 1, 400) END AS prompt,
       attachments_json, diff_warning, needs_workspace_confirmation, title, source_cwd, workdir, workspace_kind, workspace_mode_requested,
@@ -734,10 +888,12 @@ export class SupervisorStore {
       : 'dispatch_id, conversation_id, parent_dispatch_id, title, prompt, model, source_cwd, workdir, executor, native_session_id, status';
     // Iterate scalar rows and stop as soon as the page is full. The search
     // column is discarded immediately, including on matches.
+    const priority = opts.priorityOnly ? `AND (status IN ('running','pending') OR compacting_state IN ('running','queued')
+      OR dispatch_id=? OR dispatch_id IN (SELECT dispatch_id FROM questions WHERE conversation_id=? AND status='open'))` : '';
     const metaRows = this.db.prepare(
       'SELECT ' + metaCols + ' FROM dispatches ' +
-      (opts.conversationId ? 'WHERE conversation_id = ? ORDER BY created_ms DESC, rowid DESC' : 'ORDER BY updated_ms DESC, rowid DESC'),
-    ).iterate(...(opts.conversationId ? [opts.conversationId] : []));
+      (opts.conversationId ? 'WHERE conversation_id = ? ' + priority + ' ORDER BY created_ms DESC, rowid DESC' : 'ORDER BY updated_ms DESC, rowid DESC'),
+    ).iterate(...(opts.conversationId ? [opts.conversationId, ...(priority ? [opts.priorityFocus || '',opts.conversationId] : [])] : []));
 
     const metaById = summary ? new Map<string, Record<string, unknown>>() : null;
     const matchedIds: string[] = [];
@@ -814,12 +970,9 @@ export class SupervisorStore {
     return out;
   }
 
-  listDispatchesByNativeSession(executor: string, nativeSessionId: string): DispatchRecord[] {
+  listDispatchesByNativeSession(executor: string, nativeSessionId: string): DispatchSummary[] {
     if (!executor || !nativeSessionId) return [];
-    const rows = this.db
-      .prepare('SELECT * FROM dispatches WHERE executor = ? AND native_session_id = ? ORDER BY created_ms ASC')
-      .all(executor, nativeSessionId) as Record<string, unknown>[];
-    return rows.map((r) => this.mapDispatchRow(r));
+    return this.listDispatchSummaries(undefined, { executor, nativeSessionId });
   }
 
   hasOtherNativeSessionReference(executor: string, nativeSessionId: string, excludingIds: Set<string>): boolean {
@@ -830,16 +983,16 @@ export class SupervisorStore {
     return rows.some((r) => !excludingIds.has(String(r.dispatch_id)));
   }
 
-  listDispatchSummaries(conversationId?: string): DispatchSummary[] {
+  listDispatchSummaries(conversationId?: string, session?: {executor:string; nativeSessionId:string}): DispatchSummary[] {
     const rows = this.db
       .prepare(
         `SELECT dispatch_id, conversation_id, parent_dispatch_id, executor, status, title,
                 source_cwd, workdir, workspace_kind, native_session_id, native_owned,
                 native_owned_verified, compacting_state, created_ms, updated_ms
-         FROM dispatches ${conversationId ? 'WHERE conversation_id = ?' : ''}
+         FROM dispatches ${session ? 'WHERE executor=? AND native_session_id=?' : conversationId ? 'WHERE conversation_id = ?' : ''}
          ORDER BY created_ms DESC, rowid DESC`,
       )
-      .all(...(conversationId ? [conversationId] : [])) as Record<string, unknown>[];
+      .all(...(session ? [session.executor,session.nativeSessionId] : conversationId ? [conversationId] : [])) as Record<string, unknown>[];
     return rows.map((r) => ({
       dispatchId: String(r.dispatch_id || ''),
       conversationId: String(r.conversation_id || ''),
@@ -858,32 +1011,30 @@ export class SupervisorStore {
     }));
   }
 
-  listRunningDispatches(): DispatchRecord[] {
-    const rows = this.db
-      .prepare("SELECT * FROM dispatches WHERE status = 'running' ORDER BY started_ms ASC")
-      .all() as Record<string, unknown>[];
-    return rows.map((r) => this.mapDispatchRow(r));
+  listRunningDispatches() {
+    return this.db.prepare(`SELECT dispatch_id AS dispatchId, executor, native_session_id AS nativeSessionId, mode,
+      workdir, workspace_kind AS workspaceKind, source_cwd AS sourceCwd FROM dispatches
+      WHERE status='running' OR dispatch_id IN (SELECT dispatch_id FROM session_operations WHERE operation='revert')`)
+      .all() as Array<Pick<DispatchRecord,'dispatchId'|'executor'|'nativeSessionId'|'mode'|'workdir'|'workspaceKind'|'sourceCwd'>>;
   }
 
   findLatestInLineage(
     dispatchId: string,
     dirFilter?: (rec: Pick<DispatchRecord, 'sourceCwd' | 'workdir'>) => boolean,
   ): DispatchRecord | null {
-    const start = this.getDispatch(dispatchId);
+    const start = this.db.prepare('SELECT conversation_id, executor, native_session_id FROM dispatches WHERE dispatch_id=?').get(dispatchId);
     if (!start) return null;
-    if (!start.nativeSessionId) return start;
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM dispatches
-         WHERE conversation_id = ? AND executor = ? AND native_session_id = ?
-         ORDER BY created_ms DESC, rowid DESC`,
-      )
-      .all(start.conversationId, start.executor, start.nativeSessionId) as Record<string, unknown>[];
-    for (const row of rows) {
-      const mapped = this.mapDispatchRow(row);
-      if (!dirFilter || dirFilter(mapped)) return mapped;
+    if (start.native_session_id) {
+      const rows = this.db.prepare(`SELECT dispatch_id, source_cwd, workdir FROM dispatches
+        WHERE conversation_id=? AND executor=? AND native_session_id=? ORDER BY created_ms DESC, rowid DESC`)
+        .iterate(start.conversation_id, start.executor, start.native_session_id);
+      for (const row of rows) {
+        if (!dirFilter || dirFilter({sourceCwd:String(row.source_cwd),workdir:String(row.workdir)})) {
+          return this.getDispatch(String(row.dispatch_id));
+        }
+      }
     }
-    return start;
+    return this.getDispatch(dispatchId);
   }
 
   listSessionLineage(
@@ -906,61 +1057,42 @@ export class SupervisorStore {
     return [start];
   }
 
-  // Multiple Antigravity windows share this DB. A missing local handle says nothing
-  // about a task owned by another server. Keep legacy rows without a known PID.
-  markOrphanedRunningAsAborted(): string[] {
-    const recovered: string[] = [];
-    const running = this.db.prepare(
-      "SELECT dispatch_id, owner_pid FROM dispatches WHERE status = 'running' AND owner_pid > 0",
-    ).all() as Array<{ dispatch_id: string; owner_pid: number }>;
-    for (const { dispatch_id: id, owner_pid: pid } of running) {
-      try {
-        process.kill(pid, 0);
-        continue;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ESRCH') continue;
-      }
-      const now = Date.now();
-      const result = this.db.prepare(
-        `UPDATE dispatches SET status = 'aborted', ended_ms = ?, updated_ms = ?, revision = revision + 1,
-          compacting_state = 'idle', error = '派单所属 MCP 进程已退出。'
-         WHERE dispatch_id = ? AND status = 'running' AND owner_pid = ?`,
-      ).run(now, now, id, pid);
-      if (result.changes) {
+  recoverOwners(): Recovery {
+    return this.withWriteLock(() => {
+      const result = this.ownership.reconcile();
+      for (const id of result.recovered) {
         this.expireQuestionsForDispatch(id);
         this.cancelPendingNotificationsForDispatch(id);
-        recovered.push(id);
       }
-    }
-    return recovered;
+      return result;
+    });
   }
 
   deleteDispatch(dispatchId: string): boolean {
     return this.deleteDispatches([dispatchId]) > 0;
   }
 
-  deleteDispatches(dispatchIds: string[], verifyPreview?: () => void): number {
-    if (!dispatchIds.length) return 0;
-    const deleted: string[] = [];
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      // Recheck after acquiring the write lock, particularly if a native deletion awaited HTTP.
-      verifyPreview?.();
-      const questions = this.db.prepare('DELETE FROM questions WHERE dispatch_id = ?');
-      const notifications = this.db.prepare('DELETE FROM notifications WHERE dispatch_id = ?');
-      const dispatch = this.db.prepare('DELETE FROM dispatches WHERE dispatch_id = ?');
-      for (const id of dispatchIds) {
-        questions.run(id);
-        notifications.run(id);
-        if (dispatch.run(id).changes) deleted.push(id);
-      }
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+  deleteDispatches(ids: string[], verify?: () => void): number {
+    const deleted = this.withWriteLock(() => {
+      verify?.();
+      return this.deleteRows(ids);
+    });
     for (const id of deleted) removeDispatchAttachments(this.dataDir, id);
     return deleted.length;
+  }
+
+  /** Caller holds the write lock. File cleanup must wait until the commit succeeds. */
+  deleteRows(ids: string[]): string[] {
+    const questions = this.db.prepare('DELETE FROM questions WHERE dispatch_id = ?');
+    const notifications = this.db.prepare('DELETE FROM notifications WHERE dispatch_id = ?');
+    const dispatch = this.db.prepare('DELETE FROM dispatches WHERE dispatch_id = ?');
+    const deleted: string[] = [];
+    for (const id of ids) {
+      questions.run(id);
+      notifications.run(id);
+      if (dispatch.run(id).changes) deleted.push(id);
+    }
+    return deleted;
   }
 
   createQuestion(q: PendingQuestion): PendingQuestion {
@@ -1222,30 +1354,34 @@ export class SupervisorStore {
   }
 
   registerNotifierListener(port: number, pid: number): void {
-    this.db
-      .prepare(
-        `INSERT INTO notifier_listener (id, port, pid, updated_ms) VALUES (1, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET port = excluded.port, pid = excluded.pid, updated_ms = excluded.updated_ms`,
-      )
-      .run(port, pid, Date.now());
+    this.withWriteLock(() => {
+      const now = Date.now();
+      this.db.prepare('INSERT OR REPLACE INTO notifier_instances VALUES(?,?,?,?)').run(pid,birth,port,now);
+      // Preserve the endpoint for still-running servers from previous releases.
+      this.db.prepare('INSERT OR REPLACE INTO notifier_listener VALUES (1,?,?,?)').run(port,pid,now);
+    });
   }
 
   unregisterNotifierListener(pid: number): void {
-    this.db.prepare('DELETE FROM notifier_listener WHERE id = 1 AND pid = ?').run(pid);
+    this.withWriteLock(() => {
+      this.db.prepare('DELETE FROM notifier_instances WHERE pid=? AND birth=?').run(pid,birth);
+      if (this.db.prepare('DELETE FROM notifier_listener WHERE id=1 AND pid=?').run(pid).changes) {
+        const next = this.getActiveNotifierListener();
+        if (next) this.db.prepare('INSERT INTO notifier_listener VALUES(1,?,?,?)').run(next.port,next.pid,Date.now());
+      }
+    });
   }
 
   getActiveNotifierListener(): { port: number; pid: number } | null {
     if (this.closed) return null;
-    const row = this.db.prepare('SELECT port, pid FROM notifier_listener WHERE id = 1').get() as
-      | { port: number; pid: number }
-      | undefined;
-    if (!row || !row.pid || !row.port) return null;
-    try {
-      process.kill(row.pid, 0);
-      return { port: Number(row.port), pid: Number(row.pid) };
-    } catch {
-      return null;
+    const instances = this.db.prepare(`SELECT pid,port,birth FROM notifier_instances ORDER BY updated_ms DESC, pid DESC`).all();
+    for (const row of instances) {
+      if (alive(Number(row.pid),String(row.birth))) return {pid:Number(row.pid),port:Number(row.port)};
+      this.db.prepare('DELETE FROM notifier_instances WHERE pid=? AND birth=?').run(row.pid,row.birth);
+      this.db.prepare('DELETE FROM notifier_listener WHERE pid=? AND port=?').run(row.pid,row.port);
     }
+    const legacy = this.db.prepare('SELECT port,pid FROM notifier_listener WHERE id=1').get();
+    return legacy && alive(Number(legacy.pid)) ? {pid:Number(legacy.pid),port:Number(legacy.port)} : null;
   }
 
   close(): void {

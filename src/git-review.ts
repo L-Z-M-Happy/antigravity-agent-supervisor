@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,13 +12,18 @@ export interface DiffSnapshot {
 
 export interface GitReview {
   read(): DiffSnapshot;
-  patch(): { files: string[]; data: Buffer };
+  readAsync(): Promise<DiffSnapshot>;
+  patch(previous?: Buffer, seedParent?: string): {
+    seedAndApplied?: Buffer;
+    files: string[]; data: Buffer; cumulative: Buffer; preview: DiffSnapshot; nested: string[]; tree: string;
+  };
   close(): void;
 }
 
 const PATCH_FILE_LIMIT = 60;
 const PATCH_CHAR_LIMIT = 28_000;
 const TOTAL_CHAR_LIMIT = 220_000;
+const OVERFLOW = '… [补丁数据超限]';
 
 export function gitEnvironment(): NodeJS.ProcessEnv {
   const env = { ...process.env };
@@ -27,15 +32,19 @@ export function gitEnvironment(): NodeJS.ProcessEnv {
   return env;
 }
 
+function gitArgs(dir: string, args: string[]) {
+  return ['-C', dir, '-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false',
+    '-c', 'core.splitIndex=false', '-c', 'core.hooksPath=' + os.devNull, ...args];
+}
+
+function options(env: NodeJS.ProcessEnv, preview: boolean) {
+  return { env, encoding: 'utf8' as const, maxBuffer: (preview ? 2 : 16) * 1024 * 1024, timeout: 30_000, windowsHide: true };
+}
+
 function git(dir: string, args: string[], env = gitEnvironment(), preview = false): string {
-  const result = spawnSync('git', ['-C', dir, '-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false',
-    '-c', 'core.splitIndex=false', '-c', 'core.hooksPath=' + os.devNull, ...args], {
-    env, encoding: 'utf8', maxBuffer: (preview ? 2 : 16) * 1024 * 1024, timeout: 30_000, windowsHide: true,
-  });
+  const result = spawnSync('git', gitArgs(dir, args), options(env, preview));
   if (preview && (result.error as NodeJS.ErrnoException)?.code === 'ENOBUFS') {
-    // Retain the beginning of the last file but mark it incomplete even if
-    // the short read happened exactly at a hunk boundary.
-    return (result.stdout || '') + '\n… [补丁数据超限]';
+    return (result.stdout || '') + '\n' + OVERFLOW;
   }
   if (result.error || result.status !== 0) {
     throw new Error(result.error?.message || result.stderr?.trim().slice(0, 320) || 'Git 读取失败');
@@ -43,24 +52,51 @@ function git(dir: string, args: string[], env = gitEnvironment(), preview = fals
   return result.stdout;
 }
 
+function gitAsync(dir: string, args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal, preview = false): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(new Error('Git 扫描已结束'));
+    execFile('git', gitArgs(dir, args), { ...options(env, preview), signal }, (err, stdout, stderr) => {
+      if (preview && err?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return resolve(stdout + '\n' + OVERFLOW);
+      if (err) return reject(new Error((stderr?.trim() || err.message).slice(0, 320)));
+      resolve(stdout);
+    });
+  });
+}
+
 function warning(error: unknown): DiffSnapshot {
   return { files: [], warning: '无法完整读取 Git 差异，请在工作目录中核验。' + String(error).slice(0, 340) };
 }
 
+// core.quotepath=false still quotes control characters, backslashes and quotes.
+// Compare complete headers, never split a path on spaces or assume one hunk per path.
+function quotedPath(file: string): string {
+  if (!/[\x00-\x1f\x7f"\\]/.test(file)) return file;
+  const escaped = file.replace(/[\x00-\x1f\x7f"\\]/g, c => {
+    const n = c.charCodeAt(0);
+    return '\\' + (n === 34 || n === 92 ? c : n >= 7 && n <= 13 ? 'abtnvfr'[n - 7] : n.toString(8).padStart(3, '0'));
+  });
+  return '"' + escaped + '"';
+}
+
+function diffArgs(before: string, after: string, renames: boolean, ...flags: string[]): string[] {
+  return ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--relative', renames ? '--find-renames' : '--no-renames',
+    ...flags, before, after, '--', '.'];
+}
+
+const PATCH_ARGS = ['--patch', '--unified=3', '--src-prefix=a/', '--dst-prefix=b/'];
+
 // File counts and paths must survive preview limits, binary content, and filenames
 // containing tabs/newlines. Name-status and numstat use the same rename policy.
-function compare(dir: string, before: string, after: string, env: NodeJS.ProcessEnv): DiffSnapshot {
-  const diff = (flags: string[]) => git(dir, [
-    'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--relative', '--find-renames',
-    ...flags, before, after, '--', '.',
-  ], env, flags.includes('--patch'));
-  const entries = diff(['--name-status', '-z']).split('\0');
+function compare(names: string, numstat: string, preview: string): DiffSnapshot {
+  const entries = names.split('\0');
   const files: DiffFile[] = [];
+  const typeChanges = new Set<string>();
   for (let i = 0; i < entries.length && entries[i];) {
     const code = entries[i++][0];
     const oldPath = code === 'R' ? entries[i++] : undefined;
     const file = entries[i++];
     if (!file || path.isAbsolute(file) || file.split('/').includes('..')) throw new Error('Git 返回了无效文件名');
+    if (code === 'T') typeChanges.add(file);
     files.push({
       path: file, oldPath, source: 'git', patch: '', additions: 0, deletions: 0,
       kind: code === 'A' ? 'added' : code === 'D' ? 'deleted' : code === 'R' ? 'renamed' : 'modified',
@@ -69,7 +105,7 @@ function compare(dir: string, before: string, after: string, env: NodeJS.Process
   if (!files.length) return { files };
   const warnings: string[] = [];
   try {
-    const stats = diff(['--numstat', '-z']).split('\0');
+    const stats = numstat.split('\0');
     let i = 0;
     for (const file of files) {
       const m = /^(\d+|-)\t(\d+|-)\t(.*)$/s.exec(stats[i++] || '');
@@ -82,24 +118,37 @@ function compare(dir: string, before: string, after: string, env: NodeJS.Process
   } catch {
     warnings.push('部分增删行数不可用');
   }
-  let preview = '';
-  try {
-    preview = diff(['--patch', '--unified=3', '--src-prefix=a/', '--dst-prefix=b/']);
-    if (preview.endsWith('… [补丁数据超限]')) warnings.push('补丁预览超限，已保留文件清单');
-  } catch {
-    warnings.push('补丁超限或读取失败，已保留文件清单');
+  if (preview.endsWith(OVERFLOW)) warnings.push('补丁预览超限，已保留文件清单');
+  if (!preview) warnings.push('补丁超限或读取失败，已保留文件清单');
+
+  // A type change can generate two consecutive diff --git sections (delete + add).
+  // Ambiguous, missing or partial sections must not enable copying a wrong patch.
+  const byHeader = new Map<string, { start: number; end: number; count: number }>();
+  for (let start = 0; start < preview.length;) {
+    const newline = preview.indexOf('\n', start);
+    if (newline < 0) break;
+    const next = preview.indexOf('\ndiff --git ', newline);
+    const end = next === -1 ? preview.length : next + 1;
+    const header = preview.slice(start, newline);
+    const previous = byHeader.get(header);
+    if (!previous) byHeader.set(header, { start, end, count: 1 });
+    else {
+      previous.count = previous.end === start ? previous.count + 1 : Infinity;
+      previous.end = end;
+    }
+    start = end;
   }
-  // Avoid RegExp.lastMatch retaining a multi-MiB buffer. Copy only each
-  // visible excerpt; unpreviewed files still retain their Git statistics.
-  let start = 0;
   let remaining = TOTAL_CHAR_LIMIT;
   for (const [index, file] of files.entries()) {
-    const next = preview.indexOf('\ndiff --git ', start);
-    const end = next < 0 ? preview.length : next + 1;
+    const header = 'diff --git ' + quotedPath('a/' + (file.oldPath || file.path)) + ' ' + quotedPath('b/' + file.path);
+    const block = byHeader.get(header);
     const limit = index < PATCH_FILE_LIMIT ? Math.min(PATCH_CHAR_LIMIT, remaining) : 0;
-    file.truncated = end === start || end - start > limit || (next < 0 && preview.endsWith('… [补丁数据超限]'));
-    file.patch = Buffer.from(preview.slice(start, Math.min(end, start + limit))).toString();
-    start = end;
+    if (!block || block.count !== (typeChanges.has(file.path) ? 2 : 1)) {
+      file.truncated = true;
+    } else {
+      file.truncated = block.end - block.start > limit || (block.end === preview.length && preview.endsWith(OVERFLOW));
+      file.patch = Buffer.from(preview.slice(block.start, Math.min(block.end, block.start + limit))).toString();
+    }
     remaining -= file.patch.length;
     if (file.truncated) file.patch += '\n… [补丁预览已省略或截断]';
   }
@@ -108,12 +157,25 @@ function compare(dir: string, before: string, after: string, env: NodeJS.Process
   return { files, warning: warnings.join('。') || undefined };
 }
 
+function compareSync(dir: string, before: string, after: string, env: NodeJS.ProcessEnv, renames = true) {
+  const diff = (...flags: string[]) => git(dir, diffArgs(before, after, renames, ...flags), env, flags.includes('--patch'));
+  const names = diff('--name-status', '-z');
+  if (!names) return { files: [] };
+  let stats = '', patch = '';
+  try { stats = diff('--numstat', '-z'); } catch { /* preserve path list */ }
+  try { patch = diff(...PATCH_ARGS); } catch { /* preserve path list */ }
+  return compare(names, stats, patch);
+}
+
 // Use a private index and object directory. Neither the user's staging area nor
 // the repository's object store receives a snapshot of uncommitted files.
 export function startGitReview(dir: string, baseline?: 'HEAD' | { commit: string }): GitReview {
   let temp = '';
+  const cancel = new AbortController();
+  let pending: Promise<DiffSnapshot> | undefined;
   const close = () => {
-    if (temp) {
+    cancel.abort();
+    if (temp && !pending) {
       removeScratch(temp);
       temp = '';
     }
@@ -132,19 +194,22 @@ export function startGitReview(dir: string, baseline?: 'HEAD' | { commit: string
     };
     // Copying the index preserves staged additions (including force-added ignored
     // files) and stat caches. A repository without an index starts with an empty tree.
-    const snapshot = (working: boolean): string => {
+    const prepare = (working: boolean, target: NodeJS.ProcessEnv) => {
       const stat = fs.statSync(dir);
-      if (fs.realpathSync(dir) !== resolved || stat.dev !== origin.dev || stat.ino !== origin.ino ||
+      if (cancel.signal.aborted || fs.realpathSync(dir) !== resolved || stat.dev !== origin.dev || stat.ino !== origin.ino ||
           git(dir, ['rev-parse', '--path-format=absolute', '--git-path', 'objects']).trim() !== objects) {
         throw new Error('工作目录或 Git 仓库已变化，已停止读取。');
       }
       const index = git(dir, ['rev-parse', '--path-format=absolute', '--git-path', 'index']).trim();
       if (working && fs.existsSync(index)) {
-        fs.copyFileSync(index, env.GIT_INDEX_FILE!);
+        fs.copyFileSync(index, target.GIT_INDEX_FILE!);
       } else {
         const head = git(dir, ['rev-parse', '--revs-only', 'HEAD']).trim();
-        git(dir, head ? ['read-tree', head] : ['read-tree', '--empty'], env);
+        git(dir, head ? ['read-tree', head] : ['read-tree', '--empty'], target);
       }
+    };
+    const snapshot = (working: boolean): string => {
+      prepare(working, env);
       if (working) git(dir, ['add', '-A', '--', '.'], env);
       return git(dir, ['write-tree'], env).trim();
     };
@@ -152,34 +217,76 @@ export function startGitReview(dir: string, baseline?: 'HEAD' | { commit: string
     env.GIT_ALTERNATE_OBJECT_DIRECTORIES = [base, objects].map(p => JSON.stringify(p)).join(path.delimiter);
     env.GIT_OBJECT_DIRECTORY = current;
     const capture = () => {
-      // Keep the initial tree but never all intermediate versions of edited files.
+      if (cancel.signal.aborted) throw new Error('Git 扫描已结束');
       fs.rmSync(current, { recursive: true, force: true });
       fs.mkdirSync(current);
       return snapshot(true);
     };
+    // Background refreshes share one scan and never contend with the authoritative
+    // final capture, which has a separate private object directory and index.
+    const captureAsync = async (): Promise<DiffSnapshot> => {
+      const out = path.join(temp, 'live');
+      const target = { ...env, GIT_INDEX_FILE: path.join(temp, 'live-index'), GIT_OBJECT_DIRECTORY: out };
+      await fs.promises.rm(out, { recursive: true, force: true });
+      await fs.promises.mkdir(out);
+      prepare(true, target);
+      const run = (args: string[], preview = false) => gitAsync(dir, args, target, cancel.signal, preview);
+      await run(['add', '-A', '--', '.']);
+      const after = (await run(['write-tree'])).trim();
+      const diff = (...flags: string[]) => run(diffArgs(before, after, true, ...flags), flags.includes('--patch'));
+      const names = await diff('--name-status', '-z');
+      if (!names) return { files: [] };
+      return compare(names, await diff('--numstat', '-z').catch(() => ''), await diff(...PATCH_ARGS).catch(() => ''));
+    };
     return {
       read: () => {
-        try { return compare(dir, before, capture(), env); }
+        try { return compareSync(dir, before, capture(), env); }
         catch (error) { return warning(error); }
       },
-      patch: () => {
+      readAsync: () => {
+        if (cancel.signal.aborted) return Promise.resolve(warning('Git 扫描已结束'));
+        return pending ??= captureAsync().catch(warning).finally(() => {
+          pending = undefined;
+          if (cancel.signal.aborted) close();
+        });
+      },
+      patch: (previous, seedParent) => {
         const after = capture();
         const flags = ['diff', '--no-ext-diff', '--no-textconv', '--no-renames'];
-        const files = git(dir, [...flags, '--name-only', '-z', before, after, '--', '.'], env)
-          .split('\0').filter(Boolean);
-        const result = spawnSync('git', [
-          '-C', dir, ...flags, '--no-color', '--binary', '--src-prefix=a/', '--dst-prefix=b/', before, after, '--', '.',
-        ], { env, timeout: 30_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true });
-        if (result.status !== 0 || result.error || (files.length && !result.stdout?.length)) {
-          throw new Error(result.error?.message || result.stderr?.toString().slice(0, 320) || 'Git 补丁生成失败');
+        // Reconstruct the last approved tree in our private index. Neither staged
+        // nor committed state in the isolated checkout changes when applying.
+        let from = before;
+        if (previous?.length) {
+          git(dir, ['read-tree', before], env);
+          const restore = spawnSync('git', gitArgs(dir, ['apply', '--cached', '--whitespace=nowarn', '-']),
+            { env, input: previous, timeout: 30_000, windowsHide: true });
+          if (restore.error || restore.status !== 0) throw new Error('无法恢复上次合回的基线，请手动核对工作树。');
+          from = git(dir, ['write-tree'], env).trim();
         }
-        return { files, data: result.stdout };
+        const preview = compareSync(dir, from, after, env, false);
+        const files = preview.files.map(f => f.path);
+        const links = (tree: string) => git(dir, ['ls-tree', '-rz', tree], env).split('\0')
+          .filter(entry => entry.startsWith('160000 ')).map(entry => entry.slice(entry.indexOf('\t') + 1));
+        const nested = [...new Set([...links(after), ...links(from)])];
+        const patchFrom = (start: string, end = after) => {
+          const result = spawnSync('git', gitArgs(dir, [
+            ...flags, '--no-color', '--binary', '--src-prefix=a/', '--dst-prefix=b/', start, end, '--', '.',
+          ]), { env, timeout: 30_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true });
+          if (result.status !== 0 || result.error) {
+            throw new Error(result.error?.message || result.stderr?.toString().slice(0, 320) || 'Git 补丁生成失败');
+          }
+          return result.stdout;
+        };
+        const data = patchFrom(from);
+        if (Boolean(files.length) !== Boolean(data.length)) throw new Error('Git 补丁与文件列表不一致');
+        const seedAndApplied = seedParent ? patchFrom(seedParent, from) : undefined;
+        return { files, data, cumulative: previous?.length ? patchFrom(before) : data, seedAndApplied, preview, nested, tree: after };
       },
       close,
     };
   } catch (error) {
     close();
-    return { read: () => warning(error), patch: () => { throw error; }, close };
+    return { read: () => warning(error), readAsync: async () => warning(error), patch: () => { throw error; }, close };
   }
 }
 

@@ -3,7 +3,10 @@ import {
   App,
   applyDocumentTheme,
 } from './mcp-app-client.js';
+import { closeWorktreeDialog, reviewWorktree } from './worktree.js';
 import { wireResourceMonitor } from './resource-monitor.js';
+import { wireUpdates } from './updates.js';
+import type { UpdateSnapshot } from '../src/update-types.js';
 import hljs from 'highlight.js/lib/core';
 import type { AttachmentUpload, TaskStreamVersions } from '../src/types.js';
 import langTs from 'highlight.js/lib/languages/typescript';
@@ -89,12 +92,17 @@ let activeTab: ActiveTab = 'tasks';
 let selectedByExecutor: Record<Executor, string> = { codex: '', opencode: '' };
 let pinnedConversationId = '';
 let pinnedCwd = '';
-let hostBound = false;
+let hostContextId = '';
+let awaitingExplicitBinding = false;
 let scopeEpoch = 0;
 // Host focus is a view choice, not a change to the user's saved executor.
 let focusedExecutor: Executor | null = null;
 const drafts = new Map<string, { text: string; attachments: File[]; mode: ComposerMode }>();
 let searchQuery = '';
+const HISTORY_PAGE_SIZE = 200;
+const HISTORY_MAX = 100_000;
+let historyLimit = HISTORY_PAGE_SIZE;
+let historyLoading = false;
 let diffFilter = '';
 let diffExpandAll = true;
 let openPopover: PopoverKind = 'none';
@@ -121,7 +129,7 @@ let composerMode: ComposerMode = 'auto';
 const composerPreviewUrls = new Map<File, string>();
 const streamVersionsByTask = new Map<string, TaskStreamVersions>();
 const taskDetailLoadingIds = new Set<string>();
-let sessionDeleteNative = true;
+let sessionDeleteNative = false;
 let showAllConversations = false;
 let globalDeleteNative = false;
 let previewLoading = false;
@@ -134,8 +142,6 @@ let armedClearKey = '';
 let armedClearTimer: number | null = null;
 let armedDeleteKey = '';
 let armedDeleteTimer: number | null = null;
-let armedWorktreeKey = '';
-let armedWorktreeTimer: number | null = null;
 let armedRevertKey = '';
 let armedRevertTimer: number | null = null;
 let composerSubmitting = false;
@@ -173,6 +179,7 @@ let renderedTaskId = '';
 let renderedTaskStatus = '';
 let renderedQuestionSig = '';
 let renderedHeroSig = '';
+const renderedReplies = new WeakMap<Element, string>();
 
 // Active slider state
 let sliderStops: string[] = ['', 'low', 'medium', 'high', 'xhigh'];
@@ -377,7 +384,10 @@ function groupedVisibleTasks(exec: Executor = activeExecutor()): Array<{ task: D
       out.push({ task: t, turnCount: 1 });
     }
   }
-  return out;
+  // A waiting approval can predate the entire page of regular history.
+  const approvals = new Set(state?.pendingQuestions.map(q => q.dispatchId));
+  const priority = (t: DispatchRecord) => approvals.has(t.dispatchId) ? 0 : t.status === 'running' ? 1 : 2;
+  return out.sort((a, b) => priority(a.task) - priority(b.task));
 }
 
 function getSelectedTask(exec: Executor = activeExecutor()): DispatchRecord | null {
@@ -471,6 +481,29 @@ function getSessionTurnEntries(task: DispatchRecord | null): TurnJumpEntry[] {
   }));
 }
 
+function historyPageButton(): string {
+  if (!state?.hasMore) return '';
+  if (historyLimit >= HISTORY_MAX) return '<div class="sess-note">请使用搜索查找更早的派单。</div>';
+  return `<button class="btn sm subtle load-history" type="button" data-load-history ${historyLoading ? 'disabled' : ''}>
+    ${historyLoading ? '正在读取历史…' : '加载更早的派单'}
+  </button>`;
+}
+
+async function loadMoreHistory(): Promise<void> {
+  if (!state?.hasMore || historyLoading || historyLimit >= HISTORY_MAX) return;
+  const epoch = scopeEpoch;
+  const query = searchQuery;
+  const previous = historyLimit;
+  historyLoading = true;
+  historyLimit = Math.min(HISTORY_MAX, historyLimit + HISTORY_PAGE_SIZE);
+  document.querySelectorAll<HTMLButtonElement>('[data-load-history]').forEach(btn => { btn.disabled = true; });
+  const result = await pollNow(false);
+  if (epoch !== scopeEpoch || query !== searchQuery) return;
+  historyLoading = false;
+  if (!result.ok) historyLimit = previous;
+  renderAll(false);
+}
+
 function renderTurnJumpButtonAndPopover(): void {
   const btn = $('#btn-turn-jump');
   const pop = $('#turn-jump-popover');
@@ -484,14 +517,14 @@ function renderTurnJumpButtonAndPopover(): void {
   }
   const entries = getSessionTurnEntries(task);
   btn.hidden = false;
-  btn.title = `对话历史跳转（共 ${entries.length} 轮）`;
+  btn.title = `对话历史跳转（已加载 ${entries.length} 轮）`;
   btn.setAttribute('aria-expanded', String(turnJumpOpen));
   if (!turnJumpOpen) {
     pop.hidden = true;
     return;
   }
   pop.hidden = false;
-  const nextHtml = entries
+  const nextHtml = historyPageButton() + entries
     .map(
       (e) => `<button type="button" class="turn-jump-item ${e.isActive ? 'active' : ''}" data-jump-turn-kind="${e.kind}" data-jump-turn-id="${esc(e.dispatchId)}" data-jump-turn-idx="${e.turnIndex}" title="${esc(e.label)}">
         ${e.running ? '<span class="dot pulse"></span>' : ''}
@@ -855,7 +888,7 @@ async function callTool<T = Record<string, unknown>>(
   try {
     const first = await invokeOnce();
     // Auto-rehandshake once if the MCP server process restarted and rotated UI_SESSION_TOKEN.
-    if (!first.ok && name !== 'ui_handshake' && first.error && first.error.includes('侧边栏面板内触发')) {
+    if (!first.ok && name !== 'ui_handshake' && name !== 'manage_updates' && first.error && first.error.includes('侧边栏面板内触发')) {
       const refreshed = await ensureUiToken(true);
       if (refreshed) return await invokeOnce();
     }
@@ -879,6 +912,9 @@ interface StreamPayload {
   status?: DispatchRecord['status'] | 'missing';
   versions?: TaskStreamVersions;
   events?: DispatchRecord['events'];
+  eventDelta?: { ids:string[]; upserts:DispatchRecord['events'] };
+  baseRevision?: number;
+  textAppend?: { offset:number; text:string };
   planSteps?: DispatchRecord['planSteps'];
   planExplanation?: string;
   nativeSessionId?: string;
@@ -910,6 +946,19 @@ function applyStreamDelta(task: DispatchRecord, d: StreamPayload): boolean {
   ) {
     return false;
   }
+  const resetStream = () => {
+    streamVersionsByTask.delete(task.dispatchId);
+    return false;
+  };
+  if (d.baseRevision !== undefined && d.baseRevision !== task.revision) return resetStream();
+  if (d.textAppend && d.textAppend.offset !== task.finalMessage.length) return resetStream();
+  if (d.eventDelta) {
+    const current = new Map((task.events || []).map(e => [e.id,e]));
+    for (const e of d.eventDelta.upserts) current.set(e.id,e);
+    if (!d.eventDelta.ids.every(id => current.has(id))) return resetStream();
+    d.events = d.eventDelta.ids.map(id => current.get(id)!);
+  }
+  if (d.textAppend) task.finalMessage += d.textAppend.text;
   if (typeof d.revision === 'number') task.revision = Math.max(task.revision, d.revision);
   if (d.status && d.status !== 'missing') {
     task.status = d.status;
@@ -1902,7 +1951,7 @@ function renderSidebarList(): void {
   const el = $('#side-list');
   const exName = exec === 'codex' ? 'Codex' : 'OpenCode';
   if (!list.length) {
-    el.innerHTML = `<div class="empty-state" style="padding:20px 8px"><p>${exName} 暂无对话</p></div>`;
+    el.innerHTML = `<div class="empty-state" style="padding:20px 8px"><p>${exName} 暂无对话</p>${historyPageButton()}</div>`;
     return;
   }
   el.innerHTML = list
@@ -1925,7 +1974,7 @@ function renderSidebarList(): void {
         </div>
       </button>`;
     })
-    .join('');
+    .join('') + historyPageButton();
 }
 
 const COMPACT_RING_SVG =
@@ -1963,7 +2012,7 @@ function renderContextMeter(task: DispatchRecord): string {
       <span>上下文 <strong>${used > 0 ? `${fmtTokens(used)}${limit > 0 ? ` / ${fmtTokens(limit)}` : ''}${pct != null ? ` (${pct}%)` : ''}` : '待上报'}</strong>${cacheHit}${compactCount}</span>
       <span style="display:inline-flex;gap:5px">
         ${compactBtn}
-        ${task.nativeSessionId && !task.external ? `<button type="button" class="btn sm subtle" data-fork="${esc(task.dispatchId)}">分叉</button>` : ''}
+        ${task.nativeSessionId && !task.external ? `<button type="button" class="btn sm subtle" data-fork="${esc(task.dispatchId)}" ${isCompacting || task.compactingState === 'queued' ? 'disabled title="请等待压缩结束再分叉"' : ''}>分叉</button>` : ''}
       </span>
     </div>
     ${pct != null ? `<div class="ctx-bar"><div class="ctx-bar-fill ${fillCls}" style="width:${Math.min(100, Math.max(2, pct))}%"></div></div>` : ''}
@@ -2730,6 +2779,7 @@ function renderTasksTab(container: HTMLElement): void {
             </button>`;
           })
           .join('')}
+        ${historyPageButton()}
       </div>
     </div>
   </div>`
@@ -2786,6 +2836,7 @@ function renderTasksTab(container: HTMLElement): void {
       <div class="empty-state">
         ${$('#brand-logo').innerHTML}
         <h4>${exName} 暂无对话</h4>
+        ${historyPageButton()}
         <p>在下方选择 ${exName} 模型、滑动思考强度并输入指令，即可独立派单，与另一执行器对话互不干扰。</p>
       </div>`;
     restoreControls();
@@ -2808,11 +2859,9 @@ function renderTasksTab(container: HTMLElement): void {
 
   const diffTotal = taskDiffCount(task);
   const isWorktreeActionable = task.workspaceKind === 'worktree' && task.status !== 'running';
-  const applyKey = `apply:${task.dispatchId}`;
-  const discardKey = `discard:${task.dispatchId}`;
   const worktreeBtns = isWorktreeActionable
-    ? `<button type="button" class="btn sm ${armedWorktreeKey === applyKey ? 'green' : 'subtle'}" data-wt-act="apply_and_cleanup" data-wt-id="${esc(task.dispatchId)}" data-wt-key="${esc(applyKey)}">${armedWorktreeKey === applyKey ? '确认应用回主目录？' : '应用回主目录'}</button>
-       <button type="button" class="btn sm ${armedWorktreeKey === discardKey ? 'danger-solid' : 'danger'}" data-wt-act="discard" data-wt-id="${esc(task.dispatchId)}" data-wt-key="${esc(discardKey)}">${armedWorktreeKey === discardKey ? '确认丢弃？' : '丢弃 Worktree'}</button>`
+    ? `<button type="button" class="btn sm subtle" data-wt-act="preview" data-wt-id="${esc(task.dispatchId)}">预览合回</button>
+       <button type="button" class="btn sm danger" data-wt-act="preview_discard" data-wt-id="${esc(task.dispatchId)}">清理 Worktree</button>`
     : '';
 
   const heroHtml = `<section class="card">
@@ -2839,7 +2888,7 @@ function renderTasksTab(container: HTMLElement): void {
       ${task.status === 'running' ? `<button type="button" class="btn sm danger" data-cancel-task="${esc(task.dispatchId)}" ${stoppingTaskIds.has(task.dispatchId) ? 'disabled' : ''}>${stoppingTaskIds.has(task.dispatchId) ? '停止中…' : '中止'}</button>` : ''}
       ${
         task.status !== 'running'
-          ? `<button type="button" class="btn sm ${armedDeleteKey === task.dispatchId ? 'danger' : 'subtle'}" data-delete-task="${esc(task.dispatchId)}" title="${task.external ? '从原生存储彻底删除该会话' : '删除记录并同步清除原生会话（需二次确认）'}">${armedDeleteKey === task.dispatchId ? '确认删除？' : '删除'}</button>`
+          ? `<button type="button" class="btn sm ${armedDeleteKey === task.dispatchId ? 'danger' : 'subtle'}" data-delete-task="${esc(task.dispatchId)}" title="仅删除本会话所有轮次的监管器记录及附件副本，保留原生会话和工作树">${armedDeleteKey === task.dispatchId ? '确认删除整段记录？' : '删除记录'}</button>`
           : ''
       }
       ${task.workdir ? `<span style="font-size:11px;color:var(--ink-3);font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%" title="${esc(task.workdir)}">${esc(task.workdir.split('/').slice(-2).join('/'))}</span>` : ''}
@@ -2934,13 +2983,15 @@ function renderTasksTab(container: HTMLElement): void {
                 <strong style="font-size:11.5px;color:var(--ink-2)">${task.executor === 'opencode' ? 'OpenCode 回复' : 'Codex 回复'}</strong>
                 <button type="button" class="btn sm subtle" data-copy-reply="1">复制</button>
               </div>
-              <div class="reply-content" id="live-reply-content" data-reply-sig="${esc(`${task.dispatchId}|${task.status}|${task.finalMessage.length}|${task.finalMessage.slice(-80)}`)}">${renderSimpleMarkdown(task.finalMessage)}${caret}</div>
+              <div class="reply-content" id="live-reply-content">${renderSimpleMarkdown(task.finalMessage)}${caret}</div>
             </section>`
           : ''
       }</div>`
     : '<div id="live-reply-host"></div>';
 
   container.innerHTML = `${compactBar}${pendingHtml}${questionsHtml}${heroHtml}${threadHtml}${eventsHtml}${errorHtml}${replyHtml}`;
+  const renderedReply = container.querySelector('#live-reply-content');
+  if (renderedReply) renderedReplies.set(renderedReply, task.finalMessage);
   restoreControls();
   renderedTaskId = task.dispatchId;
   renderedTaskStatus = task.status;
@@ -2978,6 +3029,7 @@ function computeTaskHeroSig(exec: Executor, task: DispatchRecord): string {
   return [
     pendingIds,
     groupSig,
+    state?.hasMore,
     task.summaryOnly ? 'sum' : 'full',
     task.title || '',
     task.model || '',
@@ -2991,7 +3043,6 @@ function computeTaskHeroSig(exec: Executor, task: DispatchRecord): string {
     task.diffWarning || '',
     task.error || '',
     task.workspaceKind,
-    armedWorktreeKey,
     armedDeleteKey,
     stoppingTaskIds.has(task.dispatchId) ? 'stopping' : '',
   ].join('|');
@@ -3030,11 +3081,12 @@ function patchLiveTaskDom(task: DispatchRecord): boolean {
   }
 
   // 1. In-place Activity Fold & Steps update
-  if (task.events.length > 0) {
-    let listEl = document.getElementById('live-act-list');
+  if (!task.events.length) {
+    if (actHost.firstChild) actHost.replaceChildren();
+  } else {
+    const listEl = document.getElementById('live-act-list');
     if (!listEl) {
       actHost.outerHTML = renderActivityFold(task);
-      listEl = document.getElementById('live-act-list');
     } else {
       const { summaryText, liveHint } = summarizeActivity(task);
       const sumEl = document.getElementById('live-act-summary');
@@ -3045,26 +3097,27 @@ function patchLiveTaskDom(task: DispatchRecord): boolean {
       // Skip heavy DOM row diffing while the activity fold is collapsed!
       if (listEl.dataset.populated === '1') {
         const validIds = new Set(task.events.map((e) => e.id));
-        Array.from(listEl.children).forEach((child) => {
-          const cid = (child as HTMLElement).dataset?.evId;
-          if (cid && !validIds.has(cid)) child.remove();
-        });
+        const rows = new Map<string, HTMLElement>();
+        for (const child of Array.from(listEl.children)) {
+          const row = child as HTMLElement;
+          const id = row.dataset.evId;
+          if (id && validIds.has(id)) rows.set(id, row);
+          else row.remove();
+        }
 
-        for (const ev of task.events) {
-          const existingRow = listEl.querySelector<HTMLElement>(`[data-ev-id="${CSS.escape(ev.id)}"]`);
+        for (const [index, ev] of task.events.entries()) {
+          const existingRow = rows.get(ev.id);
+          const next = listEl.children.item(index);
           const { kindLbl, oneLine, dur, body, isErr } = describeEventRow(ev);
-          if (!existingRow) {
+          if (!existingRow || (existingRow.tagName === 'DETAILS') !== Boolean(body)) {
             const tpl = document.createElement('template');
             tpl.innerHTML = renderSingleActivityRow(ev);
-            if (tpl.content.firstElementChild) listEl.appendChild(tpl.content.firstElementChild);
-          } else {
-            // If row upgraded from plain <div> (no body) to expandable <details> (now has body), swap once
-            if (existingRow.tagName === 'DIV' && body) {
-              const tpl = document.createElement('template');
-              tpl.innerHTML = renderSingleActivityRow(ev);
-              if (tpl.content.firstElementChild) existingRow.replaceWith(tpl.content.firstElementChild);
-              continue;
+            if (tpl.content.firstElementChild) {
+              listEl.insertBefore(tpl.content.firstElementChild, next);
+              existingRow?.remove();
             }
+          } else {
+            if (existingRow !== next) listEl.insertBefore(existingRow, next);
             existingRow.classList.toggle('is-err', isErr);
             const kindEl = existingRow.querySelector('.activity-row-kind');
             if (kindEl) {
@@ -3097,13 +3150,15 @@ function patchLiveTaskDom(task: DispatchRecord): boolean {
   }
 
   // 2. In-place Streaming Reply update (only rewrite DOM when reply text or running status actually changed)
-  if (task.finalMessage) {
+  if (!task.finalMessage) {
+    if (replyHost.firstChild) replyHost.replaceChildren();
+  } else {
     const caret = task.status === 'running' ? '<span class="stream-caret"></span>' : '';
-    const replySig = `${task.dispatchId}|${task.status}|${task.finalMessage.length}|${task.finalMessage.slice(-80)}`;
     const contentEl = document.getElementById('live-reply-content');
     if (contentEl) {
-      if (contentEl.dataset.replySig !== replySig) {
-        contentEl.dataset.replySig = replySig;
+      // A replacement can have the same length and suffix as the previous text.
+      if (renderedReplies.get(contentEl) !== task.finalMessage) {
+        renderedReplies.set(contentEl, task.finalMessage);
         contentEl.innerHTML = renderSimpleMarkdown(task.finalMessage) + caret;
       }
     } else {
@@ -3112,8 +3167,9 @@ function patchLiveTaskDom(task: DispatchRecord): boolean {
           <strong style="font-size:11.5px;color:var(--ink-2)">${task.executor === 'opencode' ? 'OpenCode 回复' : 'Codex 回复'}</strong>
           <button type="button" class="btn sm subtle" data-copy-reply="1">复制</button>
         </div>
-        <div class="reply-content" id="live-reply-content" data-reply-sig="${esc(replySig)}">${renderSimpleMarkdown(task.finalMessage)}${caret}</div>
+        <div class="reply-content" id="live-reply-content">${renderSimpleMarkdown(task.finalMessage)}${caret}</div>
       </section>`;
+      renderedReplies.set(replyHost.querySelector('#live-reply-content')!, task.finalMessage);
     }
   }
 
@@ -3299,7 +3355,7 @@ function renderDiffTab(container: HTMLElement, cardsOnly = false): void {
     : '';
   const wtApply =
     task?.workspaceKind === 'worktree' && task.status !== 'running'
-      ? `<button type="button" class="btn sm ${armedWorktreeKey === `apply:${task.dispatchId}` ? 'green' : 'primary'}" data-wt-act="apply_and_cleanup" data-wt-id="${esc(task.dispatchId)}" data-wt-key="apply:${esc(task.dispatchId)}">${armedWorktreeKey === `apply:${task.dispatchId}` ? '确认应用回主目录？' : '应用回主目录'}</button>`
+      ? `<button type="button" class="btn sm primary" data-wt-act="preview" data-wt-id="${esc(task.dispatchId)}">预览合回</button>`
       : '';
 
   const toolbar = `<div class="card">
@@ -3537,7 +3593,7 @@ function disarmSessionActions(): void {
 function resetSessionView(): void {
   sessionViewEpoch++;
   disarmSessionActions();
-  showAllConversations = globalDeleteNative = previewLoading = false;
+  showAllConversations = globalDeleteNative = sessionDeleteNative = previewLoading = false;
   dispatchPreview = null;
   sessionFeedback = null;
   $('#modal-sessions-body').replaceChildren();
@@ -3545,22 +3601,31 @@ function resetSessionView(): void {
 
 async function loadDispatchPreview(): Promise<void> {
   const dialog = $<HTMLDialogElement>('#modal-sessions');
-  if (!state || !dialog.open || !showAllConversations) return;
+  if (!state || !dialog.open) return;
   const epoch = ++sessionViewEpoch;
+  const global = showAllConversations;
+  const cid = state.conversationId;
+  const cwd = state.activeCwd;
   disarmSessionActions();
   dispatchPreview = null;
+  if (!global && cid === '_global') {
+    renderSessionsModal();
+    return;
+  }
   previewLoading = true;
   renderSessionsModal();
   const res = await callTool<DispatchPreview>('list_dispatch_conversations', {
-    conversation_id: state.conversationId,
-    cwd: state.activeCwd,
+    scope: global ? 'all_dispatches' : 'current_chat',
+    conversation_id: cid,
+    cwd,
   });
-  if (epoch !== sessionViewEpoch || !dialog.open || !showAllConversations) return;
+  if (epoch !== sessionViewEpoch || !dialog.open || global !== showAllConversations) return;
   previewLoading = false;
-  if (res.ok && res.data?.fingerprint && Array.isArray(res.data.conversations)) {
+  if (res.ok && res.data?.fingerprint && Array.isArray(res.data.conversations) &&
+      (global || res.data.conversations.every(c => c.conversationId === cid))) {
     dispatchPreview = res.data;
   } else {
-    sessionFeedback = { text: res.error || '无法读取全部派单，请刷新列表。', tone: 'err' };
+    sessionFeedback = { text: res.error || '无法确认派单范围，请刷新列表。', tone: 'err' };
   }
   renderSessionsModal();
 }
@@ -3570,7 +3635,7 @@ function clearScopeKey(key: string): string {
   return JSON.stringify([
     state?.conversationId, state?.activeCwd, key, key === 'exec' ? activeExecutor() : 'all',
     global ? globalDeleteNative : sessionDeleteNative,
-    global ? dispatchPreview?.fingerprint : state?.tasks.map((t) => [t.dispatchId, t.status]),
+    dispatchPreview?.fingerprint,
   ]);
 }
 
@@ -3583,74 +3648,81 @@ function renderSessionsModal(): void {
   const convs = dispatchPreview?.conversations || [];
   const allSessions = convs.flatMap((c) => c.sessions);
   const exec = activeExecutor();
-  const groupedCx = groupedVisibleTasks('codex');
-  const groupedOc = groupedVisibleTasks('opencode');
-  const groupedAll = [...groupedCx, ...groupedOc,
-    ...state.tasks.filter((t) => !t.executor).map((task) => ({ task, turnCount: 1 })),
-  ].sort((a, b) => b.task.updatedMs - a.task.updatedMs);
+  const protectedSession = (t: typeof allSessions[number]) => t.busy || t.status === 'running';
+  const removable = allSessions.filter(t => !protectedSession(t));
+  const turns = (list: typeof allSessions) => list.reduce((total, t) => total + t.turnCount, 0);
+  const countByExecutor = (executor: Executor) => allSessions.filter(t => t.executor === executor).length;
+  const skips = allSessions.length - removable.length;
   const cwd = state.activeCwd;
-  const clearBtn = (key: string, label: string, disabled = false) => {
+  const clearBtn = (key: string, label: string) => {
     const armed = armedClearKey === key && armedClearScope === clearScopeKey(key);
-    return `<button type="button" class="btn sm ${armed ? 'danger-solid' : 'danger'}" data-clear-key="${key}" ${busy || disabled ? 'disabled' : ''}>${clearingSessions ? '清理中…' : armed ? '确认' + label + '？' : label}</button>`;
+    const targets = key === 'exec' ? removable.filter(t => t.executor === exec) : removable;
+    const disabled = busy || !dispatchPreview || !targets.length;
+    const executor = key === 'exec' ? (exec === 'codex' ? 'Codex ' : 'OpenCode ') : '';
+    const confirm = `确认删除 ${targets.length} 个${executor}会话（${turns(targets)} 轮）？`;
+    return `<button type="button" class="btn sm ${armed ? 'danger-solid' : 'danger'}" data-clear-key="${key}" data-clear-exec="${exec}" ${disabled ? 'disabled' : ''}>${clearingSessions ? '清理中…' : armed ? confirm : label}</button>`;
   };
   const tag = (executor: Executor | '') => executor === 'opencode'
     ? '<span class="badge green">OpenCode</span>'
     : executor === 'codex' ? '<span class="badge blue">Codex</span>' : '<span class="badge">待选</span>';
-  const localList = groupedAll.map(({task: t, turnCount}) => {
-    const running = t.status === 'running' || t.compactingState === 'running';
+  const localList = global ? '' : allSessions.map(t => {
+    const running = protectedSession(t);
     const deleting = deletingTaskIds.has(t.dispatchId);
     const armed = armedDeleteKey === t.dispatchId;
     return `<div class="sess-row">
       <div class="sess-row-info">
         <div class="sess-row-title" title="${esc(t.title)}">${esc(t.title)}</div>
         <div class="sess-row-meta">${tag(t.executor)}
-          ${turnCount > 1 ? `<span>${turnCount} 轮</span> ·` : ''}
-          <span>${esc(t.model ? t.model.split('/').pop() : '默认')}</span>
+          <span>${t.turnCount} 轮 · ${statusLabel(t.status).text}</span>
+          ${enableNative && t.nativeDeletable ? '<span>同步删除原生</span>' : ''}
         </div>
+        ${t.cwd !== cwd ? `<div class="sess-note sess-path" title="${esc(t.cwd)}">${esc(t.cwd)}</div>` : ''}
       </div>
-      <button type="button" class="btn sm ${armed ? 'danger' : 'subtle'}" data-delete-task="${esc(t.dispatchId)}" ${running || busy ? 'disabled' : ''}>${running ? '运行中' : deleting ? '删除中…' : armed ? '确认删除？' : '删除'}</button>
+      <button type="button" class="btn sm ${armed ? 'danger' : 'subtle'}" data-delete-task="${esc(t.dispatchId)}" ${running || busy ? 'disabled' : ''}>${running ? '保留' : deleting ? '删除中…' : armed ? `确认删除 ${t.turnCount} 轮？` : '删除'}</button>
     </div>`;
   }).join('');
   const expanded = new Set(Array.from(body.querySelectorAll<HTMLDetailsElement>('details[open]'), d => d.dataset.cid));
   const scroll = body.querySelector('.sess-list')?.scrollTop || 0;
-  const globalList = convs.map((c) => `<details class="sess-conversation" data-cid="${esc(c.conversationId)}" ${expanded.has(c.conversationId) ? 'open' : ''}>
+  const globalList = !global ? '' : convs.map((c) => `<details class="sess-conversation" data-cid="${esc(c.conversationId)}" ${expanded.has(c.conversationId) ? 'open' : ''}>
     <summary title="${esc(c.conversationId)}">${esc(c.title)}<small>${c.sessions.length} 个会话${c.conversationId === state?.conversationId ? ' · 当前对话' : ''}</small></summary>
     ${c.sessions.map((t) => `<div class="sess-row"><div class="sess-row-info">
       <div class="sess-row-title" title="${esc(t.title)}">${esc(t.title)}</div>
-      <div class="sess-row-meta">${tag(t.executor)}<span>${t.turnCount} 轮 · ${statusLabel(t.status).text}</span></div>
+      <div class="sess-row-meta">${tag(t.executor)}<span>${t.turnCount} 轮 · ${statusLabel(t.status).text}</span>
+        ${protectedSession(t) ? '<span>保留</span>' : enableNative && t.nativeDeletable ? '<span>同步删除原生</span>' : ''}
+      </div>
       <div class="sess-note sess-path" title="${esc(t.cwd)}">${esc(t.cwd)}</div>
     </div></div>`).join('')}
   </details>`).join('');
-  const counts = global
-    ? [convs.length + ' 个对话 · ' + allSessions.length + ' 个会话', ...(['codex', 'opencode'] as const).map(e => allSessions.filter(t => t.executor === e).length)]
-    : ['当前会话 ' + groupedAll.length, groupedCx.length, groupedOc.length];
+  const counts = `${global ? convs.length + ' 个对话 · ' : ''}${allSessions.length} 个会话 · ${turns(allSessions)} 轮`;
+  const nativeCount = removable.filter(t => t.nativeDeletable).length;
+  const notice = !removable.length ? '当前会话仍在执行、压缩或受关联任务保护。'
+    : `可清理 ${removable.length} 个会话及附件副本${enableNative ? `，其中 ${nativeCount} 个可同步删除原生数据` : '，保留原生会话'}。${skips ? `跳过 ${skips} 个正在执行、压缩或关联的会话。` : ''}删除后无法撤销。`;
   const localScope = `<div class="sess-bound-banner"><strong title="${esc(state.conversationTitle)}">${esc(state.conversationTitle || '当前反重力对话')}</strong>
     <code title="${esc(cwd)}">${esc(cwd.split('/').filter(Boolean).pop() || '当前目录')}</code></div>`;
-  const empty = global
-    ? previewLoading ? '正在读取全部派单…' : dispatchPreview ? '暂无派单记录' : '请刷新列表后再清理'
-    : '当前对话与目录下暂无插件会话';
+  const empty = !global && state.conversationId === '_global' ? '尚未绑定当前对话。'
+    : previewLoading ? '正在核对派单范围…' : dispatchPreview ? '暂无派单记录' : '请刷新列表后再清理';
   body.innerHTML = `
     <label class="sess-check sess-scope">
       <input type="checkbox" id="chk-all-conversations" ${global ? 'checked' : ''} ${busy ? 'disabled' : ''} />
       <span><strong>查看所有派单对话</strong>
-      <small>${global ? '跨目录显示插件派单，点击对话可展开。' : '默认只显示当前反重力对话和目录的派单。'}</small></span>
+      <small>${global ? '跨目录显示全部派单，点击对话可展开。' : '仅显示当前对话和目录的派单。'}</small></span>
     </label>
     ${global ? '' : localScope}
     <div class="sess-stats">
-      <span class="badge blue">${counts[0]}</span><span class="badge">Codex ${counts[1]}</span>
-      <span class="badge green">OpenCode ${counts[2]}</span>
+      <span class="badge blue">${counts}</span><span class="badge">Codex ${countByExecutor('codex')}</span>
+      <span class="badge green">OpenCode ${countByExecutor('opencode')}</span>
     </div>
     <label class="sess-check">
       <input type="checkbox" id="chk-delete-native" ${enableNative ? 'checked' : ''} ${busy ? 'disabled' : ''} />
       <span><strong>同步删除插件创建的原生会话</strong>
-      <small>仅限插件创建的 Codex 和 OpenCode 会话。保留反重力聊天、Worktree 文件和运行中的任务。</small></span>
+      <small>仅限本插件创建且未被保留记录引用的会话。反重力聊天和 Worktree 文件仍会保留。</small></span>
     </label>
-    ${global && dispatchPreview && allSessions.length ? `<div class="sess-note warn">清理范围覆盖全部 ${convs.length} 个对话中的派单记录及附件副本${enableNative ? '，含对应原生会话' : ''}。删除后无法撤销。</div>` : ''}
+    ${dispatchPreview && allSessions.length ? `<div class="sess-note ${removable.length ? 'warn' : ''}">${notice}</div>` : ''}
     <div class="sess-actions">
       ${global
-        ? clearBtn('all_dispatches', '清除所有派单对话', !dispatchPreview || !allSessions.length)
-        : clearBtn('exec', '清空当前 ' + (exec === 'codex' ? 'Codex' : 'OpenCode') + ' 会话', !groupedAll.some(({ task }) => task.executor === exec)) +
-          clearBtn('all', '清空当前全部会话', !groupedAll.length)}
+        ? clearBtn('all_dispatches', '清除所有派单对话')
+        : clearBtn('exec', '清空当前 ' + (exec === 'codex' ? 'Codex' : 'OpenCode') + ' 会话') +
+          clearBtn('all', '清空当前全部会话')}
     </div>
     ${sessionFeedback ? `<div role="status" class="sess-feedback ${sessionFeedback.tone}">${esc(sessionFeedback.text)}</div>` : ''}
     <div class="sess-list">${(global ? globalList : localList) || `<div class="sess-note">${empty}</div>`}</div>`;
@@ -3704,8 +3776,8 @@ function renderAll(allowInPlace = false): void {
   syncStreamLoop();
 }
 
-function switchPanelScope(cid: string, cwd: string): void {
-  if (cid === pinnedConversationId && cwd === pinnedCwd) return;
+function switchPanelScope(cid: string, cwd: string, suspend = false): void {
+  if (!suspend && cid === pinnedConversationId && cwd === pinnedCwd) return;
   const input = $<HTMLTextAreaElement>('#composer-input');
   if (state) {
     persistDebouncedEffort();
@@ -3717,6 +3789,10 @@ function switchPanelScope(cid: string, cwd: string): void {
     }
   }
   scopeEpoch++;
+  if (pollTimer) clearTimeout(pollTimer);
+  pollTimer = null;
+  historyLimit = HISTORY_PAGE_SIZE;
+  historyLoading = false;
   pinnedConversationId = cid;
   pinnedCwd = cwd;
   state = null;
@@ -3728,8 +3804,10 @@ function switchPanelScope(cid: string, cwd: string): void {
   stagedReverts.clear();
   searchQuery = diffFilter = ocCommandArgs = '';
   renderedTaskId = renderedTaskStatus = renderedQuestionSig = renderedHeroSig = '';
-  armedRevertKey = armedWorktreeKey = '';
+  armedRevertKey = '';
+  closeWorktreeDialog();
   sessionHistoryCache.clear();
+  lastTurnJumpHtml = '';
   questionErrors.clear();
   streamVersionsByTask.clear();
   stopStreamLoop();
@@ -3740,6 +3818,7 @@ function switchPanelScope(cid: string, cwd: string): void {
   $<HTMLDialogElement>('#modal-sessions').close();
   $<HTMLDialogElement>('#modal-quota').close();
   $<HTMLDialogElement>('#modal-resources').close();
+  $<HTMLDialogElement>('#modal-updates').close();
   $('#composer-upload').textContent = '';
   resetSessionView();
   input.value = '';
@@ -3764,12 +3843,13 @@ function switchPanelScope(cid: string, cwd: string): void {
 }
 
 function applySnapshot(incoming: SupervisorSnapshot, applyFocus = false): void {
-  if (!incoming?.conversationId) return;
+  if (awaitingExplicitBinding || !incoming?.conversationId) return;
   const cid = incoming.conversationId;
-  // Host input establishes the scope before any result arrives. A previous result
-  // must never move an already bound panel, even if both chats share a folder.
-  if (pinnedConversationId && cid !== pinnedConversationId && (hostBound || !applyFocus)) return;
-  if (applyFocus && hostBound && pinnedCwd && incoming.activeCwd !== pinnedCwd) return;
+  // A result can populate a previously unbound panel, never move it to another
+  // chat. Only a host context change or an explicitly scoped input may do that.
+  const bound = pinnedConversationId && (pinnedConversationId !== '_global' || hostContextId === '_global');
+  if (bound && cid !== pinnedConversationId) return;
+  if (applyFocus && bound && pinnedCwd && incoming.activeCwd !== pinnedCwd) return;
   if (cid !== pinnedConversationId || (state && incoming.activeCwd !== state.activeCwd)) {
     switchPanelScope(cid, incoming.activeCwd);
   }
@@ -3861,7 +3941,6 @@ function applySnapshot(incoming: SupervisorSnapshot, applyFocus = false): void {
     }
   }
   renderAll(true);
-  if (!showAllConversations && $<HTMLDialogElement>('#modal-sessions').open) renderSessionsModal();
   if ($<HTMLDialogElement>('#modal-quota')?.open) {
     $('#modal-quota-body').innerHTML = renderQuotaDetailsHtml(
       state.codexQuota,
@@ -3966,7 +4045,7 @@ async function tickStream(): Promise<void> {
 
 function scheduleNextPoll(): void {
   if (pollTimer) clearTimeout(pollTimer);
-  if (panelClosed || document.hidden) return;
+  if (panelClosed || document.hidden || awaitingExplicitBinding) return;
   const tasks = state?.tasks || [];
   const hasCompacting = tasks.some((t) => t.compactingState === 'running' || t.compactingState === 'queued');
   const hasActive = tasks.some((t) => t.status === 'running' || t.status === 'pending');
@@ -3979,6 +4058,7 @@ let pollQueueWaiters: Array<(res: { ok: boolean; error?: string }) => void> = []
 
 async function pollNow(forceCapabilities = false): Promise<{ ok: boolean; error?: string }> {
   if (panelClosed) return { ok: false, error: '面板已关闭' };
+  if (awaitingExplicitBinding) return { ok: false, error: '尚未确认当前对话。' };
   if (pollInFlight) {
     pollQueued = true;
     if (forceCapabilities) pollQueuedForce = true;
@@ -3992,18 +4072,22 @@ async function pollNow(forceCapabilities = false): Promise<{ ok: boolean; error?
   const savedVersion = savedSettingsVersion;
   const reqCid = pinnedConversationId || '';
   const reqCwd = pinnedCwd || '';
+  const reqQuery = searchQuery;
+  const reqLimit = historyLimit;
   let result: { ok: boolean; error?: string } = { ok: true };
   try {
     const res = await callTool<SupervisorSnapshot>('poll_state', {
       conversation_id: reqCid,
       history_scope: 'current',
-      query: searchQuery,
+      query: reqQuery,
+      history_limit: reqLimit,
       cwd: reqCwd,
       focus_dispatch_id: getSelectedId(),
+      focus_revision: state?.tasks.find(t => t.dispatchId === getSelectedId() && !t.summaryOnly)?.revision || undefined,
       last_fingerprint: forceCapabilities ? '' : state?.fingerprint || '',
       refresh_capabilities: forceCapabilities,
     });
-    const staleContext = epoch !== scopeEpoch ||
+    const staleContext = epoch !== scopeEpoch || reqQuery !== searchQuery || reqLimit !== historyLimit ||
       (reqCid && (pinnedConversationId || '') !== reqCid) ||
       (reqCwd && (pinnedCwd || '') !== reqCwd) ||
       (!reqCid && Boolean(pinnedConversationId) && Boolean(res.data?.conversationId) && res.data!.conversationId !== pinnedConversationId);
@@ -4151,8 +4235,21 @@ function wireEffortSlider(): void {
 }
 
 // ── Wire All UI Controls ─────────────────────────────────────────────────────
-function wireEvents(): void {
+function wireEvents() {
   wireEffortSlider();
+  const updates = wireUpdates(
+    args => callTool<UpdateSnapshot>('manage_updates', args),
+    app,
+    () => {
+      closePopover();
+      closeTurnJump();
+      closeTaskPicker();
+    },
+    () => {
+      if (state) state.fingerprint = '';
+      void pollNow(false);
+    },
+  );
   wireResourceMonitor(
     (action, mode) => callTool<ResourceSnapshot>('resource_monitor', { action, mode }),
     () => {
@@ -4213,41 +4310,25 @@ function wireEvents(): void {
 
   // Only the explicitly expanded cleanup dialog can load cross-conversation data.
   const sessionsDialog = $<HTMLDialogElement>('#modal-sessions');
-  $('#btn-sessions').addEventListener('click', async () => {
+  $('#btn-sessions').addEventListener('click', () => {
     if (!state || sessionsDialog.open) return;
     closePopover();
     closeTurnJump();
     closeTaskPicker();
     resetSessionView();
-    const epoch = sessionViewEpoch;
-    if (searchQuery) {
-      searchQuery = '';
-      $<HTMLInputElement>('#side-search').value = '';
-      state.fingerprint = '';
-      await pollNow(false);
-    }
-    if (!state || epoch !== sessionViewEpoch) return;
-    renderSessionsModal();
     sessionsDialog.showModal();
+    // Ignore history search and paging here. This is the server's exact deletion scope.
+    void loadDispatchPreview();
   });
   sessionsDialog.addEventListener('close', () => {
     if (!sessionsDialog.open) resetSessionView();
   });
   $('#modal-sessions-close').addEventListener('click', () => sessionsDialog.close());
   $('#modal-sessions-ok').addEventListener('click', () => sessionsDialog.close());
-  $('#modal-sessions-refresh').addEventListener('click', async () => {
+  $('#modal-sessions-refresh').addEventListener('click', () => {
     if (clearingSessions) return;
     sessionFeedback = null;
-    if (showAllConversations) return loadDispatchPreview();
-    disarmSessionActions();
-    const epoch = sessionViewEpoch;
-    if (state) state.fingerprint = '';
-    const r = await pollNow(false);
-    if (epoch !== sessionViewEpoch || !sessionsDialog.open) return;
-    sessionFeedback = r.ok
-      ? { text: '会话列表已刷新', tone: 'ok' }
-      : { text: `刷新失败：${r.error || '请稍后重试'}`, tone: 'err' };
-    renderSessionsModal();
+    void loadDispatchPreview();
   });
 
   // Explicit Refresh
@@ -4342,6 +4423,8 @@ function wireEvents(): void {
   let searchTimer: number | null = null;
   $('#side-search').addEventListener('input', (ev) => {
     searchQuery = (ev.target as HTMLInputElement).value;
+    historyLimit = HISTORY_PAGE_SIZE;
+    historyLoading = false;
     if (searchTimer) clearTimeout(searchTimer);
     searchTimer = window.setTimeout(() => void pollNow(false), 180);
   });
@@ -4422,6 +4505,11 @@ function wireEvents(): void {
       const btn = document.getElementById('btn-task-picker');
       if (menu) menu.hidden = true;
       if (btn) btn.setAttribute('aria-expanded', 'false');
+    }
+
+    if (target.closest('[data-load-history]')) {
+      await loadMoreHistory();
+      return;
     }
 
     // Custom dark session dropdown toggle & pick
@@ -4661,6 +4749,7 @@ function wireEvents(): void {
     if (cancelBtn?.dataset.cancelTask) {
       const stopId = cancelBtn.dataset.cancelTask;
       if (stoppingTaskIds.has(stopId)) return;
+      const epoch = scopeEpoch;
       stoppingTaskIds.add(stopId);
       cancelBtn.disabled = true;
       cancelBtn.textContent = '停止中…';
@@ -4670,6 +4759,7 @@ function wireEvents(): void {
         conversation_id: pinnedConversationId || state?.conversationId || '',
         cwd: pinnedCwd || state?.activeCwd || '',
       });
+      if (epoch !== scopeEpoch) return;
       if (res.ok) {
         clearActionError();
         const confirmed = Boolean(res.data?.status && res.data.status !== 'running');
@@ -4693,7 +4783,10 @@ function wireEvents(): void {
     if (delBtn?.dataset.deleteTask) {
       const targetId = delBtn.dataset.deleteTask;
       if (!state || showAllConversations || deletingTaskIds.has(targetId) || clearingSessions) return;
+      const inDialog = sessionsDialog.open && sessionsDialog.contains(delBtn);
+      if (sessionsDialog.open && (!inDialog || !dispatchPreview)) return;
       const epoch = scopeEpoch;
+      const viewEpoch = sessionViewEpoch;
       // Require two-step confirmation for single-task deletion just like bulk clear & worktree actions.
       if (armedDeleteKey !== targetId) {
         disarmSessionActions();
@@ -4722,11 +4815,17 @@ function wireEvents(): void {
         const res = await callTool<{ ok?: boolean; message?: string }>('delete_task', {
           dispatch_id: targetId,
           cleanup_worktree: false,
-          delete_native: sessionDeleteNative,
+          delete_native: inDialog && sessionDeleteNative,
+          preview_fingerprint: inDialog ? dispatchPreview?.fingerprint : undefined,
           conversation_id: pinnedConversationId || state?.conversationId || '',
           cwd: pinnedCwd || state?.activeCwd || '',
         });
         if (scopeEpoch !== epoch) return;
+        if (viewEpoch !== sessionViewEpoch) {
+          state.fingerprint = '';
+          void pollNow(false);
+          return;
+        }
         const succeeded = Boolean(res.ok && res.data?.ok !== false);
         if (succeeded) {
           if (state) {
@@ -4741,16 +4840,17 @@ function wireEvents(): void {
           }
           if (selectedByExecutor.codex === targetId) selectedByExecutor.codex = '';
           if (selectedByExecutor.opencode === targetId) selectedByExecutor.opencode = '';
-          const msg = res.data?.message || '已彻底删除';
+          const msg = res.data?.message || '已删除会话记录';
           sessionFeedback = { text: msg, tone: 'ok' };
           clearActionError();
           renderAll(false);
-          if ($<HTMLDialogElement>('#modal-sessions').open) renderSessionsModal();
-          await pollNow(false);
+          if (inDialog) await loadDispatchPreview();
+          if (epoch === scopeEpoch) await pollNow(false);
         } else {
           const errMsg = res.data?.message || res.error || '删除失败（请先在插件管理中重载 Agent监管器 MCP 服务）';
           sessionFeedback = { text: errMsg, tone: 'err' };
-          if (!$<HTMLDialogElement>('#modal-sessions').open) showActionError(errMsg);
+          if (inDialog) dispatchPreview = null;
+          else showActionError(errMsg);
         }
       } finally {
         deletingTaskIds.delete(targetId);
@@ -4765,8 +4865,13 @@ function wireEvents(): void {
       if (!state || !sessionsDialog.open || clearingSessions || deletingTaskIds.size) return;
       const key = clearBtnEl.dataset.clearKey;
       const global = key === 'all_dispatches';
+      if (key === 'exec' && clearBtnEl.dataset.clearExec !== activeExecutor()) {
+        disarmSessionActions();
+        renderSessionsModal();
+        return;
+      }
       if (!global && state.conversationId === '_global') return;
-      if (global !== showAllConversations || (global && !dispatchPreview)) return;
+      if (global !== showAllConversations || !dispatchPreview) return;
       const scopeKey = clearScopeKey(key);
       if (armedClearKey !== key || armedClearScope !== scopeKey) {
         disarmSessionActions();
@@ -4789,23 +4894,21 @@ function wireEvents(): void {
         cleanup_worktrees: false,
         conversation_id: state.conversationId,
         cwd: state.activeCwd,
-        preview_fingerprint: global ? dispatchPreview!.fingerprint : undefined,
+        preview_fingerprint: dispatchPreview.fingerprint,
       };
       clearingSessions = true;
       sessionFeedback = { text: '正在清理派单记录…', tone: 'info' };
       renderSessionsModal();
       try {
-        const res = await callTool<{ message?: string }>('clear_sessions', args);
+        const res = await callTool<{ message?: string; failed?: string[] }>('clear_sessions', args);
         if (state) state.fingerprint = '';
         void pollNow(false);
         if (epoch !== sessionViewEpoch || !sessionsDialog.open) return;
         sessionFeedback = res.ok
-          ? { text: res.data?.message || '清理完成', tone: 'ok' }
+          ? { text: res.data?.message || '清理完成', tone: res.data?.failed?.length ? 'err' : 'ok' }
           : { text: res.error || '清理失败，请刷新后重试。', tone: 'err' };
-        if (global) {
-          dispatchPreview = null;
-          if (res.ok) await loadDispatchPreview();
-        }
+        dispatchPreview = null;
+        if (res.ok) await loadDispatchPreview();
       } finally {
         clearingSessions = false;
         if (sessionsDialog.open) renderSessionsModal();
@@ -4815,6 +4918,7 @@ function wireEvents(): void {
 
     const cmpBtn = target.closest<HTMLButtonElement>('[data-compact]');
     if (cmpBtn?.dataset.compact) {
+      const epoch = scopeEpoch;
       const compactDid = cmpBtn.dataset.compact;
       const compactAction = cmpBtn.dataset.caction || 'start';
       const compactTask = state?.tasks.find((t) => t.dispatchId === compactDid);
@@ -4834,8 +4938,11 @@ function wireEvents(): void {
           conversation_id: pinnedConversationId || state?.conversationId || '',
           cwd: pinnedCwd || state?.activeCwd || '',
         });
+        if (epoch !== scopeEpoch) return;
         if (res.ok) clearActionError();
-        else showActionError(`压缩上下文失败：${res.error || '未知错误'}`);
+        else if (res.error?.includes('MCP 请求') && res.error.includes('超时')) {
+          showActionError('暂未收到压缩确认，正在核对会话状态，请勿重复提交。', 3000);
+        } else showActionError(`压缩上下文失败：${res.error || '未知错误'}`);
         if (state) state.fingerprint = '';
         await pollNow(false);
       } finally {
@@ -4845,6 +4952,8 @@ function wireEvents(): void {
     }
     const forkBtn = target.closest<HTMLButtonElement>('[data-fork]');
     if (forkBtn?.dataset.fork) {
+      const epoch = scopeEpoch;
+      const exec = activeExecutor();
       forkBtn.disabled = true;
       try {
         const res = await callTool<{ newDispatchId?: string }>('fork_session', {
@@ -4852,9 +4961,10 @@ function wireEvents(): void {
           conversation_id: pinnedConversationId || state?.conversationId || '',
           cwd: pinnedCwd || state?.activeCwd || '',
         });
+        if (epoch !== scopeEpoch) return;
         if (res.ok) {
           clearActionError();
-          if (res.data?.newDispatchId) setSelectedId(res.data.newDispatchId);
+          if (res.data?.newDispatchId) setSelectedId(res.data.newDispatchId, exec);
           if (state) state.fingerprint = '';
           await pollNow(false);
         } else {
@@ -4894,41 +5004,24 @@ function wireEvents(): void {
 
 
 
-    // Worktree one-click apply / discard with safe 2-step confirmation
     const wtBtn = target.closest<HTMLButtonElement>('[data-wt-act]');
     if (wtBtn?.dataset.wtAct && wtBtn.dataset.wtId) {
-      const key = wtBtn.dataset.wtKey || '';
-      if (armedWorktreeKey !== key) {
-        armedWorktreeKey = key;
-        if (armedWorktreeTimer) clearTimeout(armedWorktreeTimer);
-        armedWorktreeTimer = window.setTimeout(() => {
-          armedWorktreeKey = '';
-          renderAll(false);
-        }, 4000);
-        renderAll(false);
-        return;
-      }
-      armedWorktreeKey = '';
-      if (armedWorktreeTimer) clearTimeout(armedWorktreeTimer);
-      wtBtn.disabled = true;
+      const task = getSelectedTask();
+      if (!state || task?.workspaceKind !== 'worktree' || wtBtn.dataset.wtId !== task.dispatchId) return;
       const epoch = scopeEpoch;
-      try {
-        const res = await callTool<{ ok?: boolean; message?: string }>('apply_worktree', {
-          dispatch_id: wtBtn.dataset.wtId,
-          action: wtBtn.dataset.wtAct,
-          conversation_id: pinnedConversationId || state?.conversationId || '',
-          cwd: pinnedCwd || state?.activeCwd || '',
+      const binding = { dispatch_id: task.dispatchId, conversation_id: state.conversationId, cwd: state.activeCwd };
+      await reviewWorktree(wtBtn.dataset.wtAct === 'preview_discard', task.workdir,
+        (action, fingerprint) => callTool('apply_worktree', {
+          ...binding, action, preview_fingerprint: fingerprint,
+        }),
+        () => epoch === scopeEpoch && getSelectedTask()?.dispatchId === task.dispatchId,
+        () => {
+          if (epoch !== scopeEpoch || !state) return;
+          workspaceDiff = null;
+          diffRequestVersion++;
+          state.fingerprint = '';
+          void pollNow(false);
         });
-        if (scopeEpoch !== epoch) return;
-        const succeeded = Boolean(res.ok && res.data?.ok !== false);
-        if (succeeded) clearActionError();
-        else showActionError(res.data?.message || res.error || 'Worktree 操作失败');
-        if (state) state.fingerprint = '';
-        await pollNow(false);
-        renderAll(false);
-      } finally {
-        wtBtn.disabled = false;
-      }
       return;
     }
 
@@ -5130,8 +5223,7 @@ function wireEvents(): void {
     if (t.id === 'chk-all-conversations') {
       resetSessionView();
       showAllConversations = (t as HTMLInputElement).checked;
-      if (showAllConversations) void loadDispatchPreview();
-      else renderSessionsModal();
+      void loadDispatchPreview();
     } else if (t.id === 'chk-delete-native') {
       disarmSessionActions();
       if (showAllConversations) globalDeleteNative = (t as HTMLInputElement).checked;
@@ -5217,6 +5309,7 @@ function wireEvents(): void {
     const stopBtn = $<HTMLButtonElement>('#composer-stop');
     const stopId = stopBtn.dataset.stopId;
     if (!stopId || stoppingTaskIds.has(stopId)) return;
+    const epoch = scopeEpoch;
     stoppingTaskIds.add(stopId);
     syncComposerActionButtons();
     renderAll(false);
@@ -5226,6 +5319,7 @@ function wireEvents(): void {
         conversation_id: pinnedConversationId || state?.conversationId || '',
         cwd: pinnedCwd || state?.activeCwd || '',
       });
+      if (epoch !== scopeEpoch) return;
       if (res.ok) {
         clearActionError();
         const confirmed = Boolean(res.data?.status && res.data.status !== 'running');
@@ -5244,6 +5338,7 @@ function wireEvents(): void {
         renderAll(false);
       }
     } catch (err) {
+      if (epoch !== scopeEpoch) return;
       stoppingTaskIds.delete(stopId);
       showActionError(`停止任务失败：${err instanceof Error ? err.message : String(err)}`);
       renderAll(false);
@@ -5436,6 +5531,8 @@ function wireEvents(): void {
   }, 1000);
 
   app.onteardown = () => {
+    updates.dispose();
+    closeWorktreeDialog();
     panelClosed = true;
     scopeEpoch++;
     stopStreamLoop();
@@ -5445,12 +5542,13 @@ function wireEvents(): void {
     clearComposerAttachments();
     drafts.clear();
   };
+  return updates;
 }
 
 // ── Boot MCP App ─────────────────────────────────────────────────────────────
 async function boot(): Promise<void> {
   applyTheme('dark');
-  wireEvents();
+  const updates = wireEvents();
   $('#pane-inner').innerHTML = `<div class="empty-state" style="padding:36px 16px"><p>正在加载会话与模型配置…</p></div>`;
 
   let sawToolInput = false;
@@ -5463,24 +5561,35 @@ async function boot(): Promise<void> {
     }, delayMs);
   };
   function bindHost(cid: string, cwd: string): void {
-    hostBound = true;
-    switchPanelScope(cid, cwd);
+    awaitingExplicitBinding = false;
+    switchPanelScope(cid, cwd || (cid === pinnedConversationId ? pinnedCwd : ''));
     if (!state) scheduleInitialFallbackPoll(300);
   }
   app.ontoolinput = (ev) => {
     sawToolInput = true;
     const args = ev.arguments as { conversation_id?: string; cwd?: string } | undefined;
-    if (args?.conversation_id) {
-      bindHost(args.conversation_id, args.cwd || '');
+    const cid = typeof args?.conversation_id === 'string' ? args.conversation_id.trim() : '';
+    const cwd = typeof args?.cwd === 'string' ? args.cwd.trim() : '';
+    if (cid) {
+      if (hostContextId === '_global') hostContextId = '';
+      if (hostContextId && cid !== hostContextId) return;
+      bindHost(cid, cwd);
+    } else if (awaitingExplicitBinding || (!hostContextId && pinnedConversationId && pinnedConversationId !== '_global')) {
+      // A reused iframe cannot distinguish the new post-Hook result from a late
+      // result for its old chat. Do not poll the previous ID while unbound.
+      awaitingExplicitBinding = true;
+      switchPanelScope('', cwd, true);
+      $('#conv-bind-label').textContent = '等待绑定对话';
+      $('#pane-inner').innerHTML = '<div class="empty-state">尚未确认当前反重力对话，已暂停发送。请在目标对话中重新打开监管器。</div>';
     } else {
-      // Do not keep a previous chat on screen while waiting for the host's
-      // post-Hook result when tool-input didn't include the injected scope.
-      hostBound = false;
-      switchPanelScope('', args?.cwd || '');
+      // The first post-Hook result can initialize a fresh panel. If the host
+      // supplied its own chat ID, only that chat's results are accepted.
+      switchPanelScope(pinnedConversationId, pinnedCwd || cwd, true);
       scheduleInitialFallbackPoll(300);
     }
   };
   app.ontoolresult = (result) => {
+    if (awaitingExplicitBinding) return;
     const r = result as unknown as {
       isError?: boolean;
       structuredContent?: SupervisorSnapshot;
@@ -5488,8 +5597,11 @@ async function boot(): Promise<void> {
     };
     const sc = r?.structuredContent;
     if (r?.isError) {
-      const msg = r.content?.find((c) => typeof c.text === 'string' && c.text.trim())?.text?.trim() || '打开 Agent监管器 失败';
-      showActionError(msg);
+      if (sc?.conversationId && sc.conversationId !== pinnedConversationId) return;
+      if (sc?.activeCwd && pinnedCwd && sc.activeCwd !== pinnedCwd) return;
+      const scoped = sc?.conversationId && sc.conversationId === pinnedConversationId && sc.activeCwd === pinnedCwd;
+      const msg = scoped && r.content?.find(c => c.text?.trim())?.text?.trim();
+      showActionError(msg || '打开监管器失败，请在目标对话中重试。');
       return;
     }
     if (sc && 'executors' in sc) applySnapshot(sc, true);
@@ -5498,17 +5610,22 @@ async function boot(): Promise<void> {
   function syncHostContext(context: Record<string, unknown>): void {
     applyTheme('dark');
     const cid = context.conversationId ?? context.conversation_id;
-    if (typeof cid === 'string' && cid) {
-      const cwd = typeof context.cwd === 'string' ? context.cwd : '';
-      if (cid !== pinnedConversationId || (cwd && cwd !== pinnedCwd)) bindHost(cid, cwd);
+    const cwd = typeof context.cwd === 'string' ? context.cwd.trim() : '';
+    // Context notifications are partial. An explicitly cleared ID means
+    // unbound, whereas changing just the theme or viewport preserves binding.
+    if ('conversationId' in context || 'conversation_id' in context) {
+      hostContextId = typeof cid === 'string' && cid.trim() ? cid.trim() : '_global';
+      bindHost(hostContextId, cwd);
+    } else if (cwd && hostContextId && cwd !== pinnedCwd) {
+      bindHost(hostContextId, cwd);
     }
   }
   app.onhostcontextchanged = syncHostContext;
 
   try {
     await app.connect();
-    if (!hostBound) syncHostContext(app.getHostContext());
-    void ensureUiToken();
+    syncHostContext(app.getHostContext());
+    void ensureUiToken().then(token => { if (token) void updates.start(); });
     if (!state) {
       scheduleInitialFallbackPoll(sawToolInput ? 300 : 25);
     }

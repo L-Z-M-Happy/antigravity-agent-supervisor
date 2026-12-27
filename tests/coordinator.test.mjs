@@ -232,6 +232,12 @@ test('slash commands get a tracked turn; only latest, confirmed messages may be 
   assert.ok((await revert(id, 'revert_commit', staged.messageId)).ok);
 });
 
+function reviewedAction(c, id, scope, action) {
+  const preview = c.applyWorktreeChanges(id, action === 'apply' ? 'preview' : 'preview_discard', scope);
+  if (!preview.fingerprint) return { ok: false, message: preview.warning || preview.message };
+  return c.applyWorktreeChanges(id, action, scope, preview.fingerprint);
+}
+
 test('legacy history deletion retains worktrees; explicit cleanup detaches every related turn', async t => {
   const { save, scope, c, store, submit, done, follow, write, read } = fixture(t);
   save({ workspaceMode: 'worktree' });
@@ -240,7 +246,8 @@ test('legacy history deletion retains worktrees; explicit cleanup detaches every
     write('only-copy', 'keep', task.workdir);
     done(id);
     if (id === 'single') await c.deleteTask(id, true, false, scope);
-    else await c.clearSessions({ ...scope, cleanupWorktrees: true, deleteNative: false });
+    else await c.clearSessions({ ...scope, cleanupWorktrees: true, deleteNative: false,
+      previewFingerprint: c.listDispatchConversations(scope, 'current_chat').fingerprint });
     assert.equal(read('only-copy', task.workdir), 'keep');
   }
   const parent = await submit('parent');
@@ -248,8 +255,11 @@ test('legacy history deletion retains worktrees; explicit cleanup detaches every
   await follow('parent', 'child');
   write('committed', 'new', parent.workdir);
   done('child');
-  assert.ok(c.applyWorktreeChanges('child', 'apply_and_cleanup', scope).ok);
+  assert.equal(c.applyWorktreeChanges('child', 'apply_and_cleanup', scope).ok, false);
+  assert.ok(reviewedAction(c, 'child', scope, 'apply').ok);
   assert.equal(read('committed'), 'new');
+  assert.equal(read('committed', parent.workdir), 'new');
+  assert.ok(reviewedAction(c, 'child', scope, 'discard').ok);
   for (const id of ['parent', 'child']) assert.equal(store.getDispatch(id).workdir, scope.cwd);
 });
 
@@ -260,7 +270,7 @@ test('a subdirectory worktree cannot apply unrelated changes to the rest of a re
   write('main.txt', 'unrelated', path.dirname(job.workdir));
   write('file.txt', 'wanted', job.workdir);
   done('pkg');
-  assert.equal(c.applyWorktreeChanges('pkg', 'apply_and_cleanup', scope).ok, false);
+  assert.equal(c.applyWorktreeChanges('pkg', 'preview', scope).ok, false);
   assert.equal(read('main.txt', cwd), 'base\n');
   assert.equal(read('file.txt', job.workdir), 'wanted');
 });
@@ -336,7 +346,7 @@ test('an untracked conflict prevents tracked changes, retry can merge text and b
   write('logo.bin', bytes, job.workdir);
   done('patch');
   write('name with space.txt', 'unrelated');
-  const merge = () => c.applyWorktreeChanges('patch', 'apply_and_cleanup', scope);
+  const merge = () => reviewedAction(c, 'patch', scope, 'apply');
   assert.equal(merge().ok, false);
   assert.equal(read('main.txt'), 'base\n');
   assert.equal(read('name with space.txt'), 'unrelated');
@@ -347,6 +357,8 @@ test('an untracked conflict prevents tracked changes, retry can merge text and b
   assert.equal(read('main.txt'), 'from executor\n');
   assert.deepEqual(fs.readFileSync(path.join(cwd, 'logo.bin')), bytes);
   assert.equal(read('name with space.txt'), 'new');
+  assert.equal(fs.existsSync(job.workdir), true);
+  assert.ok(reviewedAction(c, 'patch', scope, 'discard').ok);
   assert.equal(fs.existsSync(job.workdir), false);
 });
 
@@ -413,4 +425,110 @@ test('shutdown drains delayed persistence, expires questions and releases privat
   cb.onTextDelta('late');
   assert.equal(c.liveTasks.size,0);
   assert.throws(()=>c.codex.processes.spawn(process.execPath,['--version'],{},'version'),/关闭/);
+});
+
+test('stream deltas preserve replacements, order and evictions and independent chats do not invalidate snapshots',async t=>{
+  const {c,store,scope,turns,submit,done}=fixture(t);
+  await submit('stream');
+  const cb=turns.get('stream').cb;
+  for(let i=0;i<260;i++) cb.onEvent({id:'ev'+i,kind:'command',ts:i,output:'x'.repeat(7100)});
+  cb.onTextDelta('Text');
+  const initial=c.getTaskStream('stream',0,scope);
+  const snap=await c.buildSnapshot({...scope,focusDispatchId:'stream'});
+  store.createDispatch({...store.getDispatch('stream'),dispatchId:'other-chat',conversationId:'B',status:'completed'});
+  const stable=await c.buildSnapshot({...scope,focusDispatchId:'stream',lastFingerprint:snap.fingerprint});
+  assert.equal(stable.changed,false);
+  cb.onEvent({id:'ev259',kind:'command',ts:259,output:'x'.repeat(7100)+'!'});
+  cb.onEvent({id:'ev260',kind:'command',ts:260,output:'new'});
+  cb.onTextDelta('Text more');
+  const delta=c.getTaskStream('stream',initial.revision,scope,initial.versions);
+  assert.equal(delta.events,undefined);
+  assert.deepEqual(delta.eventDelta.upserts.map(e=>e.id),['ev259','ev260']);
+  assert.equal(delta.eventDelta.ids[0],'ev1');
+  assert.equal(delta.baseRevision,initial.revision);
+  assert.deepEqual(delta.textAppend,{offset:4,text:' more'});
+  assert.ok(Buffer.byteLength(JSON.stringify(delta))<16000);
+  cb.onTextDelta('Another message');
+  assert.equal(c.getTaskStream('stream',delta.revision,scope,delta.versions).finalMessage,'Another message');
+  assert.equal(c.getTaskStream('stream',0,scope).events.length,260);
+  done('stream');
+});
+
+test('compression requested from an older Codex turn queues on the active turn, once',async t=>{
+  const {c,scope,submit,done,follow,store}=fixture(t);
+  await submit('first');
+  done('first');
+  await follow('first','second');
+  let calls=0;
+  c.codex.compactThread=async()=>{calls++;return {usedTokens:3,limitTokens:10,compactions:1};};
+  assert.equal((await c.compactContext('first','start',scope)).state,'queued');
+  assert.equal(store.getDispatch('second').compactingState,'queued');
+  assert.equal(calls,0);
+  done('second');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls,1);
+  assert.equal(store.getDispatch('second').compactingState,'completed');
+  assert.equal(store.getDispatch('first').compactingState,'idle');
+});
+
+test('late live Git reads cannot replace the final per-turn snapshot', async t => {
+  const { submit, done, diff, write, store } = fixture(t);
+  await submit('racing-snapshot');
+  write('a.txt','started');
+  const reading = diff('racing-snapshot');
+  write('final.txt','last');
+  done('racing-snapshot');
+  const final = store.getDispatch('racing-snapshot');
+  assert.deepEqual(final.diffs.map(f=>f.path),['a.txt','final.txt']);
+  assert.deepEqual((await reading).files,final.diffs);
+  assert.equal(store.getDispatch('racing-snapshot').revision,final.revision);
+});
+
+test('SQLite contention retries a terminal turn exactly once, preserving final files and closing its questions',async t=>{
+  const {DatabaseSync}=await import('node:sqlite');
+  const { c,store,submit,done,write,turns,receipt }=fixture(t);
+  store.db.exec('PRAGMA busy_timeout=25');
+  const r=await submit('held');
+  turns.get('held').cb.onQuestion({questionId:'waiting',kind:'approval',title:'test',prompt:'test',options:[]});
+  write('final.txt','answer');
+  const blocker=new DatabaseSync(store.dbPath);
+  try {
+    blocker.exec('BEGIN IMMEDIATE');
+    turns.get('held').cb.onTextDelta('partial');
+    await new Promise(resolve=>setTimeout(resolve,700));
+    assert.ok(c.persistTimers.has('held'));
+    done('held','first result');
+    done('held','duplicate');
+    assert.equal(store.getDispatchStatus('held'),'running');
+    assert.equal(store.db.prepare('PRAGMA busy_timeout').get().timeout,25);
+    write('later.txt','external');
+    await new Promise(resolve=>setTimeout(resolve,300));
+    assert.equal(store.getDispatchStatus('held'),'running');
+    blocker.exec('ROLLBACK');
+  } finally {blocker.close();}
+  for(let i=0;i<100&&store.getDispatchStatus('held')==='running';i++)await new Promise(resolve=>setTimeout(resolve,20));
+  const result=store.getDispatch('held');
+  assert.equal(result.status,'completed');
+  assert.equal(result.finalMessage,'first result');
+  assert.deepEqual(result.diffs.map(f=>f.path),['final.txt']);
+  assert.equal(receipt(r).status,'completed');
+  assert.equal(store.isQuestionOpen('waiting'),false);
+  assert.equal(store.listPendingNotifications().length,1);
+  assert.equal(c.finishing.size,0);
+  assert.equal(c.persistTimers.size,0);
+});
+
+test('OpenCode file rollback reserves the entire target directory until the native call settles',async t=>{
+  const {c,submit,done,scope,save}=fixture(t);
+  save({workspaceMode:'in-place'});
+  await submit('op',{executor:'opencode'});
+  done('op');
+  let release;
+  c.opencode.revertSession=()=>new Promise(resolve=>{release=resolve});
+  const pending=c.runOpenCodeAction({...scope,dispatchId:'op',action:'revert_stage'});
+  await assert.rejects(submit('cx'),/冲突|正在执行/);
+  release({messageId:'test', files:[]});
+  await pending;
+  assert.equal((await submit('cx')).status,'running');
+  done('cx');
 });

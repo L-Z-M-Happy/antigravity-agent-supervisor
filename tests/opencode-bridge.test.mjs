@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -59,7 +60,7 @@ function setup(t) {
   bridge.isServerAlive = () => true;
   t.after(() => bridge.shutdown());
   t.mock.method(globalThis, 'setInterval', (cb, ms) => {
-    assert.equal(ms, 3000);
+    assert.ok(ms === 3000 || ms === 2500);
     fixture.tick = async () => { cb(); await flush(); };
     return {};
   });
@@ -383,4 +384,132 @@ test('dirty native snapshots are refreshed once, failure warns without erasing e
   assert.equal(f.diffs.length, 2);
   assert.match(f.warnings.at(-1), /无法取得/);
   assert.equal(f.done.length, 1);
+});
+
+test('unacknowledged prompt retains the turn, checks inbox and idle outcome, never retries a POST', async t => {
+  const f = setup(t);
+  const api = f.bridge.apiRequest;
+  let sends = 0;
+  f.bridge.apiRequest = async (method,path,body) => {
+    if (path.endsWith('/prompt')) {
+      sends++;
+      f.inbox = [{id:'pending', type:'user', time:{created:Date.now()}}];
+      throw new Error('socket hang up');
+    }
+    return api(method,path,body);
+  };
+  const h = await f.start();
+  assert.equal(f.done.length, 0);
+  assert.equal(f.bridge.getResourceState().busy, true);
+  assert.equal(await f.bridge.releaseIdle(), false);
+  assert.ok(f.events.some(e => /待核实/.test(e.title)));
+  assert.equal((await h.steer('do not send')).ok, false);
+  f.session.outcome = 'succeeded';
+  f.session.time.idle = Date.now();
+  f.emit('session.execution.succeeded');
+  await f.tick();
+  assert.equal(f.done.length, 0, 'an undelivered prompt is still in the inbox');
+  f.history = f.inbox;
+  f.inbox = [];
+  f.session.time.busy = f.session.time.idle + 1;
+  f.emit('session.execution.succeeded');
+  await f.tick();
+  assert.equal(f.done.length, 0);
+  f.session.time.idle = f.session.time.busy + 5;
+  await f.tick();
+  assert.equal(sends, 1);
+  assert.deepEqual(f.ready, [[sid], [sid,'pending']]);
+  assert.deepEqual(f.done.map(x => x.status), ['completed']);
+  assert.equal(f.bridge.activeDaemonOps, 0);
+  assert.equal(f.bridge.sessionListeners.size, 0);
+});
+
+test('an unacknowledged slash command stays pending and can be stopped without a second send', async t => {
+  const f = setup(t);
+  f.command = () => {throw new Error('timeout');};
+  const h = await f.start({ slashCommand:{name:'review',text:''} });
+  await f.tick();
+  await f.tick();
+  assert.equal(f.done.length, 0);
+  f.session.time.busy = Date.now();
+  f.interrupt = () => ({interrupted:false});
+  await assert.rejects(h.interrupt(),/未确认/);
+  assert.equal(f.done.length, 0);
+  f.interrupt = () => {
+    f.session.time.idle = Date.now();
+    f.emit('session.execution.interrupted');
+    return {interrupted:true};
+  };
+  await h.interrupt();
+  await flush();
+  assert.deepEqual(f.done.map(x=>x.status),['aborted']);
+  assert.equal(f.calls.filter(c => c.path.endsWith('/command')).length,1);
+});
+
+test('SSE compaction failure before POST response is delivered through done without an unhandled rejection', async t => {
+  const f = setup(t);
+  const api = f.bridge.apiRequest;
+  f.bridge.apiRequest = async (method,path,body) => {
+    if (path.endsWith('/compact')) {
+      f.emit('session.compaction.failed', {error:'fixture failure'});
+      await flush();
+      return;
+    }
+    return api(method,path,body);
+  };
+  const handle = await f.bridge.startCompaction(sid);
+  await assert.rejects(handle.done,/fixture failure/);
+  assert.equal(f.bridge.activeDaemonOps,0);
+  assert.equal(f.bridge.sessionListeners.size,0);
+});
+
+test('a lost compaction acknowledgement retains monitoring until the next real outcome', async t => {
+  const f = setup(t);
+  const api = f.bridge.apiRequest;
+  f.history = [{type:'compaction',id:'past',status:'completed'}];
+  f.bridge.apiRequest = async (method,path,body) => {
+    if (path.endsWith('/compact')) throw new Error('socket hang up');
+    return api(method,path,body);
+  };
+  const h = await f.bridge.startCompaction(sid);
+  f.bridge.getSessionContextUsage = async () => ({compactions:12});
+  await f.tick();
+  assert.equal(f.bridge.activeDaemonOps,1,'missing baseline must not infer success from old counts');
+  f.emit('session.compaction.ended');
+  assert.equal((await h.done).compactions,12);
+  assert.equal(f.bridge.activeDaemonOps,0);
+});
+
+test('native cleanup protects a live or referenced tree and does not override an API failure with SQL writes', async t => {
+  const prev=process.env.XDG_DATA_HOME;
+  const data = mkdtempSync(join(workdir,'db-'));
+  process.env.XDG_DATA_HOME=data;
+  t.after(() => {
+    if (prev===undefined) delete process.env.XDG_DATA_HOME;
+    else process.env.XDG_DATA_HOME=prev;
+  });
+  const b=new OpenCodeBridge();
+  assert.ok((await b.deleteNativeSession('parent')).error);
+  mkdirSync(join(data,'opencode'));
+  const db=new DatabaseSync(join(data,'opencode','opencode.db'));
+  t.after(() => db.close());
+  db.exec(`
+    CREATE TABLE session_v2 (id TEXT PRIMARY KEY,parent_id TEXT,time_busy INTEGER,time_idle INTEGER);
+    INSERT INTO session_v2 VALUES('parent',NULL,100,101),('protected','parent',100,99),('leaf','protected',NULL,NULL)
+  `);
+  const ids=()=>db.prepare('SELECT id FROM session_v2 ORDER BY id').all().map(r=>r.id);
+  assert.ok((await b.deleteNativeSession('parent',()=>true)).error);
+  db.exec('UPDATE session_v2 SET time_idle=101');
+  assert.ok((await b.deleteNativeSession('parent',()=>false)).error);
+  b.isServerAlive=()=>true;
+  let attempts=0;
+  b.apiRequest=async()=>{attempts++;throw Error('HTTP 409')};
+  assert.ok((await b.deleteNativeSession('parent',()=>true)).error);
+  assert.deepEqual(ids(),['leaf','parent','protected']);
+  assert.equal((await b.deleteNativeSession('parent',id=>id==='parent')).ok,true);
+  assert.equal(attempts,1);
+  assert.deepEqual(ids(),['leaf','protected']);
+  assert.equal(db.prepare("SELECT parent_id FROM session_v2 WHERE id='protected'").get().parent_id,null);
+  b.isServerAlive=()=>false;
+  await b.shutdownAndWait();
 });

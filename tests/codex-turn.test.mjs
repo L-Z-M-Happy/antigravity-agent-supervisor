@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -120,6 +121,7 @@ test('read-only caps both new and resumed turns and denies escalation callbacks'
     const replies = f.messages.filter(m => m.id >= 10).map(m => m.result);
     assert.deepEqual(replies.slice(0, 3), [{ decision: 'decline' }, { decision: 'decline' }, { permissions: {}, scope: 'turn' }]);
     assert.ok(replies[3].decision.denied);
+    await tick();
     assert.equal(f.done[0].status, 'completed');
   }
 });
@@ -279,6 +281,7 @@ test('active reasoning stays bounded, streamed commentary does not truncate fina
   assert.ok(f.events[0].text.endsWith('end'));
   assert.equal(f.events[1].text, 'new summary');
   assert.equal(f.events[2].text.length, 12_000);
+  await tick();
   assert.equal(f.done[0].text, payload);
 });
 
@@ -427,4 +430,47 @@ test('a native interruption acknowledgement keeps the turn stopping until proces
   closed.resolve();
   await tick();
   assert.deepEqual(f.done.map(d => d.status), ['aborted']);
+});
+
+test('terminal success and failure wait for process-tree cleanup before releasing a turn', async t => {
+  for (const status of ['completed', 'failed']) {
+    const f = await launch(t);
+    const closed = Promise.withResolvers();
+    f.bridge.processes.stop = () => closed.promise;
+    f.write(notification('turn/completed', { turn: { id:turnId, status } }));
+    await tick();
+    assert.equal(f.done.length, 0);
+    closed.resolve();
+    await tick();
+    assert.deepEqual(f.done.map(d => d.status), [status]);
+  }
+});
+
+test('deferred Codex constraints roll back every state DB and preserve both rollouts for retry', t => {
+  const cache = mkdtempSync(join(tmp,'cache-'));
+  const states = [1, 2].map(i => {
+    const db = new DatabaseSync(join(tmp, 'state_' + i + '.sqlite'));
+    t.after(() => db.close());
+    const file = join(tmp,'test-' + i + '.jsonl');
+    writeFileSync(file, '{}');
+    db.exec('PRAGMA journal_mode=WAL; CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)');
+    db.prepare('INSERT INTO threads VALUES (?,?)').run(threadId, file);
+    return { db, file };
+  });
+  const db = states[1].db;
+  db.exec('CREATE TABLE link(k TEXT REFERENCES threads(id) DEFERRABLE INITIALLY DEFERRED)');
+  db.prepare('INSERT INTO link VALUES (?)').run(threadId);
+  const failure = new CodexBridge(cache).deleteNativeSession(threadId);
+  assert.ok(!failure.ok && failure.error && failure.deletedFiles === 0);
+  assert.doesNotMatch(failure.error, /已全部回滚/);
+  for (const {db, file} of states) {
+    assert.ok(existsSync(file));
+    assert.ok(db.prepare('SELECT id FROM threads WHERE id = ?').get(threadId));
+  }
+  db.exec('DELETE FROM link');
+  assert.deepEqual(new CodexBridge(cache).deleteNativeSession(threadId), {ok:true, deletedFiles:2});
+  for (const {db, file} of states) {
+    assert.ok(!existsSync(file));
+    assert.equal(db.prepare('SELECT id FROM threads WHERE id = ?').get(threadId), undefined);
+  }
 });

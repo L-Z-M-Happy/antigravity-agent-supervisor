@@ -65,6 +65,7 @@ const applyingMainRepos = new Set<string>();
 function runGit(cwd: string, args: string[], input?: Buffer | string): { ok: boolean; stdout: string; stderr: string } {
   const res = spawnSync('git', ['-C', cwd, ...args], {
     input,
+    timeout: 30_000,
     env: gitEnvironment(),
     encoding: 'utf8',
     maxBuffer: 16 * 1024 * 1024,
@@ -291,80 +292,214 @@ export function removeWorktreeIfManaged(dataDir: string, workdir: string, source
   return removed.ok && !fs.existsSync(topDir);
 }
 
-export function applyWorktreeToMain(opts: {
+export type WorktreeAction = 'preview' | 'preview_discard' | 'apply' | 'apply_and_cleanup' | 'discard';
+
+export interface WorktreeResult {
+  ok: boolean;
+  appliedFiles: string[];
+  message: string;
+  files?: DiffFile[];
+  warning?: string;
+  fingerprint?: string;
+  target?: string;
+}
+
+interface WorktreeOptions {
   dataDir: string;
   workdir: string;
   sourceCwd: string;
-  baseCommit?: string;
-}): { ok: boolean; appliedFiles: string[]; message: string } {
-  const wtRoot = path.resolve(path.join(opts.dataDir, 'worktrees'));
-  const resolvedWorkdir = path.resolve(opts.workdir);
-  if (!resolvedWorkdir.startsWith(wtRoot + path.sep)) {
-    return { ok: false, appliedFiles: [], message: '目标目录不是由 Agent监管器 托管的隔离 Worktree。' };
-  }
-  if (!fs.existsSync(resolvedWorkdir)) {
-    return { ok: false, appliedFiles: [], message: '该隔离 Worktree 目录已不存在。' };
-  }
-  const mainGitRoot = findGitRoot(opts.sourceCwd);
-  const wtGitRoot = findGitRoot(resolvedWorkdir);
-  if (!mainGitRoot || !wtGitRoot) {
-    return { ok: false, appliedFiles: [], message: '无法定位主仓库或 Worktree 的 Git 根目录。' };
-  }
-  const subdir = path.relative(mainGitRoot, opts.sourceCwd);
-  const wtSubdir = path.relative(wtGitRoot, opts.workdir);
-  const commonDir = (root: string) => runGit(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']).stdout.trim();
-  const mainCommon = commonDir(mainGitRoot);
-  if (!mainCommon || mainCommon !== commonDir(wtGitRoot) || subdir !== wtSubdir ||
-      path.dirname(wtGitRoot) !== resolveRealOrAbs(wtRoot) || !/^wt-[a-f0-9]{14}$/.test(path.basename(wtGitRoot))) {
-    return { ok: false, appliedFiles: [], message: '工作树与原始仓库或子目录不匹配，已拒绝合回。' };
-  }
-  if (subdir) {
-    const tracked = runGit(wtGitRoot, ['diff', '--no-renames', '--name-only', '-z', opts.baseCommit || 'HEAD']);
-    const untracked = runGit(wtGitRoot, ['ls-files', '--others', '--exclude-standard', '-z']);
-    const paths = (tracked.stdout + untracked.stdout).split('\0').filter(Boolean);
-    if (!tracked.ok || !untracked.ok || paths.some(f => !f.startsWith(subdir.split(path.sep).join('/') + '/'))) {
-      return { ok: false, appliedFiles: [], message: '变更涉及授权子目录之外的路径，或范围无法验证。已保留工作树。' };
-    }
-  }
-  const realMainRoot = resolveRealOrAbs(mainGitRoot);
-  if (applyingMainRepos.has(realMainRoot)) {
-    return { ok: false, appliedFiles: [], message: '该主仓库正在执行另一次 Worktree 合回，请稍后重试。' };
-  }
-  applyingMainRepos.add(realMainRoot);
-  try {
-    return applyWorktreeToMainLocked(mainGitRoot, wtGitRoot, subdir, opts.baseCommit);
-  } finally {
-    applyingMainRepos.delete(realMainRoot);
+  baseCommit: string;
+  action: WorktreeAction;
+  fingerprint?: string;
+  sign: (digest: string) => string;
+}
+
+function failWorktree(message: string): WorktreeResult {
+  return { ok: false, appliedFiles: [], message: message + ' 已保留隔离工作树。' };
+}
+
+function checkedGit(cwd: string, args: string[]): string {
+  const result = runGit(cwd, args);
+  if (!result.ok) throw new Error(result.stderr.trim().slice(0, 320) || 'Git 预检失败。');
+  return result.stdout;
+}
+
+// Check the exact receiving files, including mode and symlink targets. A different
+// file elsewhere in the main workspace need not invalidate the user's confirmation.
+function hashTarget(hash: crypto.Hash, root: string, file: string) {
+  const name = path.join(root, file);
+  const stat = fs.lstatSync(name, { throwIfNoEntry: false });
+  hash.update(JSON.stringify([file, stat?.mode, stat?.size]));
+  if (!stat) return;
+  if (stat.isSymbolicLink()) {
+    hash.update(fs.readlinkSync(name, { encoding: 'buffer' }));
+  } else if (stat.isFile()) {
+    const handle = fs.openSync(name, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    try {
+      const buffer = Buffer.allocUnsafe(64 * 1024);
+      let count = 0;
+      while ((count = fs.readSync(handle, buffer))) hash.update(buffer.subarray(0, count));
+    } finally { fs.closeSync(handle); }
+  } else {
+    throw new Error('主目录的目标路径不是普通文件或符号链接。');
   }
 }
 
-function applyWorktreeToMainLocked(
-  mainGitRoot: string, wtGitRoot: string, subdir: string, baseCommit?: string,
-): { ok: boolean; appliedFiles: string[]; message: string } {
-  const fail = (message: string) => ({ ok: false, appliedFiles: [], message: message + ' 已保留隔离工作树。' });
-  if (!baseCommit || !/^[0-9a-f]{40,64}$/.test(baseCommit)) return fail('缺少有效的工作树创建基线。');
-  // Include new files in the same checked binary patch. Never apply a tracked
-  // patch first and subsequently try to copy new files one by one.
-  const review = startGitReview(wtGitRoot, { commit: baseCommit });
+export function applyWorktreeToMain(opts: WorktreeOptions): WorktreeResult {
+  if (opts.action === 'apply_and_cleanup') return failWorktree('请更新面板，分别预览合回和清理操作。');
+  const wtRoot = path.resolve(path.join(opts.dataDir, 'worktrees'));
+  const resolvedWorkdir = path.resolve(opts.workdir);
+  if (!resolvedWorkdir.startsWith(wtRoot + path.sep) || !fs.existsSync(resolvedWorkdir) ||
+      resolveRealOrAbs(resolvedWorkdir) !== resolvedWorkdir || resolveRealOrAbs(opts.sourceCwd) !== opts.sourceCwd) {
+    return failWorktree('工作树或目标路径已发生变化。');
+  }
+  const main = findGitRoot(opts.sourceCwd);
+  const wt = findGitRoot(resolvedWorkdir);
+  if (!main || !wt) return failWorktree('无法定位主仓库或 Worktree 的 Git 根目录。');
+  const subdir = path.relative(main, opts.sourceCwd);
+  const commonDir = (root: string) => runGit(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']).stdout.trim();
+  const common = commonDir(main);
+  const admin = runGit(wt, ['rev-parse', '--absolute-git-dir']).stdout.trim();
+  if (!common || common !== commonDir(wt) || subdir !== path.relative(wt, opts.workdir) ||
+      path.dirname(wt) !== resolveRealOrAbs(wtRoot) || !/^wt-[a-f0-9]{14}$/.test(path.basename(wt)) ||
+      path.dirname(admin) !== path.join(common, 'worktrees') || resolveRealOrAbs(admin) !== admin ||
+      !/^[0-9a-f]{40,64}$/.test(opts.baseCommit)) {
+    return failWorktree('工作树与原始仓库、基线或子目录不匹配。');
+  }
+  const lock = resolveRealOrAbs(main);
+  if (applyingMainRepos.has(lock)) return failWorktree('主仓库正在合回另一份变更，请稍后重试。');
+  applyingMainRepos.add(lock);
   try {
-    const { files, data } = review.patch();
-    const prefix = subdir ? subdir.split(path.sep).join('/') + '/' : '';
-    for (const file of files) {
-      if (!file.startsWith(prefix) || isGitMetadataPath(file)) return fail('变更超出授权范围。');
-      const unsafe = assertNoSymlinkParentEscape(mainGitRoot, file) || assertNoSymlinkParentEscape(wtGitRoot, file);
-      if (unsafe) return fail(unsafe);
+    return reviewWorktree(opts, main, wt, admin, subdir);
+  } catch (error) {
+    return failWorktree('工作树操作失败。' + String(error).slice(0, 400));
+  } finally {
+    applyingMainRepos.delete(lock);
+  }
+}
+
+function reviewWorktree(opts: WorktreeOptions, main: string, wt: string, admin: string, subdir: string): WorktreeResult {
+  const discard = opts.action === 'preview_discard' || opts.action === 'discard';
+  const previewing = opts.action === 'preview' || opts.action === 'preview_discard';
+  const prefix = subdir ? subdir.split(path.sep).join('/') + '/' : '';
+  const list = (...args: string[]) => checkedGit(wt, args).split('\0').filter(Boolean);
+  if (prefix) {
+    const paths = [...list('diff', '--no-renames', '--name-only', '-z', opts.baseCommit),
+      ...list('ls-files', '--others', '--exclude-standard', '-z')];
+    if (paths.some(file => !file.startsWith(prefix))) return failWorktree('变更涉及授权子目录之外的路径。');
+  }
+  // A linked checkout has its own Git administration directory, outside the
+  // checkout. Only the approved cumulative patch is saved there, never staged
+  // or committed to either checkout. Git removes it with the linked worktree.
+  const checkpoint = path.join(admin, 'agent-supervisor-applied.patch');
+  const pending = checkpoint + '.pending';
+  if (fs.lstatSync(pending, { throwIfNoEntry: false })) {
+    return failWorktree('上次合回意外中断，请手动核对主目录并保留工作树中的文件。');
+  }
+  const stat = fs.lstatSync(checkpoint, { throwIfNoEntry: false });
+  if (stat && (!stat.isFile() || stat.size > 32 * 1024 * 1024)) return failWorktree('上次合回记录不可用。');
+  const prior = stat ? fs.readFileSync(checkpoint) : undefined;
+  const review = startGitReview(wt, { commit: opts.baseCommit });
+  try {
+    // The seed also contains drafts copied from the main checkout. They never
+    // appear in the task diff. Check the seed plus any approved edits against
+    // main both during preview and again immediately before removal.
+    const [subject, parent] = discard
+      ? checkedGit(wt, ['show', '-s', '--format=%s%n%P', opts.baseCommit]).trim().split('\n')
+      : [];
+    const seeded = subject === 'supervisor-worktree-seed';
+    if (seeded && !/^[0-9a-f]{40,64}$/.test(parent || '')) return failWorktree('无法核对初始工作区的草稿。');
+    const { files, preview, data, nested, tree, cumulative, seedAndApplied } = review.patch(prior, seeded ? parent : undefined);
+    const hash = crypto.createHash('sha256');
+    const head = checkedGit(wt, ['rev-parse', '--verify', 'HEAD']).trim();
+    hash.update(JSON.stringify([discard, opts.baseCommit, head, main, wt, subdir, tree, Boolean(prior)]));
+    hash.update(data);
+    const warnings: string[] = [];
+    const ignored = list('ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z');
+    const unreferenced = Number(checkedGit(wt, ['rev-list', '--count', 'HEAD', '--not', opts.baseCommit,
+      '--branches', '--tags', '--remotes']).trim());
+    const staged = new Set(list('diff', '--cached', '--name-only', '--no-renames', '-z'));
+    const onlyInIndex = staged.size ? list('diff', '--name-only', '--no-renames', '-z').filter(p => staged.has(p)) : [];
+    const skipped = list('ls-files', '-v', '-z').filter(entry => /^[a-zS] /.test(entry)).map(entry => entry.slice(2));
+    const describe = (kind: string, names: string[]) => {
+      if (!names.length) return;
+      const visible = names.filter(n => n.startsWith(prefix)).slice(0, 8).map(n => JSON.stringify(n.slice(prefix.length)));
+      warnings.push(kind + '共 ' + names.length + ' 项' + (visible.length ? '，包括 ' + visible.join('、') : '') + '。');
+    };
+    describe('Git 忽略的文件或目录', ignored);
+    describe('嵌套仓库或子模块', nested);
+    describe('与工作区不同的暂存版本', onlyInIndex);
+    describe('标为跳过检查的路径', skipped);
+    if (unreferenced) warnings.push('有 ' + unreferenced + ' 个新提交没有分支或标签引用。');
+    if (discard && prior?.length && !runGit(main, ['apply', '--check', '--reverse', '--whitespace=nowarn', '-'], prior).ok) {
+      warnings.push('主目录已变化，无法确认上次合回的改动仍然存在。');
     }
-    if (!files.length) return { ok: true, appliedFiles: [], message: '工作树没有需要合回的变更。' };
-    for (const check of [true, false]) {
-      const result = runGit(mainGitRoot, ['apply', ...(check ? ['--check'] : []), '--whitespace=nowarn', '-'], data);
+    if (seedAndApplied?.length && !runGit(main, ['apply', '--check', '--reverse', '--whitespace=nowarn', '-'], seedAndApplied).ok) {
+      warnings.push('主目录已变化，无法确认创建工作树时复制的草稿仍然存在。');
+    }
+    const protectedContent = warnings.length > 0;
+    if (protectedContent) warnings.push('上述内容无法随补丁完整迁移。请另外保留并手动处理后再清理工作树。');
+    let blocked = (discard && protectedContent) || skipped.some(p => p.startsWith(prefix));
+    for (const file of preview.files) {
+      if (!file.path.startsWith(prefix) || isGitMetadataPath(file.path)) return failWorktree('变更超出授权范围。');
+      const unsafe = assertNoSymlinkParentEscape(wt, file.path) || (!discard && assertNoSymlinkParentEscape(main, file.path));
+      if (unsafe) return failWorktree(unsafe);
+      if (nested.includes(file.path)) {
+        blocked = true;
+        continue;
+      }
+      if (file.kind === 'deleted' && fs.lstatSync(path.join(wt, file.path), { throwIfNoEntry: false })) {
+        warnings.push('Git 报告删除但工作树仍有同名文件，请手动核对 ' + JSON.stringify(file.path) + '。');
+        blocked = true;
+      }
+      if (!discard) hashTarget(hash, main, file.path);
+    }
+    if (preview.warning) warnings.push(preview.warning);
+    if (discard && preview.files.some(f => f.truncated)) {
+      blocked = true;
+      warnings.push('预览不完整，请在本机核对并手动清理。');
+    }
+    if (!discard && files.length && !blocked) {
+      const result = runGit(main, ['apply', '--check', '--whitespace=nowarn', '-'], data);
       if (!result.ok) {
-        const action = check ? '补丁预检失败，主目录未被改动。' : '补丁应用失败，请核对主目录。';
-        return fail(action + result.stderr.trim().slice(0, 600));
+        warnings.push('补丁预检失败，主目录未被改动。' + result.stderr.trim().slice(0, 600));
+        blocked = true;
       }
     }
-    return { ok: true, appliedFiles: files, message: '已将 ' + files.length + ' 个文件的变更应用回主工作区。' };
-  } catch (error) {
-    return fail('工作树合回失败。' + String(error).slice(0, 400));
+    hash.update(JSON.stringify(warnings));
+    const fingerprint = opts.sign(hash.digest('hex'));
+    const version = tree.slice(0, 10);
+    const count = files.length + ' 个文件';
+    const message = discard
+      ? '清理将移除整个隔离工作树。' + (files.length ? '尚未合回的 ' + count + ' 的改动也将丢失。' : '没有待合回的改动。')
+      : !files.length ? (prior ? '此版本已应用，当前没有新增改动。' : '工作树没有可合回的变更。')
+      : (prior ? '上次合回后' : '从工作树创建起') + '累计 ' + count + '，包含后续轮次、提交与手动编辑。仅应用补丁，保留工作树。';
+    if (previewing) {
+      return { ok: true, message, appliedFiles: [], target: discard ? wt : main, files: preview.files,
+        warning: warnings.join('\n'), fingerprint: blocked || (!discard && !files.length) ? undefined : fingerprint };
+    }
+    if (blocked || !opts.fingerprint || opts.fingerprint !== fingerprint) {
+      return failWorktree('预览缺失、已变化或存在未处理内容，请重新预览后再确认。');
+    }
+    if (discard) {
+      if (!removeWorktreeIfManaged(opts.dataDir, opts.workdir, opts.sourceCwd)) return failWorktree('清理失败。');
+      return { ok: true, appliedFiles: [], message: '已清理隔离 Worktree，主工作区未受影响。' };
+    }
+    if (!files.length) return { ok: true, appliedFiles: [], message };
+    // Leave a marker after a crash between git apply and committing our
+    // checkpoint. Replaying a patch with a missing acknowledgement is unsafe.
+    fs.writeFileSync(pending, cumulative, { flag: 'wx', mode: 0o600 });
+    const applied = runGit(main, ['apply', '--whitespace=nowarn', '-'], data);
+    if (!applied.ok) {
+      fs.rmSync(pending, { force: true });
+      return failWorktree('补丁应用失败，请核对主目录。' + applied.stderr.trim().slice(0, 600));
+    }
+    try {
+      fs.renameSync(pending, checkpoint);
+    } catch {
+      return { ok: false, appliedFiles: files, message: '主目录已应用补丁，但保存合回记录失败。请核对两个目录，勿重复合回。' };
+    }
+    return { ok: true, appliedFiles: files, message: '已应用 ' + count + '，保留隔离工作树。版本 ' + version };
   } finally {
     review.close();
   }

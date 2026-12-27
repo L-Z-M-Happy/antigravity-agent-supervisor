@@ -94,7 +94,7 @@ test('preview groups only plugin history, newest turn per session, no conversati
   assert.equal(a.title, 'A host title');
   assert.deepEqual(a.sessions.map((s) => s.dispatchId), ['p2', 'p1', 'oc', 'latest']);
   assert.deepEqual(a.sessions.at(-1), {
-    dispatchId: 'latest', executor: 'codex', title: 'latest', cwd: scope.cwd, status: 'completed', turnCount: 2,
+    dispatchId: 'latest', executor: 'codex', title: 'latest', cwd: scope.cwd, status: 'completed', turnCount: 2, busy:false, nativeDeletable:true,
   });
   assert.equal((await clearAll()).deletedDispatches, 426);
   assert.deepEqual(preview().conversations, []);
@@ -122,7 +122,8 @@ test('legacy all remains confined to the current conversation and directory', as
   add('local');
   add('same-project', { conversationId: 'B' });
   add('other-project', { sourceCwd: join(data, 'other') });
-  const result = await coordinator.clearSessions({ ...scope, scope: 'all', deleteNative: false });
+  const previewFingerprint = coordinator.listDispatchConversations(scope,'current_chat').fingerprint;
+  const result = await coordinator.clearSessions({ ...scope, scope: 'all', previewFingerprint, deleteNative: false });
   assert.equal(result.deletedDispatches, 1);
   assert.deepEqual(ids(), ['other-project', 'same-project']);
 });
@@ -172,14 +173,191 @@ test('explicit native cleanup verifies every reference and keeps failed records 
   assert.deepEqual(ids(), ['failed']);
 });
 
-test('rechecks the preview inside the write transaction after asynchronous native deletion', async (t) => {
+test('arrival during native deletion cannot invalidate already committed work or expand the batch', async (t) => {
   const { coordinator, add, clearAll, ids } = fixture(t);
   add('old', { executor: 'opencode' });
   coordinator.opencode.deleteNativeSession = async () => {
     add('arrived', { conversationId: 'B' });
     return { ok: true };
   };
-  await assert.rejects(clearAll({ deleteNative: true }), /预览/);
-  assert.deepEqual(ids(), ['arrived', 'old']);
-  assert.equal((await clearAll()).deletedDispatches, 2);
+  assert.equal((await clearAll({ deleteNative:true })).deletedDispatches,1);
+  assert.deepEqual(ids(), ['arrived']);
+  assert.equal((await clearAll()).deletedDispatches, 1);
+});
+
+test('local preview covers all pages, filters by conversation, protects old approvals and defaults to keeping native', async t => {
+  const {coordinator:c,store,scope,add,ids,preview} = fixture(t);
+  c.codex.inspect=c.opencode.inspect=async()=>({status:{available:true},models:[],fetchedAtMs:1});
+  add('other',{conversationId:'B'});
+  add('early',{status:'running'});
+  store.createQuestion({questionId:'q1',dispatchId:'early',conversationId:'A',executor:'codex',kind:'approval',
+    status:'open',title:'approve',prompt:'yes?',createdMs:1});
+  store.withWriteLock(()=>{for(let i=0;i<205;i++) add('turn-'+i);});
+  const page=await c.buildSnapshot({...scope,focusDispatchId:'early'});
+  assert.equal(page.hasMore,true);
+  assert.equal(page.tasks.length,201);
+  assert.equal(page.pendingQuestions[0].dispatchId,'early');
+  assert.equal(page.focusDispatchId,'early');
+  const search=await c.buildSnapshot({...scope,query:'turn-103'});
+  assert.equal(search.pendingQuestions[0].dispatchId,'early');
+  const full=await c.buildSnapshot({...scope,historyLimit:400});
+  assert.equal(full.hasMore,false);
+  assert.equal(full.tasks.length,206);
+  const local=()=>c.listDispatchConversations(scope,'current_chat');
+  const list=local();
+  assert.equal(list.conversations.length,1);
+  assert.equal(list.conversations[0].sessions.length,206);
+  const clear=fp=>c.clearSessions({...scope,scope:'current_chat',previewFingerprint:fp});
+  await assert.rejects(clear(),/预览/);
+  await assert.rejects(clear(preview().fingerprint),/预览/);
+  add('new-task');
+  await assert.rejects(clear(list.fingerprint),/预览/);
+  const result=await clear(local().fingerprint);
+  assert.equal(result.deletedDispatches,206);
+  assert.equal(result.deletedCodexNative,0);
+  assert.deepEqual(ids(),['early','other']);
+});
+
+test('native deletion is reserved across windows for both single and batch operations',async t=>{
+  const {coordinator:a,data,scope,add,ids,clearAll}=fixture(t);
+  const other=new SupervisorStore(data);
+  const b=new SupervisorCoordinator(other);
+  t.after(()=>other.close());
+  for(const single of [false,true]){
+    add('prior',{executor:'opencode'});
+    let release;
+    a.opencode.deleteNativeSession=async()=>new Promise(res=>{release=res;});
+    const fp=a.listDispatchConversations(scope,'current_chat').fingerprint;
+    if(single) await assert.rejects(a.deleteTask('prior',false,true,scope),/预览/);
+    const pending=single?a.deleteTask('prior',false,true,scope,fp):clearAll({deleteNative:true});
+    assert.equal(typeof release,'function');
+    await assert.rejects(b.continueDispatch({...scope,fromUi:true,parentDispatchId:'prior',reply:'next'}),/清理/);
+    await assert.rejects(b.compactContext('prior','start',scope),/清理/);
+    await assert.rejects(b.forkSession('prior',scope),/清理/);
+    assert.deepEqual(ids(),['prior']);
+    release({ok:true});
+    await pending;
+    assert.deepEqual(ids(),[]);
+    assert.equal(other.busySessions().size,0);
+  }
+});
+
+test('compression is asynchronous, exclusive across connections, and fork metadata starts clean',async t=>{
+  const {coordinator:a,data,store,scope,add}=fixture(t);
+  const other=new SupervisorStore(data);
+  const b=new SupervisorCoordinator(other);
+  t.after(()=>other.close());
+  add('parent',{diffs:[{path:'old.txt'}],attachmentNames:['a.txt'],tokens:{input:1}});
+  let release;
+  let calls=0;
+  a.codex.compactThread=b.codex.compactThread=async()=>new Promise(res=>{release=res;calls++});
+  const first=await a.compactContext('parent','start',scope);
+  const second=await b.compactContext('parent','start',scope);
+  assert.equal(first.state,'running');
+  assert.equal(second.state,'running');
+  assert.equal(calls,1);
+  await assert.rejects(b.compactContext('parent','cancel',scope),/仅可取消/);
+  await assert.rejects(b.forkSession('parent',scope),/压缩/);
+  await assert.rejects(b.deleteTask('parent',false,false,scope),/运行/);
+  release({usedTokens:10,limitTokens:100,percent:10,compactions:1});
+  await new Promise(r=>setImmediate(r));
+  assert.equal(store.getDispatch('parent').compactingState,'completed');
+  a.codex.forkThread=async()=> 'branch';
+  const f=store.getDispatch((await a.forkSession('parent',scope)).newDispatchId);
+  assert.equal(f.compactingState,'idle');
+  assert.deepEqual(f.diffs,[]);
+  assert.deepEqual(f.attachmentNames,[]);
+  assert.equal(f.tokens,null);
+  assert.equal(f.contextUsage,null);
+  add('running',{status:'running',parentDispatchId:'parent',nativeSessionId:'parent'});
+  await assert.rejects(b.compactContext('parent','start',scope),/窗口/);
+  assert.equal(calls,1);
+});
+
+test('crash during manual compression on a completed turn does not permanently block it',async t=>{
+  const {scope,data,store,add}=fixture(t);
+  add('manual');
+  assert.throws(()=>execFileSync(process.execPath,['--input-type=module','-e',`
+    import { SupervisorCoordinator, SupervisorStore } from './coordinator.mjs';
+    const c = new SupervisorCoordinator(new SupervisorStore(process.env.DATA_DIR));
+    c.codex.compactThread=()=>process.exit(19);
+    await c.compactContext('manual','start',JSON.parse(process.env.PANEL_SCOPE));
+  `],{cwd:temp,env:{...isolatedEnv,DATA_DIR:data,PANEL_SCOPE:JSON.stringify(scope)}}),e=>e.status===19);
+  assert.equal(store.getDispatch('manual').compactingState,'running');
+  const restarted=new SupervisorCoordinator(store);
+  assert.equal(store.getDispatch('manual').compactingState,'failed');
+  assert.equal(store.busySessions().size,0);
+  assert.ok((await restarted.deleteTask('manual',false,false,scope)).ok);
+});
+
+test('running forks protect the entire original session even on single deletion', async t=>{
+  const {coordinator:c,scope,add,ids,clearAll}=fixture(t);
+  add('root');
+  add('later',{parentDispatchId:'root',nativeSessionId:'root'});
+  add('fork',{parentDispatchId:'root',status:'running'});
+  const local=c.listDispatchConversations(scope,'current_chat');
+  assert.ok(local.conversations[0].sessions.every(t=>t.busy&&!t.nativeDeletable));
+  await assert.rejects(c.deleteTask('later',false,false,scope),/运行/);
+  const res=await clearAll();
+  assert.equal(res.skippedRunning,3);
+  assert.deepEqual(ids(),['fork','later','root']);
+});
+
+test('failed plugin commit after external deletion prevents unsafe continuation until explicit cleanup',async t=>{
+  const {coordinator:c,store,scope,add,clearAll,ids}=fixture(t);
+  add('pending-cleanup',{executor:'opencode'});
+  const del=store.deleteRows.bind(store);
+  store.deleteRows=rows=>{if(rows.length)throw Error('temporary failure');return del(rows);};
+  c.opencode.deleteNativeSession=async()=>({ok:true});
+  const result=await clearAll({deleteNative:true});
+  assert.equal(result.deletedDispatches,0);
+  assert.equal(result.deletedOpenCodeNative,1);
+  assert.equal(result.failed.length,1);
+  assert.deepEqual(ids(),['pending-cleanup']);
+  await assert.rejects(c.continueDispatch({...scope,fromUi:true,parentDispatchId:'pending-cleanup',reply:'test'}),/清理/);
+  store.deleteRows=del;
+  c.opencode.deleteNativeSession=async()=>({ok:false});
+  assert.equal((await clearAll({deleteNative:true})).deletedDispatches,1);
+  assert.deepEqual(ids(),[]);
+});
+
+test('contended compaction commit retries the result only and shutdown flushes a queued write', async t=>{
+  const {coordinator:c,store,scope,add}=fixture(t);
+  const { DatabaseSync }=await import('node:sqlite');
+  const blocker=new DatabaseSync(store.dbPath);
+  t.after(()=>blocker.close());
+  store.db.exec('PRAGMA busy_timeout=25');
+  c.codex.shutdownAndWait=c.opencode.shutdownAndWait=async()=>{};
+  for(const mode of ['success','failure','shutdown']){
+    const failed=mode==='failure';
+    add(mode,{executor:failed?'opencode':'codex'});
+    let calls=0;
+    let settle;
+    const done=new Promise((resolve,reject)=>{
+      settle=()=>failed?reject(new Error('native error')):resolve({usedTokens:4,limitTokens:10});
+    });
+    c.codex.compactThread=()=>{calls++;return done;};
+    c.opencode.startCompaction=async()=>{calls++;return {done};};
+    await c.compactContext(mode,'start',scope);
+    blocker.exec('BEGIN IMMEDIATE');
+    settle();
+    await new Promise(r=>setImmediate(r));
+    assert.equal(c.pendingCompactionWrites.size,1);
+    assert.equal(store.getDispatch(mode).compactingState,'running');
+    assert.equal(store.busySessions().size,1);
+    blocker.exec('ROLLBACK');
+    if(mode==='shutdown'){
+      await c.shutdown();
+    }else{
+      for(let i=0;i<100 && c.pendingCompactionWrites.size;i++)await new Promise(r=>setTimeout(r,20));
+    }
+    const result=store.getDispatch(mode);
+    assert.equal(result.compactingState,failed?'failed':'completed');
+    if(failed)assert.equal(result.compactingError,'native error');
+    else assert.equal(result.contextUsage.compactions,1);
+    assert.equal(c.pendingCompactionWrites.size,0);
+    assert.equal(c.compactingInFlight.size,0);
+    assert.equal(store.busySessions().size,0);
+    assert.equal(calls,1);
+  }
 });

@@ -69,6 +69,7 @@ function fallbackSamples(): Map<number, Sample> {
 
 export function sampleResources(
   mode: ResourceMode, managers: ProcessManager[], oc: DaemonState, notifierPid?: number, message?: string,
+  recovered: import('./ownership.js').Worker[] = [],
 ): ResourceSnapshot {
   const now = Date.now();
   const processes: ResourceProcess[] = [];
@@ -112,6 +113,11 @@ export function sampleResources(
         partial = true;
       }
     }
+  }
+  for (const worker of recovered) {
+    visit(worker.pid, worker.role, worker.kind, 'stopping', 0);
+    warnings.push('上次异常退出的 ' + worker.role + ' 进程组 ' + worker.pid + ' 正在核对，相关写目录暂时保留占用。');
+    if (!seen.has(worker.pid)) partial = true;
   }
   const metric = processes.every(r => samples.get(r.pid)?.pss != null) ? 'pss' : 'rss';
   if (metric === 'pss') for (const p of processes) p.bytes = samples.get(p.pid)!.pss;

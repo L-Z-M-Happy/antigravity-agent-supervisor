@@ -14,6 +14,7 @@ interface OwnedProcess {
   killAt?: number;
   timer?: NodeJS.Timeout;
   pipeClosed: boolean;
+  unregister?: () => void;
 }
 
 const managers = new Set<ProcessManager>();
@@ -73,6 +74,12 @@ export class ProcessManager {
 
   constructor(readonly role: Owner) {}
 
+  // A fresh verification bridge can run without access to the caller's
+  // credentials, startup scripts, local project or CLI profile.
+  isolatedChild?: { cwd: string; env: NodeJS.ProcessEnv };
+  beforeSpawn?: () => void;
+  onSpawn?: (pid: number, kind: string) => () => void;
+
   get closing(): boolean { return this.disposed; }
 
   list(): Array<{pid: number; kind: string; status: ResourceProcess['status']}> {
@@ -87,8 +94,9 @@ export class ProcessManager {
 
   spawn(command: string, args: string[], opts: Options, kind: string): ChildProcessWithoutNullStreams {
     if (this.closing) throw new Error('进程管理器已关闭，无法启动新任务。');
+    this.beforeSpawn?.();
     const child = spawn(command, args, {
-      ...opts, stdio: ['pipe', 'pipe', 'pipe'], detached: groups, windowsHide: true,
+      ...opts, ...this.isolatedChild, stdio: ['pipe', 'pipe', 'pipe'], detached: groups, windowsHide: true,
     });
     let resolve!: () => void;
     const closed = new Promise<void>(done => { resolve = done; });
@@ -105,6 +113,14 @@ export class ProcessManager {
       if (groupAlive(child)) void this.stop(child, 0, 500);
       else this.complete(entry);
     });
+    if (child.pid && this.onSpawn) {
+      try { entry.unregister = this.onSpawn(child.pid, kind); }
+      catch (err) {
+        child.on('error', () => {});
+        void this.stop(child, 0, 200);
+        throw err;
+      }
+    }
     return child;
   }
 
@@ -112,6 +128,7 @@ export class ProcessManager {
     if (!this.owned.delete(entry.child)) return;
     clearTimeout(entry.timer);
     if (!this.owned.size) managers.delete(this);
+    try { entry.unregister?.(); } catch { /* Dead registrations are reconciled on startup. */ }
     entry.resolve();
   }
 

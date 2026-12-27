@@ -73,3 +73,44 @@ for (const hung of [true, false]) {
       }
     });
 }
+
+test('a surviving notifier takes back registration and receives a new UDP wakeup after reload', {
+  timeout:18000, skip:process.platform==='win32',
+},async t=>{
+  const dir=mkdtempSync(join(temp,'failover-'));
+  const bin=join(dir,'.gemini','antigravity','bin');
+  mkdirSync(bin,{recursive:true});
+  const sent=join(dir,'delivered');
+  writeFileSync(join(bin,'agentapi'),'#!'+process.execPath+'\n'+`
+    require('node:fs').appendFileSync(process.env.SENT, 'sent\\n');
+    console.log(JSON.stringify({response:{sendMessage:{recipientId:'test-chat'}}}));
+  `,{mode:0o700});
+  const store=new SupervisorStore(dir);
+  const children=[];
+  const start=async()=>{
+    const p=spawn(process.execPath,[join(temp,'notifier.mjs')],{cwd:dir,
+      env:{HOME:dir,USERPROFILE:dir,PATH:bin,SENT:sent,AGENT_SUPERVISOR_DATA_DIR:dir,
+        AGENT_SUPERVISOR_CONVERSATION_DB:join(dir,'missing.db')},stdio:'ignore'});
+    p.done=once(p,'close');
+    children.push(p);
+    for(let i=0;i<250 && store.getActiveNotifierListener()?.pid!==p.pid;i++) await delay(20);
+    assert.equal(store.getActiveNotifierListener().pid,p.pid);
+    return p;
+  };
+  t.after(async()=>{
+    for(const p of children) { if(p.exitCode===null&&p.signalCode===null)p.kill('SIGTERM'); await p.done; }
+    store.close();
+  });
+  const a=await start();
+  const b=await start();
+  b.kill('SIGTERM');
+  await b.done;
+  const listener=store.getActiveNotifierListener();
+  assert.equal(listener?.pid,a.pid);
+  store.enqueueNotification({id:'test',conversationId:'test-chat',dispatchId:'demo',kind:'completed',message:'fixture'});
+  const udp=(await import('node:dgram')).createSocket('udp4');
+  udp.send('wake',listener.port,'127.0.0.1',()=>udp.close());
+  for(let i=0;i<250 && store.listPendingNotifications().length;i++)await delay(20);
+  assert.deepEqual(store.listPendingNotifications(),[]);
+  assert.equal(readFileSync(sent,'utf8'),'sent\n');
+});

@@ -30,10 +30,12 @@ const cssBuilt = await esbuild.transform(fs.readFileSync(path.join(here, 'styles
 const css = cssBuilt.code.replace(/<\/style>/gi, '<\\/style>');
 const logoSvg = fs.readFileSync(path.join(pluginRoot, 'assets', 'logo.svg'), 'utf8').trim();
 
+const { version } = JSON.parse(fs.readFileSync(path.join(pluginRoot,'package.json'), 'utf8'));
 const html = `<!doctype html>
 <html lang="zh-CN" data-theme="dark">
 <head>
 <meta charset="utf-8" />
+<meta name="agent-supervisor-version" content="${version}">
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Agent监管器</title>
 <style>${css}</style>
@@ -73,6 +75,13 @@ const html = `<!doctype html>
           <path d="M1 9h4l2.5-6 3 12 2.5-6h4"/>
         </svg>
         <span>资源</span>
+      </button>
+      <button type="button" class="ghost-btn" id="btn-updates" title="组件更新" aria-label="组件更新" aria-haspopup="dialog" aria-controls="modal-updates">
+        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10 2v10m-4-4 4 4 4-4M3 12v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/>
+        </svg>
+        <span>更新</span>
+        <i id="updates-dot" aria-hidden="true" hidden></i>
       </button>
 
       <button type="button" class="ghost-btn" id="btn-sessions" title="会话管理与清除历史">
@@ -222,6 +231,34 @@ const html = `<!doctype html>
   <div class="modal-foot">
     <button type="button" class="btn subtle" id="modal-quota-refresh">刷新数据</button>
     <button type="button" class="btn primary" id="modal-quota-ok">关闭</button>
+  </div>
+</dialog>
+
+<dialog class="modal" id="modal-updates" aria-labelledby="updates-title">
+  <div class="modal-head">
+    <h3 id="updates-title">组件更新</h3>
+    <span id="updates-checked"></span>
+    <button type="button" class="ghost-btn" id="updates-close" aria-label="关闭组件更新">✕</button>
+  </div>
+  <div class="modal-body" id="updates-main">
+    <div id="updates-status" role="status"></div>
+    <div class="updates-options">
+      <label><input type="checkbox" id="updates-auto" disabled>启动时检查更新</label>
+      <label><input type="checkbox" id="updates-prerelease" disabled>包含预发布版</label>
+    </div>
+    <div id="updates-feedback" role="alert" hidden></div>
+    <div id="updates-list"></div>
+  </div>
+  <div class="modal-body" id="updates-review" hidden>
+    <p>将按下列顺序更新本机组件，所有窗口都会使用新版本。</p>
+    <div id="updates-targets"></div>
+    <p class="updates-warning" id="updates-warning"></p>
+  </div>
+  <div class="modal-foot">
+    <button type="button" class="btn subtle" id="updates-check">检查更新</button>
+    <button type="button" class="btn primary" id="updates-all" disabled>全部更新</button>
+    <button type="button" class="btn subtle" id="updates-back" hidden>返回</button>
+    <button type="button" class="btn primary" id="updates-confirm" hidden>确认安装</button>
   </div>
 </dialog>
 

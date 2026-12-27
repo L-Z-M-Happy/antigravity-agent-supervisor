@@ -412,6 +412,33 @@ export class CodexBridge {
     await this.processes.shutdownAndWait(timeoutMs);
   }
 
+  invalidateAfterUpdate(): void {
+    this.clearDeferredBg();
+    this.inspectGen++;
+    this.inspectInFlight = null;
+    this.inspectBackoffUntilMs = 0;
+    this.cachedInspect = null;
+    this.cliPathCache = null;
+    this.cachedQuota = null;
+    this.quotaLastAttemptMs = 0;
+    this.quotaRefreshRequested = false;
+    this.onCacheUpdated?.();
+  }
+
+  knownCliVersion(file: string): string | null {
+    if (this.cliPathCache?.path === file && this.cliPathCache.version) return this.cliPathCache.version;
+    const status = this.cachedInspect?.status;
+    return status?.path === file ? status.version : null;
+  }
+
+  async verifyUpdate(cliPath: string, version: string): Promise<void> {
+    this.cliPathCache = {path:cliPath, version, checkedMs:Date.now()};
+    await this.withRpcSession(this.processes.isolatedChild?.cwd || os.homedir(), async call => {
+      const result = await call('model/list', {limit:1, includeHidden:false}) as {data?:unknown[]};
+      if (!Array.isArray(result?.data)) throw new Error('Codex 模型接口不兼容。');
+    });
+  }
+
   private cacheFile(): string {
     return this.cacheDir ? path.join(this.cacheDir, 'codex-inspect-cache.json') : '';
   }
@@ -1091,9 +1118,7 @@ export class CodexBridge {
       return this.processes.stop(child, 0, 800);
     };
 
-    const finish = (
-      status: 'completed' | 'aborted' | 'failed', errMsg = '', nativeTerminal = false,
-    ) => {
+    const finish = (status: 'completed' | 'aborted' | 'failed', errMsg = '') => {
       if (finished) return;
       finished = true;
       // A rejected request or interrupted process may end without item/completed.
@@ -1104,12 +1129,9 @@ export class CodexBridge {
           handleItem('item/completed', { ...item, id: key, status: item.status === 'declined' ? 'declined' : 'unconfirmed' });
         }
       }
-      const stopped = cleanup();
-      // For cancellations wait for process-tree closure even after a native
-      // acknowledgement; helpers may still hold writable workspace handles.
-      const publish = () => callbacks.onDone(status, finalMessage, errMsg);
-      if (nativeTerminal && !interrupted && status !== 'aborted' && !this.processes.closing) publish();
-      else void stopped.then(publish);
+      // A terminal RPC can precede the last file write by an app-server helper.
+      // Keep the coordinator's write reservation and final Git scan behind close.
+      void cleanup().then(() => callbacks.onDone(status, finalMessage, errMsg));
     };
 
     child.on('error', (err) => {
@@ -1653,12 +1675,12 @@ export class CodexBridge {
               break;
             }
           }
-          finish('completed', '', true);
+          finish('completed');
         } else if (st === 'interrupted') {
-          finish('aborted', '', true);
+          finish('aborted');
         } else {
           const errObj = turn.error as { message?: string } | undefined;
-          finish('failed', errObj?.message || 'Codex 轮次执行失败', true);
+          finish('failed', errObj?.message || 'Codex 轮次执行失败');
         }
       }
     };
@@ -2107,7 +2129,7 @@ export class CodexBridge {
       } catch {
         // ignore
       }
-      void this.processes.stop(child, 0, 1000);
+      await this.processes.stop(child, 0, 1000);
     }
   }
 
@@ -2125,119 +2147,113 @@ export class CodexBridge {
     // Codex thread IDs are UUIDs. Reject non-UUID inputs so they can never be used for
     // substring path matching or accidental native session removal.
     if (!isValidCodexThreadId(sid)) return { ok: false, deletedFiles: 0 };
-    const home = codexHomeDir();
-    const realHome = (() => {
-      try {
-        return fs.realpathSync(home);
-      } catch {
-        return path.resolve(home);
+    const fail = (error: string, deletedFiles = 0) => ({ ok: false, deletedFiles, error });
+    let home: string;
+    let files: string[];
+    try {
+      home = fs.realpathSync(codexHomeDir());
+      files = fs.readdirSync(home).filter(f => /^state_\d+\.sqlite$/.test(f)).sort()
+        .map(f => path.join(home, f));
+      if (!files.length || files.some(f => !fs.lstatSync(f).isFile())) {
+        return fail('无法确认 Codex 状态库，请检查 CODEX_HOME。');
       }
-    })();
+    } catch {
+      return fail('无法读取 Codex 状态目录。');
+    }
+
+    // A failed unlink (or a crash after COMMIT) must not lose the only reference
+    // to a rollout. Bind a retry to the same home, thread and file identity.
+    const journal = this.cacheDir ? path.join(this.cacheDir, 'codex-cleanup-' + sid + '.json') : '';
+    const rollouts = new Map<string, string>();
+    const identity = (file: string): string | undefined => {
+      if (!path.isAbsolute(file) || !file.endsWith('.jsonl')) throw new Error('Invalid rollout path');
+      try {
+        const stat = fs.lstatSync(file, { bigint: true });
+        if (!stat.isFile() || !fs.realpathSync(file).startsWith(home + path.sep)) throw new Error('Unsafe rollout path');
+        return [stat.dev, stat.ino, stat.ctimeNs, stat.size].join(':');
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
+    };
+    try {
+      if (journal && fs.existsSync(journal)) {
+        const st = fs.lstatSync(journal);
+        if (!st.isFile() || st.size > 256 * 1024) throw new Error();
+        const pending = JSON.parse(fs.readFileSync(journal, 'utf8'));
+        if (pending.home !== home || pending.sid !== sid || !Array.isArray(pending.files)) throw new Error();
+        for (const [file, id] of pending.files) {
+          const actual = identity(file);
+          if (actual === undefined) continue;
+          if (actual !== id) throw new Error();
+          rollouts.set(file, id);
+        }
+      }
+    } catch {
+      return fail('待清理的 Codex 文件或目录已变化，请先核对原生会话。');
+    }
+
+    // Use one SQLite transaction across all attached databases. In particular,
+    // a deferred constraint in the second DB must fail before the first commits.
+    // A WAL crash or I/O failure can still require reconciliation on retry.
+    let db: DatabaseSync | undefined;
     let deletedRow = false;
-    let deletedFiles = 0;
-    const rolloutPaths = new Set<string>();
-
-    const safeMtime = (p: string): number => {
-      try {
-        return fs.statSync(p).mtimeMs;
-      } catch {
-        return 0;
-      }
-    };
-    let files: string[] = [];
     try {
-      files = fs
-        .readdirSync(home)
-        .filter((f) => /^state_\d+\.sqlite$/.test(f))
-        .map((f) => path.join(home, f))
-        .sort((a, b) => safeMtime(b) - safeMtime(a));
+      db = new DatabaseSync(files[0]);
+      db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
+      const aliases = ['main'];
+      for (let i = 1; i < files.length; i++) {
+        const alias = 'state' + i;
+        db.prepare('ATTACH DATABASE ? AS ' + alias).run(files[i]);
+        aliases.push(alias);
+      }
+      db.exec('BEGIN IMMEDIATE');
+      for (const schema of aliases) {
+        const row = db.prepare(`SELECT rollout_path FROM ${schema}.threads WHERE id = ?`).get(sid);
+        if (row?.rollout_path) {
+          const file = String(row.rollout_path);
+          const id = identity(file);
+          if (id !== undefined) rollouts.set(file, id);
+        }
+        const optionalDeletes = [
+          ['thread_spawn_edges', 'parent_thread_id = ? OR child_thread_id = ?', sid, sid],
+          ['thread_read_receipts', 'thread_id = ?', sid],
+          ['session_model_ids', 'session_id = ?', sid],
+        ] as const;
+        for (const [table, predicate, ...params] of optionalDeletes) {
+          if (db.prepare(`SELECT 1 FROM ${schema}.sqlite_master WHERE type = 'table' AND name = ?`).get(table)) {
+            db.prepare(`DELETE FROM ${schema}.${table} WHERE ${predicate}`).run(...params);
+          }
+        }
+        const result = db.prepare(`DELETE FROM ${schema}.threads WHERE id = ?`).run(sid);
+        if (result.changes) deletedRow = true;
+      }
+      if (journal && rollouts.size) {
+        fs.mkdirSync(this.cacheDir, {recursive: true, mode: 0o700});
+        const temp = journal + '.' + process.pid + '.tmp';
+        fs.writeFileSync(temp, JSON.stringify({ sid, home, files: [...rollouts] }), { flag:'wx', mode:0o600 });
+        fs.renameSync(temp, journal);
+      }
+      db.exec('COMMIT');
     } catch {
-      files = [];
-    }
-
-    // Two-phase multi-DB deletion: open & acquire BEGIN IMMEDIATE across ALL state_*.sqlite files first
-    // so a failure in DB2 rolls back DB1 without losing rollout_path on retry!
-    const openDbs: Array<{ file: string; db: DatabaseSync }> = [];
-    let dbHadError = false;
-    try {
-      for (const dbFile of files) {
-        const db = new DatabaseSync(dbFile, { open: true, readOnly: false });
-        openDbs.push({ file: dbFile, db });
-        db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
-        db.exec('BEGIN IMMEDIATE');
-        const row = db.prepare('SELECT rollout_path FROM threads WHERE id = ?').get(sid) as
-          | { rollout_path?: string }
-          | undefined;
-        if (row?.rollout_path) rolloutPaths.add(String(row.rollout_path));
-      }
-      // Phase 2: All DBs acquired write lock cleanly -> execute deletes and commit each DB
-      for (const { db } of openDbs) {
-        try {
-          db.prepare('DELETE FROM thread_spawn_edges WHERE parent_thread_id = ? OR child_thread_id = ?').run(sid, sid);
-        } catch {
-          // table may not exist on older codex builds
-        }
-        try {
-          db.prepare('DELETE FROM thread_read_receipts WHERE thread_id = ?').run(sid);
-        } catch {
-          // ignore
-        }
-        try {
-          db.prepare('DELETE FROM session_model_ids WHERE session_id = ?').run(sid);
-        } catch {
-          // ignore
-        }
-        const res = db.prepare('DELETE FROM threads WHERE id = ?').run(sid);
-        if (Number(res.changes) > 0) deletedRow = true;
-      }
-      for (const { db } of openDbs) {
-        db.exec('COMMIT');
-      }
-    } catch {
-      dbHadError = true;
-      for (const { db } of openDbs) {
-        try {
-          db.exec('ROLLBACK');
-        } catch {
-          // ignore
-        }
-      }
+      try { db?.exec('ROLLBACK'); } catch { /* commit may already have ended */ }
+      return fail('Codex 状态库或会话文件核对失败，尚未清理 rollout 文件。请核对状态后重试。');
     } finally {
-      for (const { db } of openDbs) {
-        try {
-          db.close();
-        } catch {
-          // ignore
-        }
+      db?.close();
+    }
+
+    let deletedFiles = 0;
+    try {
+      for (const [file, expected] of rollouts) {
+        const actual = identity(file);
+        if (actual === undefined) continue;
+        if (actual !== expected) throw new Error('Rollout changed');
+        fs.unlinkSync(file);
+        deletedFiles++;
       }
+      if (journal) fs.rmSync(journal, { force: true });
+    } catch {
+      return fail('Codex 状态库已清理，部分会话文件尚未删除，请核对后重试。', deletedFiles);
     }
-
-    // Do NOT delete rollout .jsonl files if ANY state DB failed (all DB transactions rolled back cleanly for retry)
-    if (dbHadError) {
-      return { ok: false, deletedFiles: 0, error: '部分 Codex 状态库写入失败或被锁定，已全部回滚并保留 rollout 文件以便重试。' };
-    }
-
-    // Only delete the exact rollout path recorded for this thread row in Codex's own database.
-    // Never sweep directories by substring, and never follow symlinks or delete outside real CODEX_HOME.
-    const removeIfInsideCodex = (targetPath: string) => {
-      if (!targetPath) return;
-      const abs = path.resolve(targetPath);
-      try {
-        const st = fs.lstatSync(abs);
-        if (st.isSymbolicLink() || !st.isFile()) return;
-        const realParent = fs.realpathSync(path.dirname(abs));
-        const realTarget = path.join(realParent, path.basename(abs));
-        if (!realTarget.startsWith(realHome + path.sep)) return;
-        fs.unlinkSync(realTarget);
-        deletedFiles += 1;
-      } catch {
-        // ignore
-      }
-    };
-    if (deletedRow) {
-      for (const rp of rolloutPaths) removeIfInsideCodex(rp);
-    }
-
     return { ok: deletedRow || deletedFiles > 0, deletedFiles };
   }
 }

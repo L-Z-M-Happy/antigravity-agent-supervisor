@@ -1,0 +1,28 @@
+name: Supervisor verification
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - name: Rebuild and compare prebuilt files
+        run: |
+          npm run build
+          git diff --exit-code -- dist/server.mjs dist/notifier.mjs ui/app.html
+      - name: Test the panel, MCP server, lifecycle and installer
+        run: |
+          export CHROME_BIN="$(command -v google-chrome)"
+          "$CHROME_BIN" --version
+          npm test

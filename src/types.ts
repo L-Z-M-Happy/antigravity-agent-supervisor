@@ -46,6 +46,7 @@ export interface TaskStreamVersions {
   events: number;
   plan: number;
   text: number;
+  textLength?: number;
   diffs: number;
   usage: number;
   meta: number;
@@ -353,6 +354,7 @@ export interface SupervisorSnapshot {
   conversationId: string;
   conversationTitle?: string;
   historyScope: 'current';
+  hasMore?: boolean;
   query: string;
   focusDispatchId?: string;
   executors: {
@@ -375,7 +377,7 @@ export interface SupervisorSnapshot {
   notifierActive?: boolean;
 }
 
-/** Only returned to the explicit all-conversations view in the cleanup dialog. */
+/** Scoped cleanup summary, without prompts or full task details. */
 export interface DispatchConversation {
   conversationId: string;
   title: string;
@@ -387,5 +389,7 @@ export interface DispatchConversation {
     cwd: string;
     status: TaskStatus;
     turnCount: number;
+    busy?: boolean;
+    nativeDeletable?: boolean;
   }>;
 }

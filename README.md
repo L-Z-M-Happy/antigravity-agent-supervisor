@@ -8,7 +8,7 @@
 
 <p>
   <a href="#快速安装">
-    <img src="https://img.shields.io/badge/version-v1.1.0-4285F4?style=for-the-badge&labelColor=111116" alt="Version v1.1.0" />
+    <img src="https://img.shields.io/badge/version-v1.2.0-4285F4?style=for-the-badge&labelColor=111116" alt="Version v1.2.0" />
   </a>
   <img src="https://img.shields.io/badge/Codex-app--server-34A853?style=for-the-badge&labelColor=111116" alt="Codex app-server" />
   <img src="https://img.shields.io/badge/OpenCode-v2%20SSE-FBBC04?style=for-the-badge&labelColor=111116" alt="OpenCode v2 SSE" />
@@ -101,11 +101,28 @@
 
 在目标反重力对话中打开监管器或派单。即便多个对话共用一个项目，侧栏、搜索、轮次、审批和任务计数也只显示当前对话的记录。未收到对话 ID 时，面板会等待绑定，避免凭最近活跃时间选错对话。
 
-1. 点击右上角垃圾桶打开「会话管理」。默认只管理当前对话和目录。
+1. 点击右上角垃圾桶打开「会话管理」。默认只管理当前对话和目录。侧栏默认加载最近 200 轮，可继续加载历史。运行中、待确认、待审批及压缩中的任务会额外显示。会话管理独立统计完整范围，确认前请核对会话和轮次数量。
 2. 勾选「查看所有派单对话」，按反重力对话分组查看所有目录中的 Codex 和 OpenCode 派单。关闭弹窗或切换对话后自动恢复当前范围。
 3. 点击「清除所有派单对话」并再次确认。全局清理默认只清除插件记录和附件副本，保留 Worktree 文件。若还想同步删除本插件创建的原生会话，需单独勾选。运行中任务及其关联记录会保留。反重力聊天本身不会被删除。
 
-删除记录后将无法从该记录合回 Worktree，请先处理需要合回的修改。若预览后派单范围发生变化，刷新列表并重新确认。
+单条及批量清理默认保留原生会话。需要同步删除时，在「会话管理」中单独勾选。清理开始前会核对预览，范围变化时需重新确认。开始后新增的派单不加入本次清理。同一原生会话清理期间无法续跑、压缩或分叉。清理中断或结果尚未确认时，先核对原生会话，再在面板重试清理。删除记录后将无法从该记录合回 Worktree，请先处理需要合回的修改。
+
+### 组件更新
+
+点击顶部「组件更新」可查看 Agent 监管器、Codex CLI 和 OpenCode CLI 的当前版本、安装来源、更新说明和检查时间。有新版时图标显示红点。选择单项「更新」或「全部更新」，核对版本和来源后点「确认安装」。批量更新依次处理 Codex、OpenCode、监管器，自动跳过不可更新的项目。更新监管器后请重新打开面板。
+
+- 默认在服务启动和面板打开时后台检查正式版。多个窗口共用 30 分钟缓存，失败后留出 2 分钟再自动重试。手动「检查更新」可跳过缓存。「包含预发布版」默认关闭。关闭「启动时检查更新」后仍可手动检查。设置在本机共享。
+- 自动检查只向三个固定 GitHub 仓库查询公开 Release 信息，不上传任务、对话、文件或登录凭据，不会自动安装。离线或被限流时仍可派单。使用代理时，建议使用支持 `proxyEnv` 的 Node.js 版本。设置 `AGENT_SUPERVISOR_DISABLE_AUTO_CHECK=1` 可禁用后台联网检查。
+- 有任务执行、等待审批、会话操作或其他窗口仍在使用目标组件时，请等待完成或释放空闲进程。更新会自动释放当前实例的空闲 OpenCode 服务。请先结束独立终端启动的同一 CLI，更新期间请勿退出反重力。安装失败会显示结果，不自动降级、回滚或重装。
+- 仅从面板确认后安装。执行器更新完成后会复核版本、在隔离目录验证原生模型接口并让各窗口刷新能力缓存。若接口验证失败，文件可能已经更新，请按面板提示核查。
+
+| 组件 | 支持的更新来源 |
+|---|---|
+| [Agent 监管器](https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases) | 标准插件安装目录。只接受对应 Release 的 `antigravity-agent-supervisor.tar.gz` 或带 `-v版本号` 的同名安装包，核对 GitHub 返回的 SHA-256、目录结构、版本和文件清单。替换前保留旧目录，不执行压缩包中的安装脚本。 |
+| [Codex CLI](https://github.com/openai/codex/releases) | 可核实的 npm、Bun、pnpm 全局安装，使用原管理器安装明确版本的 `@openai/codex`。 |
+| [OpenCode CLI](https://github.com/anomalyco/opencode/releases) | OpenCode 2 的 `~/.opencode/bin/opencode` 独立安装，或可核实的 `@opencode/cli` 全局安装。需要可用的 npm 获取对应平台包。独立版保持在原路径。 |
+
+一键更新 CLI 主要支持 Linux 和 macOS 上可验证的安装布局。Homebrew、旧版 `opencode-ai`、来源不明或无写权限时会提示手动处理。不会自动提权。GitHub Release 与 npm 平台包可能存在发布时间差，遇到未发布的目标包请稍后重试。
 
 ### 资源监控与自动回收
 
@@ -120,7 +137,11 @@
 - 上表的空闲期限作用于 OpenCode。原生服务只在需要时启动，统计优先复用已经运行的服务。Codex 每轮结束回收对应进程。调整模式会保存到监管器的 SQLite 设置，其他实例在后续请求中读取。若配置了 AGENT_SUPERVISOR_OPENCODE_INSPECT_IDLE_MS 或 AGENT_SUPERVISOR_OPENCODE_IDLE_MS，面板以实际生效的毫秒参数为准。
 - 「释放空闲进程」只释放当前实例空闲的 OpenCode 服务。运行、等待审批、压缩及处理请求时不允许强制回收。关闭资源弹窗或隐藏面板不取消任务。
 - 退出监管器时停止新请求、回收本实例管理的进程、同步任务状态。中断未确认时继续占用写目录。若提示退出异常，请先核对 PID 与实际工作目录，再安排写任务。
-- 最近活动记录按 260 条和约 2 MiB 两个上限保留，完成回复与 Diff 独立保存。无变化时增量查询从 160 ms 逐步放慢到 640 ms，收到变化后恢复。
+- 最近活动记录按 260 条和约 2 MiB 两个上限保留，完成回复与 Diff 独立保存。连续更新时只发送变化的事件和新增文本，版本不一致时重新同步。无变化时增量查询从 160 ms 逐步放慢到 640 ms，收到变化后恢复。
+
+- OpenCode 提交确认中断后会显示「待核实」，继续检查原生会话并保留目录占用。请勿重复发单。Codex 等本轮进程组关闭后才核验最终文件变化和释放写入占用。
+- 在 Linux 上，重启后会核对上次监管器登记的进程组、系统启动标识和进程启动时间。仅对确认属于已退出实例的独立进程组自动回收。身份或退出状态无法确认时保留占用，并在资源面板显示警告。旧版未登记的进程无法追溯，其他系统上的自动恢复能力也可能受限。
+- 手动压缩由后台跟踪，同一原生会话同时只允许一个操作。Codex 有运行轮次时先排队。关闭面板不取消已启动的压缩。服务意外中断后，重启会核对原操作的归属和进程状态。
 
 ### 侧边栏附件
 
@@ -138,13 +159,14 @@
 
 - Git 项目使用独立临时索引记录派单前后差异，完成后保存本轮快照。可切换到当前工作区查看后续编辑。子目录只显示授权范围内的路径。若有外部程序同时改动文件，快照不能判断具体修改人。
 - 超出补丁预览限制时显示警告和文件清单，Git 读取失败时提示人工核对。非 Git 目录依赖执行器报告。计划进度保留执行器最后一次上报的状态。
-- 工作树合回按隔离以来的累计改动处理。新增文件与已跟踪变更一起预检，冲突时保留工作树。删除历史不会删除工作树。工作树清理后，若原生会话仍指向旧目录，请在正确目录新建会话。
+- 点击「预览合回」查看实际将应用的累计变化，包括其他轮次、手动编辑和提交。确认后选择「应用并保留工作树」。源文件或目标内容变化时需要重新预览。工作树的 Git 管理目录中会以仅当前用户可读写的权限保存已应用的累计补丁，后续只应用新增差异，正常删除工作树时一并移除。
+- 单独点击「清理 Worktree」核对未合回的内容，再点「确认丢弃并清理」。如含忽略文件、嵌套仓库、独有提交或无法核对的暂存内容，面板会拦截清理。请先保存需要保留的文件和提交。工作树清理后，若原生会话仍指向旧目录，请在正确目录新建会话。
 - OpenCode 仅允许从最新轮次暂存回滚。在侧栏核对目标消息及文件后再确认提交。停止请求未获确认时保持监管，请等待或重试。
 - 新提交的表单回答不再写入答复摘要。升级不会追溯清除旧版已保存的回答。
 
 ## 快速安装
 
-**环境要求**：Google Antigravity · `Node.js >= 22` · 本机已安装并登录 `codex` 或 `opencode`（至少其一）
+**环境要求**：Google Antigravity · `Node.js >= 22` · Node 需要支持内置 `node:sqlite` 的 `DatabaseSync` 和 `StatementSync.iterate` · 本机已安装并登录 `codex` 或 `opencode`（至少其一）
 
 <table>
   <tr>
@@ -165,17 +187,19 @@ bash install.sh</code></pre>
   </tr>
 </table>
 
+安装器会先检查运行文件和版本，再替换安装目录。原安装备份在 `~/.gemini/config/plugin-backups/agent-supervisor/` 下，实际路径以安装输出为准。派单数据单独保存，不随安装目录替换。
+
 > [!TIP]
 > **安装后启用两项开关即可体验完整能力**
 > 1. 在 Antigravity 插件管理中确认已启用 **Agent监管器**（安装路径 `~/.gemini/config/plugins/agent-supervisor`）。
 > 2. 在 Sidecar 管理中启用 **Agent监管器完成通知**，开启零轮询任务完成/审批自动回报。
-> 3. 在目标反重力对话中打开监管器或派单。升级后重载插件，关闭旧面板并重新打开。鼠标悬停右上角刷新按钮，确认显示「已连接服务 v1.1.0」。如果提示版本不匹配，请在插件管理中停用后重新启用监管器，并重启完成通知 Sidecar。
+> 3. 在目标反重力对话中打开监管器或派单。升级后重载插件，关闭旧面板并重新打开。鼠标悬停右上角刷新按钮，确认显示「已连接服务 v1.2.0」。如果提示版本不匹配，请在插件管理中停用后重新启用监管器，并重启完成通知 Sidecar。
 
 <p align="center"><img src="./assets/divider.svg" alt="" width="100%" /></p>
 
 ## MCP 工具
 
-共注册 **24 个 MCP 工具**，其中 8 个供模型与面板共用，16 个仅供面板调用。
+共注册 **25 个 MCP 工具**，其中 8 个供模型与面板共用，17 个仅供面板调用。
 
 <details open>
 <summary><strong>查看常用 MCP 工具清单（8 个）</strong></summary>
@@ -193,7 +217,7 @@ bash install.sh</code></pre>
 | `set_executor` | 切换当前对话默认执行器（`codex` / `opencode` / `ask`） |
 | `list_models` | 读取本机 Codex / OpenCode 全部可用模型、思考档位、能力与额度 |
 
-<sub>面板内部专用工具（对模型隐藏）包括 <code>ui_handshake</code> · <code>resource_monitor</code> · <code>stage_attachment</code> · <code>reply_question</code> · <code>list_dispatch_conversations</code> · <code>poll_state</code> · <code>stream_task</code> · <code>save_settings</code> · <code>confirm_pending</code> · <code>compact_context</code> · <code>fork_session</code> · <code>run_opencode_action</code> · <code>delete_task</code> · <code>apply_worktree</code> · <code>clear_sessions</code> · <code>get_session_history</code></sub>
+<sub>面板内部专用工具（对模型隐藏）包括 <code>ui_handshake</code> · <code>manage_updates</code> · <code>resource_monitor</code> · <code>stage_attachment</code> · <code>reply_question</code> · <code>list_dispatch_conversations</code> · <code>poll_state</code> · <code>stream_task</code> · <code>save_settings</code> · <code>confirm_pending</code> · <code>compact_context</code> · <code>fork_session</code> · <code>run_opencode_action</code> · <code>delete_task</code> · <code>apply_worktree</code> · <code>clear_sessions</code> · <code>get_session_history</code></sub>
 
 </details>
 

@@ -422,6 +422,10 @@ const MAX_API_BYTES = 8 * 1024 * 1024;
 const MAX_PATCH_CHARS = 28_000;
 const MAX_DIFF_CHARS = 220_000;
 
+// A transport failure (including a 5xx from a command handler) can arrive
+// after OpenCode has accepted a write. Only a definite refusal is terminal.
+class OpenCodeRefusal extends Error {}
+
 // Copy the short result instead of holding on to a large response through a V8 slice.
 function excerpt(text: string, limit: number, tail = false): string {
   if (text.length <= limit) return text;
@@ -504,6 +508,36 @@ export class OpenCodeBridge {
 
   setOnCacheUpdated(fn: (() => void) | null): void {
     this.onCacheUpdated = fn;
+  }
+
+  invalidateAfterUpdate(): void {
+    this.clearDeferredBg();
+    this.inspectGen++;
+    this.inspectInFlight = null;
+    this.inspectBackoffUntilMs = 0;
+    this.cachedInspect = null;
+    this.cliPathCache = null;
+    this.statsCache = null;
+    this.modelContextMap.clear();
+    this.warmedDirs.clear();
+    this.onCacheUpdated?.();
+  }
+
+  knownCliVersion(file: string): string | null {
+    if (this.cliPathCache?.path === file && this.cliPathCache.version) return this.cliPathCache.version;
+    const status = this.cachedInspect?.status;
+    return status?.path === file ? status.version : null;
+  }
+
+  async verifyUpdate(cliPath: string, version: string): Promise<void> {
+    this.cliPathCache = {path:cliPath, version, checkedMs: Date.now()};
+    const release = this.beginDaemonOp(false);
+    try {
+      await this.ensureServer();
+      const dir = new URLSearchParams({'location[directory]':this.processes.isolatedChild?.cwd || os.homedir()});
+      const result = await this.apiRequest<{data?:unknown[]}>('GET', '/api/model?' + dir);
+      if (!Array.isArray(result?.data)) throw new Error('OpenCode 模型接口不兼容。');
+    } finally { release(); }
   }
 
   private cacheFile(): string {
@@ -759,7 +793,13 @@ export class OpenCodeBridge {
         fail(error);
         if (this.serverProc !== proc) return;
         this.disconnect();
-        this.endSessions('session.execution.failed', error);
+        // The server wrapper may close while its workers are still exiting.
+        // Keep old sessions attached until their whole process group is gone.
+        const stopping = this.processes.stop(proc, 0, 500).then(() => {
+          if (!this.processes.closing) this.endSessions('session.execution.failed', error);
+          if (this.stopping === stopping) this.stopping = null;
+        });
+        this.stopping = stopping;
       });
     });
   }
@@ -955,8 +995,9 @@ export class OpenCodeBridge {
             if (done) return;
             text += decoder.decode();
             const code = res.statusCode ?? 0;
-            if (code >= 400) {
-              return settleReject(new Error(`OpenCode API ${method} ${apiPath} HTTP ${code}: ${excerpt(text, 300)}`));
+            if (code < 200 || code >= 300) {
+              const Failure = code >= 400 && code < 500 && code !== 408 ? OpenCodeRefusal : Error;
+              return settleReject(new Failure(`OpenCode API ${method} ${apiPath} HTTP ${code}: ${excerpt(text, 300)}`));
             }
             if (!text.trim() || code === 204) return settleResolve(undefined as T);
             try {
@@ -1609,6 +1650,7 @@ export class OpenCodeBridge {
     const releaseOp = this.beginDaemonOp(true);
     let baselineUsage: ContextUsage | null = null;
     let baselineMessageId = '';
+    let haveBaselineMessage = false;
     try {
       await this.ensureServer();
       baselineUsage = await this.getSessionContextUsage(sessionId, { allowSpawn: false }).catch(() => null);
@@ -1620,6 +1662,7 @@ export class OpenCodeBridge {
           4000,
         );
         const first = Array.isArray(res?.data) ? res.data[0] : null;
+        haveBaselineMessage = Array.isArray(res?.data);
         if (first && String(first.type || '') === 'compaction') baselineMessageId = String(first.id || '');
       } catch {
         // Baseline lookup is only a fallback optimization.
@@ -1628,7 +1671,8 @@ export class OpenCodeBridge {
       releaseOp();
       throw err;
     }
-    const baselineCompactions = baselineUsage?.compactions ?? 0;
+    const baselineCompactions = baselineUsage?.compactions;
+    const requestStartedAt = Date.now();
 
     let settled = false;
     let resolveDone!: (usage: ContextUsage | null) => void;
@@ -1637,6 +1681,8 @@ export class OpenCodeBridge {
       resolveDone = res;
       rejectDone = rej;
     });
+    // A failure event can precede the HTTP reply and thus the caller's
+    // subscription. Keep the rejection on the original promise for the caller.
     void done.catch(() => {});
 
     let timeoutTimer: NodeJS.Timeout | null = null;
@@ -1693,6 +1739,7 @@ export class OpenCodeBridge {
       dispatchId: `compact-${Date.now().toString(36)}`,
       sessionId,
       onEvent: (evt) => {
+        if (evt.created && Number(evt.created) < requestStartedAt) return;
         const type = String(evt.type || '');
         const data = (evt.data && typeof evt.data === 'object' ? evt.data : {}) as Record<string, unknown>;
         if (data.sessionID && String(data.sessionID) !== sessionId) return;
@@ -1724,7 +1771,7 @@ export class OpenCodeBridge {
       void (async () => {
         try {
           const usage = await this.getSessionContextUsage(sessionId, { allowSpawn: false }).catch(() => null);
-          if (usage && usage.compactions > baselineCompactions) {
+          if (usage && baselineCompactions !== undefined && usage.compactions > baselineCompactions) {
             settleOk(usage);
             return;
           }
@@ -1738,6 +1785,7 @@ export class OpenCodeBridge {
           if (!first || String(first.type || '') !== 'compaction') return;
           const msgId = String(first.id || '');
           if (!msgId || msgId === baselineMessageId) return;
+          if (!haveBaselineMessage && !(messageTime(first) >= requestStartedAt)) return;
           const status = String(first.status || '');
           if (status === 'running') {
             notifyStarted();
@@ -1755,9 +1803,13 @@ export class OpenCodeBridge {
     try {
       await this.apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/compact`, { delivery: 'steer' });
     } catch (err) {
-      const error = err instanceof Error ? err : new Error(String(err));
-      settleErr(error);
-      throw error;
+      // A lost acknowledgement can accompany a live native compaction.
+      // Keep the listener and poller until the operation settles or times out.
+      if (!settled && (err instanceof OpenCodeRefusal || !this.isServerAlive())) {
+        const error = err instanceof Error ? err : new Error(String(err));
+        settleErr(error);
+        throw error;
+      }
     }
 
     return {
@@ -1878,9 +1930,9 @@ export class OpenCodeBridge {
     let listener: ActiveSessionListener | null = null;
     let pollTimer: NodeJS.Timeout | null = null;
     let pollInFlight = false;
-    let consecutivePollErrors = 0;
     let consecutiveReconcileErrors = 0;
     let promptSentMs = 0;
+    let unconfirmedSince = 0;
     let prevTimeIdle = 0;
     let priorLastAssistantId = '';
     let sawBusySincePrompt = false;
@@ -1891,6 +1943,16 @@ export class OpenCodeBridge {
     let hasNativePlan = false;
     let lastPlanSig = '';
     let currentPlanSteps: PlanStep[] = [];
+
+    const reportUnconfirmed = (since: number) => {
+      if (finished || this.processes.closing) return;
+      unconfirmedSince = since;
+      callbacks.onEvent({
+        id: 'oc-delivery-' + since, ts: since, kind: 'info', status: 'running',
+        title: 'OpenCode 提交结果待核实',
+        text: '未收到有效的提交确认，已保留目录占用，正在核对原生会话。请勿重复发送。',
+      });
+    };
 
     const emitPlan = (steps: PlanStep[], isNative: boolean, explanation?: string) => {
       if (!steps.length) return;
@@ -2141,12 +2203,29 @@ export class OpenCodeBridge {
       return this.getSessionDiff(sessionId, { allowSpawn: false }).catch(() => null);
     };
 
-    const finish = async (status: 'completed' | 'aborted' | 'failed', errMsg = '') => {
+    const finish = async (status: 'completed' | 'aborted' | 'failed', errMsg = '', fromEvent = false) => {
       if (submitting) await submitting.catch(() => {});
       if (finished) return;
+      if (fromEvent && unconfirmedSince && this.isServerAlive()) {
+        // A replayed SSE terminal marker may describe the previous request.
+        // The new input could be awaiting delivery or already writing files.
+        try {
+          if ((await readInbox()).length) return;
+          const state = await this.readSession(sessionId);
+          if (finished || busyTime(state) > idleTime(state) || idleTime(state) < unconfirmedSince) return;
+        } catch {
+          return; // keep polling, or let process close resolve the turn
+        }
+      }
       finished = true;
       detach();
       try {
+        if (unconfirmedSince) callbacks.onEvent({
+          id: 'oc-delivery-' + unconfirmedSince, ts: unconfirmedSince, kind: 'info',
+          status: status === 'completed' ? 'ok' : 'error',
+          title: 'OpenCode 提交确认曾中断，本轮已结束',
+          text: '监管器没有自动重发请求。请核对本轮回复和文件变更。',
+        });
         if (!this.processes.closing && (openPermissions.size > 0 || openForms.size > 0)) {
           await cleanupPendingOnDaemon(status === 'aborted' ? 'Interrupted by user' : 'Task finished', 1500);
         }
@@ -2412,9 +2491,9 @@ export class OpenCodeBridge {
       } else if (type === 'session.execution.started' || type === 'session.busy') {
         sawBusySincePrompt = true;
       } else if (type === 'session.execution.succeeded') {
-        void finish('completed');
+        void finish('completed', '', true);
       } else if (type === 'session.execution.interrupted') {
-        void finish('aborted');
+        void finish('aborted', '', true);
       } else if (type === 'session.execution.failed') {
         const errText =
           typeof data.error === 'string'
@@ -2422,7 +2501,7 @@ export class OpenCodeBridge {
             : data.error && typeof data.error === 'object'
               ? String((data.error as Record<string, unknown>).message || JSON.stringify(data.error))
               : 'OpenCode 执行失败';
-        void finish('failed', errText);
+        void finish('failed', errText, true);
       }
     };
 
@@ -2430,7 +2509,7 @@ export class OpenCodeBridge {
       const idle = idleTime(session);
       const busy = busyTime(session);
       if (busy >= promptSentMs && busy > prevTimeIdle) sawBusySincePrompt = true;
-      if (idle < busy || idle <= prevTimeIdle || idle < promptSentMs) return false;
+      if (idle < busy || idle <= prevTimeIdle || idle < Math.max(promptSentMs, unconfirmedSince)) return false;
       let outcome = session.outcome || session.idleOutcome || session.idle_outcome;
       if (!outcome) {
         const marker = await this.latestMessage(sessionId, 'idle').catch(() => undefined);
@@ -2444,35 +2523,53 @@ export class OpenCodeBridge {
       return true;
     };
 
+    // Query only the original session, never replay a POST to find out whether
+    // it was accepted. An older idle timestamp cannot acknowledge this turn.
+    const readInbox = async () => {
+      const inbox = await this.apiRequest<{ data?: NativeMessage[] }>('GET',
+        `/api/session/${encodeURIComponent(sessionId)}/inbox`, undefined, 4000);
+      if (!Array.isArray(inbox?.data)) throw new Error('无法核实 OpenCode 收件箱。');
+      return inbox.data;
+    };
+
     const poll = async () => {
-      if (finished || !sessionId || pollInFlight) return;
+      if (finished || !sessionId || pollInFlight || submitting || this.processes.closing) return;
       pollInFlight = true;
       try {
         const session = await this.readSession(sessionId);
-        consecutivePollErrors = 0;
         const reconciled = await reconcilePendingQuestions(sessionId);
         if (finished) return;
         consecutiveReconcileErrors = reconciled ? 0 : consecutiveReconcileErrors + 1;
         if ((openPermissions.size || openForms.size) && consecutiveReconcileErrors < 3) return;
+        if (unconfirmedSince) {
+          const inbox = await readInbox();
+          const user = inbox.find(m => m.type === 'user' && messageTime(m) >= unconfirmedSince)
+            ?? await this.latestMessage(sessionId, 'user').catch(() => undefined);
+          if (finished) return;
+          if (user && messageTime(user) >= unconfirmedSince) recordQueuedMessage(user);
+          if (inbox.length || !reconciled || openPermissions.size || openForms.size) return;
+          // The inbox may have drained since readSession(). Require another
+          // snapshot after it drains, even if a prior turn had a known outcome.
+          await evaluateIdle(await this.readSession(sessionId));
+          return;
+        }
         if (await evaluateIdle(session)) return;
         // /command returns 204 for both synchronous commands and queued prompts.
         // An empty inbox and two quiet polls distinguish immediate commands
         // from model work. Never treat a busy session or unknown inbox as done.
         if (opts.slashCommand && !sawBusySincePrompt && reconciled && busyTime(session) <= idleTime(session)) {
-          const inbox = await this.apiRequest<{ data?: unknown[] }>('GET', `/api/session/${encodeURIComponent(sessionId)}/inbox`);
+          const inbox = await readInbox();
           if (finished || sawBusySincePrompt) return;
-          if (inbox?.data?.length === 0) {
+          if (inbox.length === 0) {
             if (++commandQuietPolls >= 2) {
               textBuf ||= 'OpenCode 已接受该命令，未产生新的模型轮次。';
               void finish('completed');
             }
           } else commandQuietPolls = 0;
         }
-      } catch (err) {
-        consecutivePollErrors += 1;
-        if (consecutivePollErrors >= 5 && (!this.serverProc || this.serverProc.exitCode !== null)) {
-          void finish('failed', err instanceof Error ? err.message : 'OpenCode 服务连接断开');
-        }
+      } catch {
+        // A failed GET is not a terminal event. The managed daemon's close
+        // handler ends sessions after its process tree exits.
       } finally {
         pollInFlight = false;
       }
@@ -2484,6 +2581,12 @@ export class OpenCodeBridge {
         lastQueuedId = queued.id;
         callbacks.onSessionReady(sessionId, queued.id);
       }
+    };
+    const recordPromptReceipt = (res: { data?: { id?: string; sessionID?: string } }) => {
+      if (!res?.data?.id || (res.data.sessionID && res.data.sessionID !== sessionId)) {
+        throw new Error('未收到有效的 OpenCode 提交确认。');
+      }
+      recordQueuedMessage(res.data);
     };
 
     void (async () => {
@@ -2574,10 +2677,18 @@ export class OpenCodeBridge {
           ? this.apiRequest<void>('POST', `/api/session/${encodeURIComponent(sessionId)}/command`, {
               name: command.name.replace(/^\//, ''), text: command.text, delivery: 'steer',
             })
-          : this.sendPrompt(sessionId, prompt, 'steer', opts.attachments).then((res) => recordQueuedMessage(res?.data));
-        await submitting;
+          : this.sendPrompt(sessionId, prompt, 'steer', opts.attachments).then(recordPromptReceipt);
+        try {
+          await submitting;
+        } catch (err) {
+          if (err instanceof OpenCodeRefusal && !sawBusySincePrompt && !lastQueuedId) throw err;
+          reportUnconfirmed(promptSentMs);
+        }
         submitting = undefined;
-        if (!finished) pollTimer = setInterval(() => void poll(), 3000);
+        if (!finished && !this.processes.closing) {
+          pollTimer = setInterval(() => void poll(), 3000);
+          if (unconfirmedSince) void poll();
+        }
       } catch (err) {
         submitting = undefined;
         if (!finished) void finish('failed', err instanceof Error ? err.message : String(err));
@@ -2590,25 +2701,29 @@ export class OpenCodeBridge {
         return sessionId;
       },
       steer: async (message: string, delivery: 'steer' | 'queue' = 'steer', attachments?: StoredAttachment[]) => {
+        if (unconfirmedSince) return { ok: false, error: 'OpenCode 正在核对上次提交，请暂勿重复发送。' };
         if (finished || !sessionId || !promptSentMs || submitting || stopPending) {
           return { ok: false, error: '当前 OpenCode 会话未就绪、正在停止或已结束' };
         }
+        const sent = Date.now();
         try {
-          const res = await this.sendPrompt(sessionId, message, delivery, attachments);
-          recordQueuedMessage(res?.data);
-          if (finished) return { ok: true };
-          callbacks.onEvent({
-            id: `oc-steer-${Date.now()}`,
-            ts: Date.now(),
-            kind: 'steer',
-            title: delivery === 'queue' ? '已加入排队指令' : '插队指令已送达',
-            text: message,
-            status: 'ok',
-          });
-          return { ok: true };
+          submitting = this.sendPrompt(sessionId, message, delivery, attachments).then(recordPromptReceipt);
+          await submitting;
         } catch (err) {
-          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+          if (err instanceof OpenCodeRefusal) return { ok: false, error: err.message };
+          reportUnconfirmed(sent);
+          // Do not allow the coordinator to fall back to a new dispatch or
+          // remove attachment copies that this session may already be reading.
+          throw new Error('OpenCode 插队提交结果待核实，已保留附件，请勿重复发送。');
+        } finally {
+          submitting = undefined;
         }
+        if (!finished) callbacks.onEvent({
+          id: `oc-steer-${sent}`, ts: sent, kind: 'steer',
+          title: delivery === 'queue' ? '已加入排队指令' : '插队指令已送达',
+          text: message, status: 'ok',
+        });
+        return { ok: true };
       },
       interrupt: async () => {
         if (finished) return;
@@ -2621,7 +2736,7 @@ export class OpenCodeBridge {
         }
         stopPending = true;
         try {
-          if (submitting) await submitting;
+          if (submitting) await submitting.catch(() => {});
           if (finished) return;
           const res = await this.apiRequest<{ interrupted?: boolean }>(
             'POST', `/api/session/${encodeURIComponent(sessionId)}/interrupt`, {}, 5000,
@@ -2632,7 +2747,19 @@ export class OpenCodeBridge {
           if (res?.interrupted === true) {
             for (let i = 0; i < 10 && !finished; i++) await new Promise((r) => setTimeout(r, 100));
           }
-          if (!finished) await evaluateIdle(await this.readSession(sessionId));
+          if (!finished && unconfirmedSince) {
+            // A request may have failed before reaching the daemon. Only an
+            // explicit stop, an empty inbox and an idle session may release it
+            // without a fresh execution marker in this case.
+            const inbox = await readInbox();
+            const session = await this.readSession(sessionId);
+            if (!inbox.length && busyTime(session) <= idleTime(session)) {
+              if (res?.interrupted === false && !sawBusySincePrompt &&
+                  !openPermissions.size && !openForms.size && idleTime(session) < unconfirmedSince) {
+                await finish('aborted');
+              } else await evaluateIdle(session);
+            }
+          } else if (!finished) await evaluateIdle(await this.readSession(sessionId));
           if (!finished) throw new Error('尚未收到当前轮次的停止确认');
         } catch (err) {
           if (!finished) {
@@ -2680,165 +2807,127 @@ export class OpenCodeBridge {
   ): Promise<{ ok: boolean; error?: string }> {
     const sid = (sessionId || '').trim();
     if (!sid || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/.test(sid)) return { ok: false };
-    let apiDeleted = false;
-    let hadError = false;
     const dbPath = opencodeDbPath();
+    const unavailable = { ok: false, error: '无法确认 OpenCode 数据库，已保留监管器记录。' };
+    const reserved = { ok: false, error: 'OpenCode 会话正在使用或仍有关联派单，已保留记录。' };
+    if (!fs.existsSync(dbPath) || !fs.lstatSync(dbPath).isFile()) return unavailable;
+    const protectedSession = (id: string) => this.sessionListeners.has(id) || canDeleteSessionId?.(id) === false;
+    if (protectedSession(sid)) return reserved;
+    const subtree = (db: DatabaseSync) => {
+      const cols = new Set(db.prepare('PRAGMA table_info(session_v2)').all().map(r => r.name));
+      const busy = cols.has('time_busy') && cols.has('time_idle')
+        ? 'coalesce(time_busy,0) > coalesce(time_idle,0)' : '0';
+      return db.prepare(`
+        WITH RECURSIVE sub(id) AS (
+          SELECT id FROM session_v2 WHERE id = ?
+          UNION
+          SELECT s.id FROM session_v2 s JOIN sub ON s.parent_id = sub.id
+        )
+        SELECT id, parent_id, ${busy} AS busy FROM session_v2 WHERE id IN sub`
+      ).all(sid) as Array<{ id: string; parent_id: string | null; busy: number }>;
+    };
 
-    // Before using OpenCode's recursive HTTP DELETE API, probe the SQLite session tree read-only
-    // to check whether ANY descendant is still referenced by another kept dispatch. If so, skip
-    // HTTP DELETE (which would cascade-wipe protected subtrees) and run selective SQLite deletion below.
-    // Without a readable session tree a recursive HTTP deletion cannot be scoped
-    // to the sessions included in a cleanup preview.
-    let hasProtectedDescendant = Boolean(canDeleteSessionId && !fs.existsSync(dbPath));
-    if (canDeleteSessionId && fs.existsSync(dbPath)) {
-      let roDb: DatabaseSync | null = null;
+    // Do not send a recursive DELETE when the exact subtree cannot be verified.
+    // A rejected or unacknowledged HTTP deletion must never be followed by a
+    // blind second mutation against the underlying native database.
+    if (this.isServerAlive()) {
+      let roDb: DatabaseSync | undefined;
+      let canUseApi = false;
       try {
-        roDb = new DatabaseSync(dbPath, { open: true, readOnly: true });
+        roDb = new DatabaseSync(dbPath, { readOnly: true });
         roDb.exec('PRAGMA busy_timeout = 2000;');
-        const rows = roDb
-          .prepare(
-            `WITH RECURSIVE sub(id) AS (
-               SELECT id FROM session_v2 WHERE id = ?
-               UNION
-               SELECT s.id FROM session_v2 s JOIN sub ON s.parent_id = sub.id
-             )
-             SELECT id FROM sub`,
-          )
-          .all(sid) as Array<{ id?: string }>;
-        if (!rows.length) hasProtectedDescendant = true;
-        for (const r of rows) {
-          const id = String(r.id || '');
-          if (id && id !== sid && !canDeleteSessionId(id)) {
-            hasProtectedDescendant = true;
-            break;
-          }
-        }
+        const rows = subtree(roDb);
+        if (!rows.length) return { ok: false };
+        if (rows.some(r => r.busy)) return reserved;
+        canUseApi = rows.every(r => !protectedSession(r.id));
       } catch {
-        // Fail safe: if we cannot verify descendants read-only, do not fire recursive HTTP DELETE.
-        hasProtectedDescendant = true;
+        return unavailable;
       } finally {
+        roDb?.close();
+      }
+      if (canUseApi) {
+        const releaseOp = this.beginDaemonOp(true);
         try {
-          roDb?.close();
+          await this.apiRequest('DELETE', `/api/session/${encodeURIComponent(sid)}`);
+          return { ok: true };
         } catch {
-          // ignore
+          return { ok: false, error: 'OpenCode 未确认删除成功，请核对原生会话后重试。' };
+        } finally {
+          releaseOp();
         }
       }
     }
 
-    // Only use the HTTP API when the OpenCode daemon is already running and no descendant needs protection;
-    // never spawn a ~500MB resident daemon just to delete a historical session.
-    if (!hasProtectedDescendant && this.isServerAlive()) {
-      const releaseOp = this.beginDaemonOp(true);
-      try {
-        await this.apiRequest('DELETE', `/api/session/${encodeURIComponent(sid)}`);
-        apiDeleted = true;
-      } catch {
-        // Fallback to direct SQLite cleanup below if API is unreachable or returned 404
-      } finally {
-        releaseOp();
+    // No resident service or a protected subtree. Re-read under a write
+    // transaction so a newly referenced descendant cannot be swept up.
+    let db: DatabaseSync | undefined;
+    try {
+      db = new DatabaseSync(dbPath);
+      db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; BEGIN IMMEDIATE');
+      const treeRows = subtree(db);
+      if (protectedSession(sid) || treeRows.some(r => r.busy)) return reserved;
+      const childrenByParent = new Map<string, string[]>();
+      const knownIds = new Set<string>();
+      for (const row of treeRows) {
+        const id = String(row.id || '');
+        const parentId = row.parent_id == null ? '' : String(row.parent_id);
+        if (!id) continue;
+        knownIds.add(id);
+        if (parentId) {
+          const list = childrenByParent.get(parentId) || [];
+          list.push(id);
+          childrenByParent.set(parentId, list);
+        }
       }
-    }
 
-    // Avoid unnecessary SQLite write contention when the live OpenCode daemon already deleted it
-    if (apiDeleted) return { ok: true };
+      // Top-down DFS from sid: stopping at any protected node preserves BOTH the protected node
+      // AND its entire descendant subtree (e.g. P -> A(protected) -> B keeps both A and B intact!).
+      const deletableOrder: string[] = [];
+      const protectedRoots = new Set<string>();
+      const visited = new Set<string>();
+      const walk = (id: string) => {
+        if (!knownIds.has(id) || visited.has(id)) return;
+        visited.add(id);
+        if (id !== sid && protectedSession(id)) {
+          protectedRoots.add(id);
+          return;
+        }
+        deletableOrder.push(id);
+        for (const childId of childrenByParent.get(id) || []) {
+          walk(childId);
+        }
+      };
+      walk(sid);
 
-    if (fs.existsSync(dbPath)) {
-      let db: DatabaseSync | null = null;
-      try {
-        db = new DatabaseSync(dbPath, { open: true, readOnly: false });
-        db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
-        db.exec('BEGIN IMMEDIATE');
-        try {
-          const treeRows = db
-            .prepare(
-              `WITH RECURSIVE sub(id, parent_id) AS (
-                 SELECT id, parent_id FROM session_v2 WHERE id = ?
-                 UNION
-                 SELECT s.id, s.parent_id FROM session_v2 s JOIN sub ON s.parent_id = sub.id
-               )
-               SELECT id, parent_id FROM sub`,
-            )
-            .all(sid) as Array<{ id?: string; parent_id?: string | null }>;
-          const childrenByParent = new Map<string, string[]>();
-          const knownIds = new Set<string>();
-          for (const row of treeRows) {
-            const id = String(row.id || '');
-            const parentId = row.parent_id == null ? '' : String(row.parent_id);
-            if (!id) continue;
-            knownIds.add(id);
-            if (parentId) {
-              const list = childrenByParent.get(parentId) || [];
-              list.push(id);
-              childrenByParent.set(parentId, list);
-            }
-          }
+      // Detach protected roots from their deleted parent BEFORE deleting parent rows.
+      for (const pid of protectedRoots) {
+        db.prepare('UPDATE session_v2 SET parent_id = NULL WHERE id = ?').run(pid);
+      }
 
-          // Top-down DFS from sid: stopping at any protected node preserves BOTH the protected node
-          // AND its entire descendant subtree (e.g. P -> A(protected) -> B keeps both A and B intact!).
-          const deletableOrder: string[] = [];
-          const protectedRoots = new Set<string>();
-          const visited = new Set<string>();
-          const walk = (id: string) => {
-            if (!knownIds.has(id) || visited.has(id)) return;
-            visited.add(id);
-            if (id !== sid && canDeleteSessionId && !canDeleteSessionId(id)) {
-              protectedRoots.add(id);
-              return;
-            }
-            deletableOrder.push(id);
-            for (const childId of childrenByParent.get(id) || []) {
-              walk(childId);
-            }
-          };
-          walk(sid);
-
-          // Detach protected roots from their deleted parent BEFORE deleting parent rows.
-          for (const pid of protectedRoots) {
-            db.prepare('UPDATE session_v2 SET parent_id = NULL WHERE id = ?').run(pid);
-          }
-
-          for (const id of deletableOrder.reverse()) {
-            const auxDeletes = [
-              ['DELETE FROM event_sequence WHERE aggregate_id = ?', [id]],
-              ['DELETE FROM job WHERE session_id = ? OR child_session_id = ?', [id, id]],
-              ['DELETE FROM blob_v2 WHERE session_id = ?', [id]],
-              ['DELETE FROM artifact WHERE session_id = ?', [id]],
-              ['DELETE FROM automation WHERE session_id = ?', [id]],
-            ] as const;
-            for (const [sql, params] of auxDeletes) {
-              try {
-                db.prepare(sql).run(...params);
-              } catch {
-                // ignore optional table/column across OpenCode schema versions
-              }
-            }
-            const res = db.prepare('DELETE FROM session_v2 WHERE id = ?').run(id);
-            if (Number(res.changes) > 0) apiDeleted = true;
-          }
-          db.exec('COMMIT');
-        } catch (err) {
+      for (const id of deletableOrder.reverse()) {
+        const auxDeletes = [
+          ['DELETE FROM event_sequence WHERE aggregate_id = ?', [id]],
+          ['DELETE FROM job WHERE session_id = ? OR child_session_id = ?', [id, id]],
+          ['DELETE FROM blob_v2 WHERE session_id = ?', [id]],
+          ['DELETE FROM artifact WHERE session_id = ?', [id]],
+          ['DELETE FROM automation WHERE session_id = ?', [id]],
+        ] as const;
+        for (const [sql, params] of auxDeletes) {
           try {
-            db.exec('ROLLBACK');
-          } catch {
-            // ignore
+            db.prepare(sql).run(...params);
+          } catch (error) {
+            if (!(error instanceof Error) || !/no such (table|column)/i.test(error.message)) throw error;
           }
-          throw err;
         }
-      } catch (err) {
-        hadError = true;
-        return {
-          ok: false,
-          error: `OpenCode 数据库写入失败：${err instanceof Error ? err.message : String(err)}`,
-        };
-      } finally {
-        try {
-          db?.close();
-        } catch {
-          // ignore
-        }
+        db.prepare('DELETE FROM session_v2 WHERE id = ?').run(id);
       }
+      db.exec('COMMIT');
+      return { ok: knownIds.has(sid) };
+    } catch (err) {
+      return { ok: false, error: `OpenCode 数据库写入失败：${err instanceof Error ? err.message : String(err)}` };
+    } finally {
+      // SQLite rolls back any open transaction, including early exits above.
+      db?.close();
     }
-
-    return { ok: apiDeleted, ...(hadError ? { error: 'OpenCode 原生会话删除失败' } : {}) };
   }
 }

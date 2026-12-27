@@ -12,7 +12,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 // Model-visible tools ONLY. APP_ONLY tools (reply_question / save_settings / clear_sessions / apply_worktree /
 // delete_task / confirm_pending / compact_context / fork_session / run_opencode_action / poll_state / stream_task /
-// get_session_history / list_dispatch_conversations / ui_handshake / resource_monitor / stage_attachment) are explicitly DENIED if a model attempts to invoke them via call_mcp_tool or direct tool call.
+// get_session_history / list_dispatch_conversations / ui_handshake / resource_monitor / manage_updates / stage_attachment) are explicitly DENIED if a model attempts to invoke them via call_mcp_tool or direct tool call.
 const TOOL_NAMES = new Set([
   'open_supervisor',
   'continue_task',

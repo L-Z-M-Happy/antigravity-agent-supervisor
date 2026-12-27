@@ -88,6 +88,9 @@ async function processQueue(): Promise<void> {
   let needsQuickRetry = false;
   const run = (async () => {
     try {
+      // A replacement may overlap this instance during host reload. Only
+      // the elected listener sends. A surviving standby can take over.
+      if (store.getActiveNotifierListener()?.pid !== process.pid) return;
       const nowTick = Date.now();
       if (nowTick - lastMaintenanceMs >= 60_000) {
         lastMaintenanceMs = nowTick;

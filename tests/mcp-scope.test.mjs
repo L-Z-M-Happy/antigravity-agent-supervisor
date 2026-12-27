@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -14,7 +14,7 @@ test('MCP snapshots stay local, including when a different conversation was rece
   const cwd = join(data, 'project');
   mkdirSync(cwd);
   const env = {
-    AGENT_SUPERVISOR_DATA_DIR: data, AGENT_SUPERVISOR_CONVERSATION_DB: join(data, 'summaries.db'),
+    AGENT_SUPERVISOR_DISABLE_AUTO_CHECK:'1', AGENT_SUPERVISOR_DATA_DIR: data, AGENT_SUPERVISOR_CONVERSATION_DB: join(data, 'summaries.db'),
     HOME: data, PATH: data, XDG_DATA_HOME: data, CODEX_HOME: data,
   };
   const client = new Client({ name: 'scope-test', version: '1' });
@@ -49,6 +49,7 @@ test('MCP snapshots stay local, including when a different conversation was rece
   assert.equal(hook('open_supervisor').overwrite.conversation_id, 'chatB');
   assert.equal(hook('list_dispatch_conversations').decision, 'deny');
   assert.equal(hook('clear_sessions').decision, 'deny');
+  assert.equal(hook('manage_updates').decision, 'deny');
   const server = fileURLToPath(new URL('../dist/server.mjs', import.meta.url));
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [server], env, cwd }));
   const { tools } = await client.listTools();
@@ -81,8 +82,17 @@ test('MCP snapshots stay local, including when a different conversation was rece
   assert.deepEqual(unbound.tasks, []);
   assert.doesNotMatch(JSON.stringify(unbound), /chatA|chatB/);
   const handshake = await read('ui_handshake');
-  assert.equal(handshake.serverVersion, '1.1.0');
+  assert.equal(handshake.serverVersion, JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version);
   const auth = { ...scope, _ui_token: handshake.uiToken };
+  assert.deepEqual(tools.find(t => t.name==='manage_updates')._meta.ui.visibility,['app']);
+  for(const action of ['status','check','settings','install']) {
+    assert.ok((await call('manage_updates',{action})).isError);
+  }
+  const updates = await read('manage_updates',{...auth,action:'status'});
+  assert.equal(updates.autoCheck,true);
+  assert.equal(updates.prerelease,false);
+  assert.equal(updates.items.length,3);
+  assert.ok((await call('manage_updates',{...auth,action:'install',components:['codex'],confirmation:'0'.repeat(64)})).isError);
   for (const last_fingerprint of ['', current.fingerprint]) {
     const snapshot = await read('poll_state', { ...auth, history_scope: 'all', last_fingerprint });
     assert.equal(snapshot.historyScope, 'current');

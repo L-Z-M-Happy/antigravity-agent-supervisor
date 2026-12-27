@@ -1,0 +1,244 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { after, test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { buildSync } from 'esbuild';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'supervisor-worktree-'));
+after(() => fs.rmSync(root, { recursive: true, force: true }));
+for (const k in process.env) if (k.startsWith('GIT_')) delete process.env[k];
+Object.assign(process.env, { HOME: root, USERPROFILE: root, GIT_CONFIG_NOSYSTEM: '1', TMPDIR: root });
+const out = path.join(root,'worktree.mjs');
+buildSync({
+  stdin: {resolveDir: fileURLToPath(new URL('../src/',import.meta.url)),
+    contents: "export * from './workspace.ts'; export * from './git-review.ts'"},
+  bundle: true, platform: 'node', format: 'esm', target: 'node22', outfile: out,
+});
+const { planWorkspace, applyWorktreeToMain, startGitReview } = await import(pathToFileURL(out));
+const git = (cwd, ...args) => execFileSync('git', ['-C', cwd,
+  '-c', 'user.name=Test', '-c', 'user.email=test@example.test', ...args], { encoding: 'utf8' });
+
+function fixture() {
+  const dataDir = fs.mkdtempSync(path.join(root, 'case-'));
+  const main = path.join(dataDir, 'main');
+  fs.mkdirSync(main);
+  git(main,'init','-q');
+  fs.writeFileSync(path.join(main,'.gitignore'),'*.local\n');
+  fs.writeFileSync(path.join(main,'a.txt'),'initial\n');
+  fs.writeFileSync(path.join(main,'b.txt'),'base\n');
+  git(main,'add','.');
+  git(main,'commit','-qm','init');
+  const plan = planWorkspace({
+    dataDir, conversationId:'A',dispatchId:'one',requestedCwd:main,
+    mode:'write',workspaceMode:'worktree',activeWriteDirs:[],
+  });
+  const wt = plan.workdir;
+  const act = (action, fingerprint) => applyWorktreeToMain({
+    ...plan, dataDir, action, fingerprint, sign: digest => digest,
+  });
+  const preview = () => act('preview');
+  const apply = review => act('apply',review.fingerprint);
+  const write = (file,text,dir = wt) => fs.writeFileSync(path.join(dir,file),text);
+  const read = (file,dir = main) => fs.readFileSync(path.join(dir,file),'utf8');
+  return {main,wt,act,apply,preview,write,read,dataDir,base:plan.baseCommit};
+}
+
+test('ignored files stay private and block cleanup even when introduced after confirmation preview', () => {
+  const {main,wt,act,apply,preview,write,read} = fixture();
+  const empty = act('preview_discard');
+  assert.ok(empty.fingerprint);
+  write('only.local','unique');
+  assert.equal(act('apply_and_cleanup').ok,false);
+  assert.equal(preview().fingerprint,undefined);
+  assert.equal(act('discard',empty.fingerprint).ok,false);
+  assert.match(act('preview_discard').warning,/only.local/);
+  write('a.txt','normal\n');
+  assert.equal(apply(preview()).ok,true);
+  assert.equal(read('only.local',wt),'unique');
+  assert.equal(fs.existsSync(path.join(main,'only.local')),false);
+  assert.equal(read('a.txt'),'normal\n');
+});
+
+test('nested Git repositories and cached removals are never lost on apply', () => {
+  const {main,wt,act,preview,write,read} = fixture();
+  const inner = path.join(wt,'nested');
+  fs.mkdirSync(inner);
+  git(inner,'init','-q');
+  write('nested/one','unique');
+  git(inner,'add','.');
+  git(inner,'commit','-qm','nested');
+  assert.match(preview().warning,/nested/);
+  assert.ok(!preview().fingerprint && !act('preview_discard').fingerprint);
+  assert.equal(read('nested/one',wt),'unique');
+  assert.ok(!fs.existsSync(path.join(main,'nested')));
+  const second = fixture();
+  git(second.wt,'rm','--cached','a.txt');
+  second.write('.gitignore','a.txt\n');
+  second.write('a.txt','private');
+  const removing = second.preview();
+  assert.ok(!removing.fingerprint);
+  assert.match(removing.warning,/同名文件/);
+  assert.equal(second.read('a.txt'),'initial\n');
+  assert.equal(second.read('a.txt',second.wt),'private');
+});
+
+test('cumulative preview includes committed and later manual edits, subsequent applications are incremental', () => {
+  const {main,wt,act,apply,preview,write,read} = fixture();
+  write('a.txt','first\n');
+  git(wt,'add','.');
+  git(wt,'commit','-qm','first turn');
+  write('later.txt','later');
+  const check = preview();
+  assert.deepEqual(check.files.map(f=>f.path),['a.txt','later.txt']);
+  assert.ok(check.fingerprint);
+  assert.equal(act('discard',check.fingerprint).ok,false);
+  assert.ok(apply(check).ok);
+  assert.equal(read('a.txt'),'first\n');
+  assert.equal(read('later.txt'),'later');
+  assert.ok(!apply(check).ok);
+  assert.ok(!preview().fingerprint);
+  write('a.txt','second\n');
+  const next = preview();
+  assert.deepEqual(next.files.map(f=>f.path),['a.txt']);
+  assert.match(next.files[0].patch,/-first\n\+second/);
+  assert.ok(apply(next).ok);
+  assert.equal(read('a.txt'),'second\n');
+  assert.equal(git(main,'diff','--cached'),'');
+  assert.equal(git(wt,'diff','--cached'),'');
+  const discard = act('preview_discard');
+  assert.ok(!discard.fingerprint);
+  assert.match(discard.warning,/引用/);
+});
+
+test('stale source or destination invalidates apply, staged variants block discard', () => {
+  const {wt,main,apply,preview,act,write,read} = fixture();
+  write('a.txt','from task\n');
+  const original = preview();
+  assert.ok(original.fingerprint);
+  assert.equal(act('apply').ok,false);
+  write('new.txt','manual\n');
+  assert.equal(apply(original).ok,false);
+  assert.equal(read('a.txt'),'initial\n');
+  const next = preview();
+  write('a.txt','external\n',main);
+  assert.equal(apply(next).ok,false);
+  assert.ok(!fs.existsSync(path.join(main,'new.txt')));
+  git(wt,'add','a.txt');
+  write('a.txt','initial\n');
+  const discard = act('preview_discard');
+  assert.match(discard.warning,/暂存版本/);
+  assert.equal(discard.fingerprint,undefined);
+});
+
+test('a file replaced by a symlink groups both segments without shifting subsequent patch cards', async () => {
+  const {wt,write} = fixture();
+  const review = startGitReview(wt);
+  try {
+    fs.unlinkSync(path.join(wt,'a.txt'));
+    fs.symlinkSync('b.txt',path.join(wt,'a.txt'));
+    write('b.txt','modified\n');
+    write('z\t中文.txt','new file');
+    const initial = review.readAsync();
+    assert.equal(initial,review.readAsync());
+    const live = await initial;
+    assert.deepEqual(live,review.read());
+    assert.equal(live.warning,undefined);
+    assert.equal(live.files[0].patch.split('diff --git ').length,3);
+    assert.match(live.files[1].patch,/\+modified/);
+    assert.match(live.files[2].patch,/\+new file/);
+  } finally { review.close(); }
+});
+
+test('skipped files, changed receiving paths and interrupted applications prevent cleanup', () => {
+  const {wt,main,act,apply,preview,write} = fixture();
+  git(wt,'update-index','--assume-unchanged','a.txt');
+  write('a.txt','hidden\n');
+  const hidden = act('preview_discard');
+  assert.match(hidden.warning,/跳过检查/);
+  assert.ok(!hidden.fingerprint);
+  git(wt,'update-index','--no-assume-unchanged','a.txt');
+  assert.ok(apply(preview()).ok);
+  const clean = act('preview_discard');
+  assert.ok(clean.fingerprint);
+  write('a.txt','initial\n',main);
+  assert.equal(act('discard',clean.fingerprint).ok,false);
+  assert.match(act('preview_discard').warning,/主目录已变化/);
+  const admin = git(wt,'rev-parse','--absolute-git-dir').trim();
+  write('agent-supervisor-applied.patch.pending','unfinished',admin);
+  assert.match(preview().message,/意外中断/);
+  assert.equal(fs.existsSync(wt),true);
+});
+
+test('built MCP binds worktree confirmations to a task and protects other busy turns', async t => {
+  const {main,wt,dataDir,base,write,read} = fixture();
+  const client = new Client({name:'worktree-test',version:'1'});
+  t.after(()=>client.close());
+  await client.connect(new StdioClientTransport({
+    command: process.execPath, args: [fileURLToPath(new URL('../dist/server.mjs',import.meta.url))],
+    cwd:main, env:{HOME:dataDir, USERPROFILE:dataDir, AGENT_SUPERVISOR_DISABLE_AUTO_CHECK:'1', AGENT_SUPERVISOR_DATA_DIR:dataDir,
+      GIT_CONFIG_NOSYSTEM:'1',CODEX_HOME:dataDir,XDG_DATA_HOME:dataDir,
+      AGENT_SUPERVISOR_CONVERSATION_DB:path.join(dataDir,'missing.db')},
+  }));
+  const token = (await client.callTool({name:'ui_handshake',arguments:{}})).structuredContent.uiToken;
+  const db = new DatabaseSync(path.join(dataDir,'supervisor.sqlite'));
+  t.after(()=>db.close());
+  const insert = db.prepare(`INSERT INTO dispatches (dispatch_id,conversation_id,executor,status,prompt,title,
+    source_cwd,workdir,workspace_kind,base_commit,created_ms,updated_ms,native_session_id)
+    VALUES (?,'A','codex','completed','text','title',?,?,'worktree',?,1,1,'sid')`);
+  for (const id of ['one','two']) insert.run(id,main,wt,base);
+  const call = (action,preview_fingerprint,extra = {}) => client.callTool({name:'apply_worktree',arguments:{
+    dispatch_id:'one',conversation_id:'A',cwd:main,_ui_token:token,action,preview_fingerprint,...extra,
+  }});
+  write('a.txt','confirmed\n');
+  assert.ok((await call('preview',undefined,{_ui_token:''})).isError);
+  assert.ok((await call('apply_and_cleanup')).isError);
+  const view = (await call('preview')).structuredContent;
+  assert.ok(view.fingerprint,view.message);
+  assert.equal((await call('apply',view.fingerprint,{dispatch_id:'two'})).structuredContent.ok,false);
+  db.exec("UPDATE dispatches SET status='running' WHERE dispatch_id='two'");
+  assert.ok((await call('apply',view.fingerprint)).isError);
+  assert.equal(read('a.txt'),'initial\n');
+  db.exec("UPDATE dispatches SET status='completed' WHERE dispatch_id='two'");
+  const approved = await call('apply',(await call('preview')).structuredContent.fingerprint);
+  assert.equal(approved.structuredContent.ok,true,JSON.stringify(approved.content));
+  assert.equal(read('a.txt'),'confirmed\n');
+  assert.equal(read('a.txt',wt),'confirmed\n');
+});
+
+test('discard rechecks copied drafts in main and accounts for incremental edits to those same paths', () => {
+  const {main,dataDir,write,read} = fixture();
+  write('pending.txt','draft\n',main);
+  write('a.txt','dirty tracked\n',main);
+  const plan = planWorkspace({
+    dataDir, conversationId:'A',dispatchId:'seeded',requestedCwd:main,
+    mode:'write',workspaceMode:'worktree',activeWriteDirs:[],
+  });
+  const wt = plan.workdir;
+  const act = (action, fingerprint) => applyWorktreeToMain({
+    ...plan,dataDir,action,fingerprint,sign:digest=>digest,
+  });
+  const first = act('preview_discard');
+  assert.ok(first.fingerprint,first.warning);
+  fs.unlinkSync(path.join(main,'pending.txt'));
+  assert.equal(act('discard',first.fingerprint).ok,false);
+  assert.match(act('preview_discard').warning,/草稿/);
+  assert.equal(read('pending.txt',wt),'draft\n');
+  write('pending.txt','draft\n',main);
+  write('pending.txt','edited draft\n',wt);
+  assert.equal(act('apply',act('preview').fingerprint).ok,true);
+  const updated = act('preview_discard');
+  assert.ok(updated.fingerprint,updated.warning);
+  write('a.txt','initial\n',main);
+  assert.equal(act('discard',updated.fingerprint).ok,false);
+  assert.equal(read('a.txt',wt),'dirty tracked\n');
+  write('a.txt','dirty tracked\n',main);
+  assert.equal(act('discard',act('preview_discard').fingerprint).ok,true);
+  assert.equal(read('pending.txt'),'edited draft\n');
+  assert.equal(read('a.txt'),'dirty tracked\n');
+});

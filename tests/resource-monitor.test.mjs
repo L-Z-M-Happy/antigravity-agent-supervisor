@@ -21,7 +21,7 @@ async function connect(dir) {
   const client = new Client({ name: 'resource-test', version: '1' });
   const transport = new StdioClientTransport({
     command:process.execPath, args:[fileURLToPath(new URL('../dist/server.mjs', import.meta.url))],
-    cwd:dir, env:{ HOME:dir, USERPROFILE:dir, PATH:dir, AGENT_SUPERVISOR_DATA_DIR:dir,
+    cwd:dir, env:{ HOME:dir, USERPROFILE:dir, PATH:dir, AGENT_SUPERVISOR_DISABLE_AUTO_CHECK:'1', AGENT_SUPERVISOR_DATA_DIR:dir,
       CODEX_HOME:dir, XDG_DATA_HOME:dir, AGENT_SUPERVISOR_CONVERSATION_DB:path.join(dir, 'empty.db'),
       AGENT_SUPERVISOR_CODEX_PATH:process.execPath, AGENT_SUPERVISOR_OPENCODE_PATH:process.execPath },
   });
