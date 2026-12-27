@@ -8,7 +8,7 @@
 
 <p>
   <a href="#快速安装">
-    <img src="https://img.shields.io/badge/version-v1.2.3-4285F4?style=for-the-badge&labelColor=111116" alt="Version v1.2.3" />
+    <img src="https://img.shields.io/badge/version-v1.2.4-4285F4?style=for-the-badge&labelColor=111116" alt="Version v1.2.4" />
   </a>
   <img src="https://img.shields.io/badge/Codex-app--server-34A853?style=for-the-badge&labelColor=111116" alt="Codex app-server" />
   <img src="https://img.shields.io/badge/OpenCode-v2%20SSE-FBBC04?style=for-the-badge&labelColor=111116" alt="OpenCode v2 SSE" />
@@ -211,7 +211,7 @@ bash install.sh</code></pre>
 > **安装后启用两项开关即可体验完整能力**
 > 1. 在 Antigravity 插件管理中确认已启用 **Agent监管器**（安装路径 `~/.gemini/config/plugins/agent-supervisor`）。
 > 2. 在 Sidecar 管理中启用 **Agent监管器完成通知**，开启零轮询任务完成/审批自动回报。
-> 3. 在目标反重力对话中打开监管器或派单。升级后重载插件，关闭旧面板并重新打开。鼠标悬停右上角刷新按钮，确认显示「已连接服务 v1.2.3」。如果提示版本不匹配，请在插件管理中停用后重新启用监管器，并重启完成通知 Sidecar。
+> 3. 在目标反重力对话中打开监管器或派单。升级后重载插件，关闭旧面板并重新打开。鼠标悬停右上角刷新按钮，确认显示「已连接服务 v1.2.4」。如果提示版本不匹配，请在插件管理中停用后重新启用监管器，并重启完成通知 Sidecar。
 
 <p align="center"><img src="./assets/divider.svg" alt="" width="100%" /></p>
 

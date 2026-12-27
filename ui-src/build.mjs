@@ -205,13 +205,12 @@ const html = `<!doctype html>
             </div>
             <span class="effort-readout" id="effort-readout">默认</span>
           </div>
-
-          <button type="button" class="inline-trigger" id="btn-exec-extra" title="Codex Fast 速度 / OpenCode Agent">
-            <span class="inline-trigger-label" id="exec-extra-label">⚡ 标准</span>
-          </button>
         </div>
 
         <div class="composer-right">
+          <button type="button" class="inline-trigger" id="btn-exec-extra" title="Codex Fast 速度 / OpenCode Agent">
+            <span class="inline-trigger-label" id="exec-extra-label">⚡ 标准</span>
+          </button>
           <button type="button" class="inline-trigger mode-trigger" id="btn-composer-mode" title="点击切换发送模式：续聊 → 新建会话 → 只读审查">
             <span class="inline-trigger-label" id="composer-mode-label">续聊</span>
           </button>
@@ -228,6 +227,9 @@ const html = `<!doctype html>
     </div>
   </footer>
 </div>
+
+<!-- Native settings also work when the unbound panel hides the composer. -->
+<dialog class="modal" id="native-permissions" aria-labelledby="permission-title"></dialog>
 
 <!-- Quota & Telemetry Sheet -->
 <dialog class="modal" id="modal-quota">

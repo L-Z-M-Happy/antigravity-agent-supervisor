@@ -86,3 +86,105 @@ panelTest('a concurrent workspace change cannot silently alter a pending confirm
     $('#panel-error-text').textContent.includes('设置发生变化'),'visible review message');
   check(!get('confirm_pending').length,'confirmation silently accepted new workspace');
 });
+
+panelTest('native Codex permissions work while unbound and save defaults only with explicit confirmation',async ({
+  $,click,check,get,wait,state,intercept,send,show,flush,
+})=>{
+  const frame=document.querySelector('iframe');
+  frame.width=320;
+  frame.height=480;
+  Object.assign(state.settings,{conversationId:'_global',codexSandbox:'danger-full-access',codexApproval:'never'});
+  state.conversationId='_global';
+  state.globalDefaults={...state.settings,updatedMs:36};
+  send({method:'ui/notifications/host-context-changed',params:{conversationId:null,cwd:state.activeCwd}});
+  show(); await flush();
+  click('#tab-native');
+  const open='#pane-inner [data-open-perm-pop]';
+  const dialog='#native-permissions';
+  check($('#composer-dock').hidden,'unbound composer was exposed');
+  click(open);
+  const box=$(dialog).getBoundingClientRect();
+  check($(dialog).open && box.height>0 && box.top>=0 && box.bottom<=480,'permission dialog is not visible');
+  check($(dialog).innerText.includes('全局默认权限'),'missing explicit global scope');
+  click('[data-pick-perm-preset="read-only"]');
+  check($(dialog+' .perm-preset.active').dataset.pickPermPreset==='read-only','draft selection not shown');
+  click('[data-close-pop]');
+  check(!$(dialog).open && !get('save_settings').length,'closing saved defaults');
+  click(open);
+  check($(dialog+' .perm-preset.active').dataset.pickPermPreset==='full-access','cancelled change persisted');
+  intercept((name,args,ok)=>{
+    if(name!=='save_settings')return false;
+    const patch={codexSandbox:args.codex_sandbox,codexApproval:args.codex_approval,updatedMs:37};
+    Object.assign(state.settings,patch);
+    Object.assign(state.globalDefaults,patch);
+    ok({settings:state.settings,globalDefaults:state.globalDefaults});
+    return true;
+  });
+  click('[data-pick-perm-preset="read-only"]');
+  click('[data-set-sandbox="workspace-write"]');
+  click('[data-set-approval="on-request"]');
+  await new Promise(resolve=>setTimeout(resolve,80));
+  check(!get('save_settings').length,'saved without confirmation');
+  click('[data-save-perm-global]');
+  await wait(()=>get('save_settings').length,'save global');
+  await flush();
+  const save=get('save_settings')[0];
+  check(save.scope==='global' && save.conversation_id==='_global' && save.settings_revision===36 &&
+    save.codex_sandbox==='workspace-write' && save.codex_approval==='on-request','wrong global change');
+  check(!$(dialog).open && $('#composer-dock').hidden && $('#pane-inner').innerText.includes('敏感操作弹窗确认'),'global save not reflected');
+  click(open);
+  click('[data-pick-perm-preset="full-access"]');
+  state.conversationId=state.settings.conversationId='B';
+  send({method:'ui/notifications/host-context-changed',params:{conversationId:'B',cwd:state.activeCwd}});
+  show();await flush();
+  check(!$(dialog).open && get('save_settings').length===1,'old dialog survived the conversation change');
+});
+
+panelTest('native permission edits preserve OpenCode focus and drafts, with or without a short viewport',async ({
+  $,click,check,get,wait,input,state,show,flush,intercept,
+})=>{
+  const frame=document.querySelector('iframe');
+  frame.width=360;
+  frame.height=520;
+  state.settings.executor='opencode';
+  show(); await flush();
+  const text='One\nTwo\nThree\nFour\nFive\nSix';
+  input('#composer-input',text);
+  click('#tab-native');
+  intercept((name,args,ok)=>{
+    if(name!=='save_settings')return false;
+    Object.assign(state.settings,{codexSandbox:args.codex_sandbox,codexApproval:args.codex_approval,updatedMs:2});
+    ok({settings:state.settings});
+    return true;
+  });
+  click('#pane-inner [data-open-perm-pop]');
+  const modal=$('#native-permissions');
+  const box=modal.getBoundingClientRect();
+  check(modal.open && box.height>0 && box.top>=0 && box.bottom<=520,'dialog clipped');
+  click('[data-pick-perm-preset="read-only"]');
+  await wait(()=>get('save_settings').length,'chat permission request');
+  await flush();
+  const save=get('save_settings')[0];
+  check(save.scope==='chat' && save.conversation_id==='A' && save.codex_sandbox==='read-only' &&
+    save.codex_approval==='never' && !('executor' in save),'wrong chat setting');
+  check(modal.open && $('#exec-switch').dataset.active==='opencode','executor changed');
+  click('[data-close-pop]');
+  check($('#composer-input').value===text && $('#composer-guard').hidden,'OpenCode draft changed');
+  check($('#pane-inner').innerText.includes('只读沙盒'),'native tab still shows old permission');
+});
+
+panelTest('a conflicting native permission save reveals the error above the original chat',async ({
+  $,check,click,get,state,wait,intercept,
+})=>{
+  intercept((name,args,ok,fail)=>{
+    if(name!=='save_settings')return false;
+    fail('配置冲突：其他窗口已修改权限');
+    return true;
+  });
+  click('#tab-native');
+  click('[data-open-perm-pop]');
+  click('[data-pick-perm-preset="read-only"]');
+  await wait(()=>$('#panel-error-text').textContent.includes('配置冲突'),'conflict');
+  check(!$('#native-permissions').open && !$('#panel-error-bar').hidden,'error hidden behind modal');
+  check(get('save_settings').length===1 && state.settings.codexSandbox==='workspace-write','conflict replayed');
+});

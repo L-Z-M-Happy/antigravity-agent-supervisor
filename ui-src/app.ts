@@ -124,6 +124,8 @@ let historyLoading = false;
 let diffFilter = '';
 let diffExpandAll = true;
 let openPopover: PopoverKind = 'none';
+// An unbound panel can only edit defaults. Require an explicit save there.
+let globalPermissionDraft: SupervisorSnapshot['globalDefaults'] | null = null;
 let modelSearch = '';
 let pollTimer: number | null = null;
 let pollInFlight = false;
@@ -1122,6 +1124,9 @@ async function drainSettingsQueue(): Promise<void> {
         settingsQueue.delete(key);
         failedSettings.add(key);
         if (state && (current || key === '_global')) {
+          // A modal backdrop would otherwise obscure the save error.
+          if ($<HTMLDialogElement>('#native-permissions').open &&
+              ('codexSandbox' in patch || 'codexApproval' in patch)) closePopover();
           showActionError(`配置保存失败：${message}。请重新选择并保存设置。`, 0);
           state.fingerprint = '';
           void pollNow(false);
@@ -2026,9 +2031,22 @@ function togglePopover(kind: PopoverKind): void {
 function closePopover(): void {
   if (openPopover === 'none') return;
   openPopover = 'none';
+  globalPermissionDraft = null;
+  const dialog = $<HTMLDialogElement>('#native-permissions');
+  if (dialog.open) dialog.close();
+  dialog.replaceChildren();
   $('#composer-popover').hidden = true;
   $('#btn-pick-model').setAttribute('aria-expanded', 'false');
   document.getElementById('btn-codex-perm')?.setAttribute('aria-expanded', 'false');
+}
+
+function choosePermission(patch: Partial<Pick<ChatSettings, 'codexSandbox' | 'codexApproval'>>): void {
+  if (globalPermissionDraft) {
+    Object.assign(globalPermissionDraft, patch);
+    renderPopover();
+  } else if (state && state.conversationId !== '_global') {
+    applySettingsOptimistic(patch, 'chat');
+  }
 }
 
 function buildModelListHtml(): string {
@@ -2070,16 +2088,18 @@ function buildModelListHtml(): string {
 }
 
 function renderPopover(listOnly = false): void {
-  const pop = $('#composer-popover');
+  const dialog = $<HTMLDialogElement>('#native-permissions');
+  const pop = dialog.open ? dialog : $('#composer-popover');
   if (!state || openPopover === 'none') {
     pop.hidden = true;
     return;
   }
   const exec = activeExecutor();
-  const st = state.settings;
+  const st = globalPermissionDraft || state.settings;
   pop.hidden = false;
 
   if (openPopover === 'permission') {
+    const scrollTop = pop.querySelector('.pop-body')?.scrollTop ?? 0;
     const cx = state.executors.codex;
     const perm = describeCodexPermission(st.codexSandbox, st.codexApproval, cx.defaultSandbox, cx.defaultApproval);
     const presets: Array<{
@@ -2129,14 +2149,15 @@ function renderPopover(listOnly = false): void {
 
     pop.innerHTML = `
       <div class="pop-head">
-        <strong style="font-size:12.5px">Codex 会话权限</strong>
+        <strong id="permission-title" style="font-size:12.5px">Codex ${globalPermissionDraft ? '全局默认权限' : '会话权限'}</strong>
         <div style="display:flex;align-items:center;gap:4px">
           <button type="button" class="btn sm ${perm.presetId === 'inherit' ? 'primary' : 'subtle'}" data-pick-perm-preset="inherit">跟随CLI默认</button>
-          <button type="button" class="ghost-btn" data-close-pop="1">✕</button>
+          <button type="button" class="ghost-btn" aria-label="关闭权限设置" data-close-pop="1">✕</button>
         </div>
       </div>
       <div class="pop-body">
-        ${hasReadOnlyMode(getSelectedTask()) ? '<div class="perm-cli-note">本轮固定只读，以下权限仅用于其他任务。</div>' : ''}
+        ${globalPermissionDraft ? '<div class="perm-cli-note">当前未绑定对话。保存后将影响使用全局默认设置的对话。</div>' :
+          exec === 'codex' && hasReadOnlyMode(getSelectedTask()) ? '<div class="perm-cli-note">本轮固定只读，以下权限仅用于其他任务。</div>' : ''}
         <div class="perm-cli-note">
           <span>当前本机 CLI 默认</span>
           <code>${esc(cx.defaultSandbox || 'workspace-write')} · ${esc(cx.defaultApproval || 'on-request')}</code>
@@ -2178,9 +2199,11 @@ function renderPopover(listOnly = false): void {
         </div>
       </div>
       <div class="pop-foot">
-        <span style="font-size:11px;color:var(--ink-3)">新任务与续聊立即生效，不改动 ~/.codex/config.toml</span>
-        <button type="button" class="btn sm subtle" data-save-perm-global="1">设为全局默认</button>
+        ${globalPermissionDraft
+          ? '<button type="button" class="btn sm subtle" data-close-pop="1">取消</button><button type="button" class="btn sm primary" data-save-perm-global="1">保存全局默认</button>'
+          : '<span style="font-size:11px;color:var(--ink-3)">新任务与续聊立即生效，不改动 ~/.codex/config.toml</span><button type="button" class="btn sm subtle" data-save-perm-global="1">设为全局默认</button>'}
       </div>`;
+    pop.querySelector('.pop-body')!.scrollTop = scrollTop;
     return;
   }
 
@@ -3058,10 +3081,13 @@ function renderActivityFold(task: DispatchRecord): string {
   </details></div>`;
 }
 
+// Reuse the header artwork without duplicating the SVG gradient IDs.
+const HOME_LOGO = '<svg class="home-logo" viewBox="0 0 128 128" aria-hidden="true"><use href="#agSupervisorMark" width="128" height="128"/></svg>';
+
 function renderTasksTab(container: HTMLElement): void {
   if (!state) return;
   if (state.conversationId === '_global') {
-    container.innerHTML = '<div class="empty-state"><h4>等待绑定当前对话</h4><p>请在目标反重力对话中打开监管器或派单。要管理全部派单，请点击右上角的会话管理。</p></div>';
+    container.innerHTML = `<div class="empty-state">${HOME_LOGO}<h4>等待绑定当前对话</h4><p>请在目标反重力对话中打开监管器或派单。要管理全部派单，请点击右上角的会话管理。</p></div>`;
     return;
   }
   const exec = activeExecutor();
@@ -3188,7 +3214,7 @@ function renderTasksTab(container: HTMLElement): void {
     renderedHeroSig = '';
     container.innerHTML = `${compactBar}${pendingHtml}${questionsHtml}
       <div class="empty-state">
-        ${$('#brand-logo').innerHTML}
+        ${HOME_LOGO}
         <h4>${exName} 暂无对话</h4>
         ${historyPageButton()}
         <p>在下方选择 ${exName} 模型、滑动思考强度并输入指令，即可独立派单，与另一执行器对话互不干扰。</p>
@@ -3917,8 +3943,8 @@ function renderNativeTab(container: HTMLElement): void {
           <span>CLI审批 ${esc(cx.defaultApproval || '-')}</span>
         </div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;padding-top:8px;border-top:1px solid var(--border-soft);font-size:11.5px;color:var(--ink-2)">
-          <span>当前会话权限：<strong>${esc(describeCodexPermission(state.settings.codexSandbox, state.settings.codexApproval, cx.defaultSandbox, cx.defaultApproval).summary)}</strong></span>
-          <button type="button" class="btn sm subtle" data-open-perm-pop="1">修改权限</button>
+          <span>${state.conversationId === '_global' ? '全局默认权限' : '当前会话权限'}：<strong>${esc(describeCodexPermission(state.settings.codexSandbox, state.settings.codexApproval, cx.defaultSandbox, cx.defaultApproval).summary)}</strong></span>
+          <button type="button" class="btn sm subtle" data-open-perm-pop="1" aria-haspopup="dialog" aria-controls="native-permissions">修改权限</button>
         </div>
       </section>
       <section class="card">
@@ -4863,6 +4889,10 @@ function wireEvents() {
   );
 
   // Dismiss popovers on outside click / Escape
+  $('#native-permissions').addEventListener('cancel', ev => {
+    ev.preventDefault();
+    closePopover();
+  });
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') {
       closePopover();
@@ -4883,6 +4913,7 @@ function wireEvents() {
     if (
       openPopover !== 'none' &&
       !target.closest('#composer-popover') &&
+      !target.closest('#native-permissions') &&
       !target.closest('#btn-pick-model') &&
       !target.closest('#btn-exec-extra') &&
       !target.closest('#btn-codex-perm') &&
@@ -5025,16 +5056,20 @@ function wireEvents() {
     }
 
     // Open Codex session permission popover from approval card / model popover / native tab
-    if (target.closest('[data-open-perm-pop]')) {
+    if (target.closest('[data-open-perm-pop]') && state) {
       ev.stopPropagation();
-      if (state && activeExecutor() !== 'codex') {
-        focusedExecutor = 'codex';
-        renderAll();
-      }
-      openPopover = 'permission';
+      closePopover();
       closeTurnJump();
       closeTaskPicker();
+      const native = target.closest('[aria-controls="native-permissions"]');
+      if (native) {
+        $('#composer-popover').replaceChildren();
+        if (state.conversationId === '_global') globalPermissionDraft = {...state.globalDefaults};
+        $<HTMLDialogElement>('#native-permissions').showModal();
+      }
+      openPopover = 'permission';
       renderPopover();
+      if (native) document.querySelector<HTMLButtonElement>('#native-permissions [data-close-pop]')?.focus();
       $('#btn-pick-model').setAttribute('aria-expanded', 'false');
       document.getElementById('btn-codex-perm')?.setAttribute('aria-expanded', 'true');
       return;
@@ -5053,31 +5088,37 @@ function wireEvents() {
       };
       const patch = presetMap[pid];
       if (patch) {
-        applySettingsOptimistic(patch, 'chat');
+        choosePermission(patch);
       }
       return;
     }
     const setSbBtn = target.closest<HTMLButtonElement>('[data-set-sandbox]');
     if (setSbBtn?.dataset.setSandbox) {
       const sandbox = setSbBtn.dataset.setSandbox as CodexSandbox;
-      const fromReadOnly = state?.settings.codexSandbox === 'read-only';
-      applySettingsOptimistic({
+      const fromReadOnly = (globalPermissionDraft || state?.settings)?.codexSandbox === 'read-only';
+      choosePermission({
         codexSandbox: sandbox,
         ...(sandbox === 'read-only' ? { codexApproval: 'never' } : fromReadOnly ? { codexApproval: 'on-request' } : {}),
-      }, 'chat');
+      });
       return;
     }
     const setApBtn = target.closest<HTMLButtonElement>('[data-set-approval]');
-    if (setApBtn?.dataset.setApproval && state?.settings.codexSandbox !== 'read-only') {
-      applySettingsOptimistic({ codexApproval: setApBtn.dataset.setApproval as CodexApproval }, 'chat');
+    if (setApBtn?.dataset.setApproval && (globalPermissionDraft || state?.settings)?.codexSandbox !== 'read-only') {
+      choosePermission({ codexApproval: setApBtn.dataset.setApproval as CodexApproval });
       return;
     }
     if (target.closest('[data-save-perm-global]') && state) {
+      if (globalPermissionDraft && globalPermissionDraft.updatedMs !== state.globalDefaults.updatedMs) {
+        closePopover();
+        showActionError('全局默认设置已变化，请重新打开并核对权限。');
+        return;
+      }
+      const selected = globalPermissionDraft || state.settings;
+      closePopover();
       applySettingsOptimistic(
-        { codexSandbox: state.settings.codexSandbox, codexApproval: state.settings.codexApproval },
+        { codexSandbox: selected.codexSandbox, codexApproval: selected.codexApproval },
         'global',
       );
-      closePopover();
       return;
     }
     if (target.closest('[data-save-as-global]') && state) {
@@ -5949,6 +5990,7 @@ function wireEvents() {
   }, 1000);
 
   app.onteardown = () => {
+    closePopover();
     updates.dispose();
     closeWorktreeDialog();
     panelClosed = true;
@@ -6002,7 +6044,7 @@ async function boot(): Promise<void> {
       awaitingExplicitBinding = true;
       switchPanelScope('', cwd, true);
       $('#conv-bind-label').textContent = '等待绑定对话';
-      $('#pane-inner').innerHTML = '<div class="empty-state">尚未确认当前反重力对话，已暂停发送。请在目标对话中重新打开监管器。</div>';
+      $('#pane-inner').innerHTML = `<div class="empty-state">${HOME_LOGO}尚未确认当前反重力对话，已暂停发送。请在目标对话中重新打开监管器。</div>`;
     } else {
       // The first post-Hook result can initialize a fresh panel. If the host
       // supplied its own chat ID, only that chat's results are accepted.
