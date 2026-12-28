@@ -9,6 +9,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { RESOURCE_MIME_TYPE, RESOURCE_URI_META_KEY } from '@modelcontextprotocol/ext-apps/server';
 import { z } from 'zod';
 import { UpdateService } from './update-service.js';
+import { startOrExit } from './startup.js';
 import { SupervisorCoordinator, pendingReason, type CallScope } from './coordinator.js';
 import { AttachmentStager, UPLOAD_CHUNK_BYTES, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_COUNT, MAX_TOTAL_ATTACHMENT_BYTES } from './attachments.js';
 import type {
@@ -80,9 +81,14 @@ function requireScope(args: { conversation_id?: string; cwd?: string }, requireC
   return { conversationId, cwd: cwd || undefined };
 }
 
-const coordinator = new SupervisorCoordinator();
-const updates = new UpdateService(coordinator,PLUGIN_ROOT);
-const stager = new AttachmentStager(coordinator.store.dataDir);
+const {coordinator, updates, stager} = startOrExit('MCP 服务', () => {
+  const coordinator = new SupervisorCoordinator();
+  return {
+    coordinator,
+    updates: new UpdateService(coordinator, PLUGIN_ROOT),
+    stager: new AttachmentStager(coordinator.store.dataDir),
+  };
+});
 function uploadScope(args: { conversation_id?: string; cwd?: string }): string {
   const scope = requireScope(args, true);
   return JSON.stringify([scope.conversationId, path.resolve(scope.cwd!)]);

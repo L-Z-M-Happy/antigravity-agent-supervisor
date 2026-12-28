@@ -11,8 +11,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { SupervisorStore } from './store.js';
+import { startOrExit } from './startup.js';
 
-const store = new SupervisorStore();
+const store = startOrExit('完成通知服务', () => new SupervisorStore());
 const processes = new ProcessManager('notifier');
 const idleSince = new Map<string, number>();
 let busy = false;
@@ -244,7 +245,7 @@ sock.bind(0, '127.0.0.1', () => {
   if (shuttingDown) return;
   listenReady = true;
   const addr = sock.address();
-  store.registerNotifierListener(addr.port, process.pid);
+  startOrExit('完成通知服务', () => store.registerNotifierListener(addr.port, process.pid));
   void processQueue();
 });
 

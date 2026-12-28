@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { BatchStore } from './batches.js';
+import { isDatabaseBusy } from './startup.js';
 import { attachmentKey, legacyAttachmentKey, removeDispatchAttachments } from './attachments.js';
 import type { UpdateComponent, UpdateJob } from './update-types.js';
 import type {
@@ -91,12 +92,40 @@ export class SupervisorStore {
     fs.mkdirSync(this.dataDir, { recursive: true });
     this.dbPath = path.join(this.dataDir, 'supervisor.sqlite');
     this.db = new DatabaseSync(this.dbPath);
-    this.db.exec('PRAGMA journal_mode = WAL;');
-    this.db.exec('PRAGMA busy_timeout = 5000;');
-    this.db.exec('PRAGMA foreign_keys = ON;');
-    this.initSchema();
-    this.ownership = new RuntimeOwnership(this.db);
-    this.batchRows = new BatchStore(this.db);
+    try {
+      this.batchRows = this.initializeDatabase();
+      this.ownership = new RuntimeOwnership(this.db);
+    } catch (error) {
+      try { this.db.close(); } catch { /* Keep the initialization error. */ }
+      throw error;
+    }
+  }
+
+  private initializeDatabase(): BatchStore {
+    // WAL negotiation must precede BEGIN and may return BUSY without invoking
+    // SQLite's busy handler. Wait only during startup, never during normal RPCs.
+    const deadline = performance.now() + 5000;
+    const sleeper = new Int32Array(new SharedArrayBuffer(4));
+    let delay = 10;
+    this.db.exec('PRAGMA busy_timeout = 200; PRAGMA foreign_keys = ON;');
+    for (;;) {
+      try {
+        this.db.exec('PRAGMA journal_mode = WAL;');
+        const batches = this.withWriteLock(() => {
+          this.initSchema();
+          return new BatchStore(this.db);
+        });
+        this.db.exec('PRAGMA busy_timeout = 5000;');
+        return batches;
+      } catch (error) {
+        const remaining = deadline - performance.now();
+        if (!isDatabaseBusy(error) || remaining <= 0) throw error;
+        // The connection holds no transaction while backing off. Stagger
+        // hosts that started together so they do not contend in lockstep.
+        Atomics.wait(sleeper, 0, 0, Math.min(remaining, delay + Math.random() * delay));
+        delay = Math.min(delay * 2, 100);
+      }
+    }
   }
 
   private initSchema(): void {
@@ -254,103 +283,84 @@ export class SupervisorStore {
       );
     `);
 
-    // Safe idempotent column migrations wrapped in BEGIN IMMEDIATE so concurrent
-    // server.mjs + notifier.mjs startups never collide on ALTER TABLE or global_defaults.
+    // The same write transaction covers base tables, migrations and group tables.
     const tableCols = (table: string): Set<string> =>
       new Set(
         (this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>).map((c) => String(c.name || '')),
       );
     const addColIfMissing = (cols: Set<string>, col: string, ddl: string): boolean => {
       if (cols.has(col)) return false;
-      try {
-        this.db.exec(ddl);
-        cols.add(col);
-        return true;
-      } catch (err) {
-        if (/duplicate column name/i.test(err instanceof Error ? err.message : String(err))) {
-          cols.add(col);
-          return false;
-        }
-        throw err;
-      }
+      this.db.exec(ddl);
+      cols.add(col);
+      return true;
     };
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      // Invalidate only the affected chat, even for writes by a second MCP process.
-      for (const table of ['dispatches', 'questions']) {
-        for (const verb of ['INSERT','UPDATE','DELETE']) {
-          const row = verb === 'DELETE' ? 'OLD' : 'NEW';
-          this.db.exec(`CREATE TRIGGER IF NOT EXISTS rev_${table}_${verb} AFTER ${verb} ON ${table}
-            BEGIN
-              INSERT INTO chat_revisions VALUES (${row}.conversation_id,1)
-              ON CONFLICT(conversation_id) DO UPDATE SET revision=revision+1;
-            END;`);
-        }
+
+    // Invalidate only the affected chat, even for writes by a second MCP process.
+    for (const table of ['dispatches', 'questions']) {
+      for (const verb of ['INSERT','UPDATE','DELETE']) {
+        const row = verb === 'DELETE' ? 'OLD' : 'NEW';
+        this.db.exec(`CREATE TRIGGER IF NOT EXISTS rev_${table}_${verb} AFTER ${verb} ON ${table}
+          BEGIN
+            INSERT INTO chat_revisions VALUES (${row}.conversation_id,1)
+            ON CONFLICT(conversation_id) DO UPDATE SET revision=revision+1;
+          END;`);
       }
-      const qCols = tableCols('questions');
-      addColIfMissing(qCols, 'fields_json', "ALTER TABLE questions ADD COLUMN fields_json TEXT NOT NULL DEFAULT '[]'");
-
-      const nCols = tableCols('notifications');
-      addColIfMissing(nCols, 'retry_count', 'ALTER TABLE notifications ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0');
-      addColIfMissing(nCols, 'last_error', "ALTER TABLE notifications ADD COLUMN last_error TEXT NOT NULL DEFAULT ''");
-
-      addColIfMissing(nCols, 'lease_token', "ALTER TABLE notifications ADD COLUMN lease_token TEXT NOT NULL DEFAULT ''");
-      addColIfMissing(nCols, 'lease_until_ms', 'ALTER TABLE notifications ADD COLUMN lease_until_ms INTEGER NOT NULL DEFAULT 0');
-
-      const dCols = tableCols('dispatches');
-      if (addColIfMissing(dCols, 'instance_id', "ALTER TABLE dispatches ADD COLUMN instance_id TEXT NOT NULL DEFAULT ''")) {
-        this.db.exec("UPDATE dispatches SET instance_id=lower(hex(randomblob(16)))");
-      }
-      // Also identify inserts by a different window still running the old build.
-      this.db.exec(`CREATE TRIGGER IF NOT EXISTS identify_dispatch AFTER INSERT ON dispatches
-        WHEN NEW.instance_id='' BEGIN
-          UPDATE dispatches SET instance_id=lower(hex(randomblob(16))) WHERE dispatch_id=NEW.dispatch_id;
-        END;`);
-      addColIfMissing(dCols, 'owner_birth', "ALTER TABLE dispatches ADD COLUMN owner_birth TEXT NOT NULL DEFAULT ''");
-      addColIfMissing(dCols, 'owner_pid', 'ALTER TABLE dispatches ADD COLUMN owner_pid INTEGER NOT NULL DEFAULT 0');
-      addColIfMissing(dCols, 'diff_warning', "ALTER TABLE dispatches ADD COLUMN diff_warning TEXT NOT NULL DEFAULT ''");
-      addColIfMissing(dCols, 'request_hash', "ALTER TABLE dispatches ADD COLUMN request_hash TEXT NOT NULL DEFAULT ''");
-      addColIfMissing(dCols, 'needs_workspace_confirmation', 'ALTER TABLE dispatches ADD COLUMN needs_workspace_confirmation INTEGER NOT NULL DEFAULT 0');
-      addColIfMissing(dCols, 'requested_executor', "ALTER TABLE dispatches ADD COLUMN requested_executor TEXT NOT NULL DEFAULT ''");
-      addColIfMissing(dCols, 'automation_json', "ALTER TABLE dispatches ADD COLUMN automation_json TEXT NOT NULL DEFAULT ''");
-      addColIfMissing(dCols, 'source_identity', "ALTER TABLE dispatches ADD COLUMN source_identity TEXT NOT NULL DEFAULT ''");
-      addColIfMissing(dCols, 'worktree_identity', "ALTER TABLE dispatches ADD COLUMN worktree_identity TEXT NOT NULL DEFAULT ''");
-      addColIfMissing(dCols, 'turn_meta', "ALTER TABLE dispatches ADD COLUMN turn_meta TEXT NOT NULL DEFAULT '{}'");
-      addColIfMissing(dCols, 'batch_id', "ALTER TABLE dispatches ADD COLUMN batch_id TEXT NOT NULL DEFAULT ''");
-      addColIfMissing(dCols, 'stop_requested', 'ALTER TABLE dispatches ADD COLUMN stop_requested INTEGER NOT NULL DEFAULT 0');
-      const needCountBackfill = !dCols.has('event_count') || !dCols.has('diff_count');
-      addColIfMissing(dCols, 'notify_parent', 'ALTER TABLE dispatches ADD COLUMN notify_parent INTEGER NOT NULL DEFAULT 1');
-      addColIfMissing(dCols, 'plan_json', "ALTER TABLE dispatches ADD COLUMN plan_json TEXT NOT NULL DEFAULT '[]'");
-      addColIfMissing(dCols, 'plan_explanation', "ALTER TABLE dispatches ADD COLUMN plan_explanation TEXT NOT NULL DEFAULT ''");
-      // Conservative default 0 on legacy DB upgrades so pre-upgrade resumed external sessions are never auto-deleted!
-      addColIfMissing(dCols, 'native_owned', 'ALTER TABLE dispatches ADD COLUMN native_owned INTEGER NOT NULL DEFAULT 0');
-      addColIfMissing(dCols, 'native_owned_verified', 'ALTER TABLE dispatches ADD COLUMN native_owned_verified INTEGER NOT NULL DEFAULT 0');
-      addColIfMissing(dCols, 'event_count', 'ALTER TABLE dispatches ADD COLUMN event_count INTEGER NOT NULL DEFAULT 0');
-      addColIfMissing(dCols, 'diff_count', 'ALTER TABLE dispatches ADD COLUMN diff_count INTEGER NOT NULL DEFAULT 0');
-      addColIfMissing(dCols, 'attachments_json', "ALTER TABLE dispatches ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'");
-
-      if (tableCols('task_batches').has('snapshot')) this.migrateBatchNotifications();
-
-      if (needCountBackfill) {
-        this.db.exec(`
-          UPDATE dispatches SET
-            event_count = CASE WHEN json_valid(events_json) THEN json_array_length(events_json) ELSE 0 END,
-            diff_count = CASE WHEN json_valid(diffs_json) THEN json_array_length(diffs_json) ELSE 0 END
-        `);
-      }
-
-      this.db
-        .prepare('INSERT OR IGNORE INTO global_defaults (id, data_json, updated_ms) VALUES (1, ?, ?)')
-        .run(JSON.stringify(DEFAULT_GLOBAL_SETTINGS), Date.now());
-      this.db.exec('COMMIT');
-    } catch (err) {
-      try {
-        this.db.exec('ROLLBACK');
-      } catch {
-        // ignore
-      }
-      throw err;
     }
+    const qCols = tableCols('questions');
+    addColIfMissing(qCols, 'fields_json', "ALTER TABLE questions ADD COLUMN fields_json TEXT NOT NULL DEFAULT '[]'");
+
+    const nCols = tableCols('notifications');
+    addColIfMissing(nCols, 'retry_count', 'ALTER TABLE notifications ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0');
+    addColIfMissing(nCols, 'last_error', "ALTER TABLE notifications ADD COLUMN last_error TEXT NOT NULL DEFAULT ''");
+
+    addColIfMissing(nCols, 'lease_token', "ALTER TABLE notifications ADD COLUMN lease_token TEXT NOT NULL DEFAULT ''");
+    addColIfMissing(nCols, 'lease_until_ms', 'ALTER TABLE notifications ADD COLUMN lease_until_ms INTEGER NOT NULL DEFAULT 0');
+
+    const dCols = tableCols('dispatches');
+    if (addColIfMissing(dCols, 'instance_id', "ALTER TABLE dispatches ADD COLUMN instance_id TEXT NOT NULL DEFAULT ''")) {
+      this.db.exec("UPDATE dispatches SET instance_id=lower(hex(randomblob(16)))");
+    }
+    // Also identify inserts by a different window still running the old build.
+    this.db.exec(`CREATE TRIGGER IF NOT EXISTS identify_dispatch AFTER INSERT ON dispatches
+      WHEN NEW.instance_id='' BEGIN
+        UPDATE dispatches SET instance_id=lower(hex(randomblob(16))) WHERE dispatch_id=NEW.dispatch_id;
+      END;`);
+    addColIfMissing(dCols, 'owner_birth', "ALTER TABLE dispatches ADD COLUMN owner_birth TEXT NOT NULL DEFAULT ''");
+    addColIfMissing(dCols, 'owner_pid', 'ALTER TABLE dispatches ADD COLUMN owner_pid INTEGER NOT NULL DEFAULT 0');
+    addColIfMissing(dCols, 'diff_warning', "ALTER TABLE dispatches ADD COLUMN diff_warning TEXT NOT NULL DEFAULT ''");
+    addColIfMissing(dCols, 'request_hash', "ALTER TABLE dispatches ADD COLUMN request_hash TEXT NOT NULL DEFAULT ''");
+    addColIfMissing(dCols, 'needs_workspace_confirmation', 'ALTER TABLE dispatches ADD COLUMN needs_workspace_confirmation INTEGER NOT NULL DEFAULT 0');
+    addColIfMissing(dCols, 'requested_executor', "ALTER TABLE dispatches ADD COLUMN requested_executor TEXT NOT NULL DEFAULT ''");
+    addColIfMissing(dCols, 'automation_json', "ALTER TABLE dispatches ADD COLUMN automation_json TEXT NOT NULL DEFAULT ''");
+    addColIfMissing(dCols, 'source_identity', "ALTER TABLE dispatches ADD COLUMN source_identity TEXT NOT NULL DEFAULT ''");
+    addColIfMissing(dCols, 'worktree_identity', "ALTER TABLE dispatches ADD COLUMN worktree_identity TEXT NOT NULL DEFAULT ''");
+    addColIfMissing(dCols, 'turn_meta', "ALTER TABLE dispatches ADD COLUMN turn_meta TEXT NOT NULL DEFAULT '{}'");
+    addColIfMissing(dCols, 'batch_id', "ALTER TABLE dispatches ADD COLUMN batch_id TEXT NOT NULL DEFAULT ''");
+    addColIfMissing(dCols, 'stop_requested', 'ALTER TABLE dispatches ADD COLUMN stop_requested INTEGER NOT NULL DEFAULT 0');
+    const needCountBackfill = !dCols.has('event_count') || !dCols.has('diff_count');
+    addColIfMissing(dCols, 'notify_parent', 'ALTER TABLE dispatches ADD COLUMN notify_parent INTEGER NOT NULL DEFAULT 1');
+    addColIfMissing(dCols, 'plan_json', "ALTER TABLE dispatches ADD COLUMN plan_json TEXT NOT NULL DEFAULT '[]'");
+    addColIfMissing(dCols, 'plan_explanation', "ALTER TABLE dispatches ADD COLUMN plan_explanation TEXT NOT NULL DEFAULT ''");
+    // Conservative default 0 on legacy DB upgrades so pre-upgrade resumed external sessions are never auto-deleted!
+    addColIfMissing(dCols, 'native_owned', 'ALTER TABLE dispatches ADD COLUMN native_owned INTEGER NOT NULL DEFAULT 0');
+    addColIfMissing(dCols, 'native_owned_verified', 'ALTER TABLE dispatches ADD COLUMN native_owned_verified INTEGER NOT NULL DEFAULT 0');
+    addColIfMissing(dCols, 'event_count', 'ALTER TABLE dispatches ADD COLUMN event_count INTEGER NOT NULL DEFAULT 0');
+    addColIfMissing(dCols, 'diff_count', 'ALTER TABLE dispatches ADD COLUMN diff_count INTEGER NOT NULL DEFAULT 0');
+    addColIfMissing(dCols, 'attachments_json', "ALTER TABLE dispatches ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'");
+
+    if (tableCols('task_batches').has('snapshot')) this.migrateBatchNotifications();
+
+    if (needCountBackfill) {
+      this.db.exec(`
+        UPDATE dispatches SET
+          event_count = CASE WHEN json_valid(events_json) THEN json_array_length(events_json) ELSE 0 END,
+          diff_count = CASE WHEN json_valid(diffs_json) THEN json_array_length(diffs_json) ELSE 0 END
+      `);
+    }
+
+    this.db
+      .prepare('INSERT OR IGNORE INTO global_defaults (id, data_json, updated_ms) VALUES (1, ?, ?)')
+      .run(JSON.stringify(DEFAULT_GLOBAL_SETTINGS), Date.now());
   }
 
   getGlobalDefaults(): GlobalDefaults & {updatedMs:number} {
@@ -497,8 +507,7 @@ export class SupervisorStore {
       this.withWriteLock(fn);
       return true;
     } catch (err) {
-      const code = Number((err as {errcode?:number}).errcode) & 255;
-      if (code === 5 || code === 6) return false; // SQLITE_BUSY, SQLITE_LOCKED
+      if (isDatabaseBusy(err)) return false;
       throw err;
     } finally {
       this.db.exec('PRAGMA busy_timeout=' + timeout);
