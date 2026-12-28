@@ -105,6 +105,8 @@ panelTest('live model catalog changes preserve search, update controls and dismi
   Object.assign(state.settings, { executor: 'opencode', updatedMs: 3 });
   state.opencodeModels = [{ id: 'test/model-o', displayName: 'Test OC', efforts: [] }];
   show(); await flush();
+  check(!$('#composer-popover').hidden && $('#pop-model-search') === search,'legacy preference hijacked visible executor');
+  click('#btn-exec-opencode'); await flush();
   check($('#composer-popover').hidden && $('#btn-pick-model').getAttribute('aria-expanded') === 'false',
     'picker still open on a different executor');
   click('#btn-pick-model');

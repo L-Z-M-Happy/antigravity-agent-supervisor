@@ -22,7 +22,6 @@ const TOOL_NAMES = new Set([
   'cancel_task',
   'get_task_status',
   'get_task_diff',
-  'set_executor',
   'list_models',
 ]);
 

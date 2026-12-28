@@ -28,7 +28,7 @@ panelTest('the home logo pulses in both bound and unbound empty panels', async (
   send({method:'ui/notifications/host-context-changed',params:{conversationId:null,cwd:state.activeCwd}});
   show();
   await flush();
-  check($('#pane-inner').textContent.includes('等待绑定当前对话') && !$('#dispatch-defaults').hidden &&
+  check($('#pane-inner').textContent.includes('等待绑定当前对话') && $('#dispatch-defaults').hidden && !$('#default-executor') &&
     $('.composer-input-row').hidden && $('#composer-send').disabled,
     'unbound panel should wait for a conversation');
   checkLogo();

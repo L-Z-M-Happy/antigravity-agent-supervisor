@@ -14,11 +14,8 @@ buildSync({entryPoints:[fileURLToPath(new URL('../src/automation.ts',import.meta
 const {defaultPolicy,normalizePolicy,resolveAutomation,highestEffort,assertCodexWriteDefaults} = await import(pathToFileURL(output));
 
 function fixture(executor = 'codex') {
-  const policy = {
-    ...defaultPolicy(), enabled:true, allowModel:true, allowWorkspace:true, allowPermission:true,
-    allowAgent:true, allowEffort:true, maxPermission:'workspace-safe', revision:42,
-    models:{codex:['cx','cx-alt'],opencode:['native/oc','native/group/oc']},agents:['plan','custom','build'],
-  };
+  const policy = {...defaultPolicy(),revision:42};
+  const catalog = {codex:['cx','cx-alt'],opencode:['native/oc','native/group/oc']};
   const settings = {
     executor:'ask', conversationId:'A', workspaceMode:'auto', codexPolicy:'custom', codexModel:'cx',
     codexEffort:'',codexSpeed:'inherit', codexSandbox:'workspace-write',codexApproval:'on-request',
@@ -26,7 +23,7 @@ function fixture(executor = 'codex') {
   };
   const status = {available:true,defaultModel:executor==='codex'?'cx':'native/oc',
     defaultApproval:'on-request',defaultSandbox:'workspace-write'};
-  const models = [...policy.models[executor],'other/private'].map(id=>({
+  const models = [...catalog[executor],'other/private'].map(id=>({
     id,efforts:id==='cx'?['low','high','xhigh']:['medium','high','max','persistent'],
   }));
   const agents = ['build','plan','custom','explore','general'].map(id=>({
@@ -36,34 +33,24 @@ function fixture(executor = 'codex') {
   return { resolve,policy,settings,models,agents,status };
 }
 
-test('automation starts disabled, and malformed policy grants never become truthy', () => {
-  const initial = defaultPolicy();
-  assert.equal(initial.enabled,false);
-  assert.equal(initial.confirmEach,true);
-  assert.equal(initial.maxPermission,'read-only');
-  assert.equal(initial.maxConcurrent,0);
-  assert.equal(initial.minFreeMiB,512);
-  initial.agents.push('custom');
-  assert.deepEqual(defaultPolicy().agents,[]);
-  for(const item of [
-    null, [], {enabled:'true'}, {enabled:1}, {allowModel:{}}, {confirmEach:0},
-    {maxPermission:'danger-full-access'},{models:{untrusted:['cx']}},{models:{codex:['*'.repeat(257)]}},
-    {models:{opencode:['model-without-provider']}},{models:{opencode:['native/oc#custom']}},
-    {agents:new Array(65).fill('plan')},{models:{codex:new Array(129).fill('cx')}},
-    {revision:-1},{revision:1.5},{maxConcurrent:9},{minFreeMiB:-1},{minFreeMiB:65537},
-    JSON.parse('{"__proto__":{"enabled":true}}'),{someNewOption:true},
+test('built-in collaboration only persists versioned resource limits', () => {
+  assert.deepEqual(defaultPolicy(),{revision:0,maxConcurrent:0,minFreeMiB:512});
+  assert.deepEqual(normalizePolicy({maxConcurrent:1,minFreeMiB:0}),{revision:0,maxConcurrent:1,minFreeMiB:0});
+  for (const item of [
+    null, [], {enabled:false},{allowModel:true},{confirmEach:false},{models:{}},{agents:[]},{allowPermission:true},
+    {maxPermission:'workspace-auto'}, {revision:-1}, {revision:1.5}, {maxConcurrent:9}, {maxConcurrent:'2'},
+    {minFreeMiB:-1},{minFreeMiB:65537},JSON.parse('{"__proto__":{"enabled":true}}'),{someNewOption:true},
   ]) assert.throws(()=>normalizePolicy(item));
-  assert.deepEqual(normalizePolicy({models:{codex:['cx','cx']}}).models.codex,['cx']);
 });
 
 test('task overrides produce a frozen decision without editing another chat or the catalog', () => {
   const {resolve,policy,settings,models}=fixture();
   const before=structuredClone({policy,settings,models});
-  const data=resolve({model:'cx-alt',effort:'max',role:'develop',permission:'workspace-safe',workspace:'worktree'});
+  const data=resolve({model:'cx-alt',effort:'max',role:'develop',permission:'native',workspace:'worktree'});
   assert.deepEqual(data,{
     executor:'codex', model:'cx-alt', role:'develop', effort:'max', agent:'', mode:'write',
-    permission:'workspace-safe',workspace:'worktree',codexSandbox:'workspace-write',codexApproval:'on-request',
-    policyRevision:42,settingsRevision:7,
+    permission:'native',workspace:'worktree',codexSandbox:'workspace-write',codexApproval:'on-request',
+    schemaVersion:2,settingsRevision:7,
   });
   assert.deepEqual({policy,settings,models},before);
   for(const role of ['review','research','plan']){
@@ -112,126 +99,127 @@ test('automatic Codex requests never inherit special execution modes from the pa
   }
 });
 
-test('an empty list never accepts a project-controlled CLI default or another exact model', () => {
-  const {resolve,settings,status,policy,models}=fixture('opencode');
-  policy.models.opencode=[];
+test('any exact catalog model can be selected without creating an allowlist', () => {
+  const {resolve,settings,status,models}=fixture('opencode');
   assert.equal(resolve({role:'review'}).model,'native/oc');
-  assert.throws(()=>resolve({model:'native/group/oc'}),/授权/);
-  assert.throws(()=>resolve({model:'native/oc#high'}));
+  assert.equal(resolve({model:'native/group/oc'}).model,'native/group/oc');
+  for (const model of ['native/oc#high','oc','native/oc ','missing/oc']) assert.throws(()=>resolve({model}));
   settings.opencodePolicy='inherit';
   status.defaultModel='other/private';
-  assert.throws(()=>resolve(),/授权/);
-  policy.models.opencode=['native/group/oc'];
-  assert.equal(resolve({model:'native/group/oc'}).model,'native/group/oc');
+  assert.equal(resolve().model,'other/private');
   models.splice(1,1);
   assert.throws(()=>resolve({model:'native/group/oc'}),/目录/);
   status.available=false;
   assert.throws(()=>resolve(),/不可用/);
 });
 
-test('every automation gate is checked separately and requested isolation cannot be reduced', () => {
-  for(const [key,requested] of [
-    ['enabled',{}], ['allowModel',{model:'cx-alt'}], ['allowAgent',{role:'research'}],
-    ['allowEffort',{effort:'high'}],['allowWorkspace',{workspace:'worktree'}],
-    ['allowPermission',{permission:'workspace-safe'}],
-  ]) {
-    const {resolve,policy}=fixture();
-    policy[key]=false;
-    assert.throws(()=>resolve(requested),/授权|启用/);
-  }
+test('the actual primary agent and its native model take precedence over generic CLI defaults',()=>{
+  const {resolve,settings,status,agents}=fixture('opencode');
+  Object.assign(agents[2],{model:'native/group/oc',variant:'high'});
+  settings.opencodePolicy='inherit';
+  settings.opencodeAgent='';
+  status.defaultAgent='custom';
+  assert.equal(resolve().agent,'custom');
+  assert.equal(resolve().model,'native/group/oc');
+  assert.equal(resolve().effort,'high');
+  assert.equal(resolve({model:'native/oc'}).effort,'');
+  assert.equal(resolve({model:'native/oc',effort:'max'}).effort,'max');
+  assert.equal(resolve({role:'review'}).agent,'plan');
+  settings.opencodePolicy='custom';
+  assert.equal(resolve().model,'native/oc');
+  assert.equal(resolve().effort,'');
+  settings.opencodeAgent='build';
+  assert.equal(resolve().agent,'build');
+  settings.opencodeAgent='';
+  status.defaultAgent='plan';
+  assert.equal(resolve().mode,'read-only');
+  assert.throws(()=>resolve({},'write'),/只读/);
+});
+
+test('changing models never passes an unsupported inherited effort to a different model',()=>{
+  const {resolve,settings}=fixture();
+  settings.codexEffort='xhigh';
+  assert.equal(resolve({model:'cx-alt'}).effort,'');
+  assert.throws(()=>resolve({model:'cx-alt',effort:'xhigh'}),/思考强度/);
+  assert.equal(resolve().effort,'xhigh');
+});
+
+test('model, agent and workspace controls are per job and cannot reduce forced isolation',()=>{
   const {resolve,settings,policy}=fixture();
+  assert.equal(resolve({model:'cx-alt',role:'develop',effort:'high',workspace:'worktree'}).workspace,'worktree');
   settings.workspaceMode='worktree';
   for(const workspace of ['in-place','auto'])assert.throws(()=>resolve({workspace}),/隔离/);
-  policy.allowPermission=false;
   assert.equal(resolve({permission:'read-only'}).mode,'read-only');
+  const task = resolve();
+  policy.revision++;
+  policy.minFreeMiB++;
+  assert.deepEqual(resolve(),task);
 });
 
-test('Codex automation intersects the current sandbox and never silently grants full access', () => {
-  const {resolve,policy,settings,status}=fixture();
-  settings.codexSandbox='danger-full-access';
-  settings.codexApproval='never';
-  assert.equal(resolve({}).codexSandbox,'workspace-write');
-  assert.equal(resolve({}).codexApproval,'on-request');
-  assert.throws(()=>resolve({permission:'workspace-auto'}));
-  policy.maxPermission='workspace-auto';
-  assert.equal(resolve({permission:'workspace-auto'}).codexApproval,'never');
-  for (const allowPermission of [true,false]) {
-    policy.allowPermission = allowPermission;
-    for (const mode of [undefined,'write']) {
-      const safe=resolve({},mode);
-      assert.equal(safe.permission,'workspace-safe');
-      assert.equal(safe.codexApproval,'on-request');
+test('Codex uses the exact sidebar grants, and task arguments cannot escalate or restore old profiles',()=>{
+  const {resolve,settings}=fixture();
+  for (const sandbox of ['workspace-write','danger-full-access','inherit']) {
+    for (const approval of ['inherit','untrusted','on-request','never']) {
+      settings.codexSandbox=sandbox;
+      settings.codexApproval=approval;
+      const task=resolve({},'write');
+      assert.deepEqual([task.permission,task.codexSandbox,task.codexApproval],['native',sandbox,approval]);
+      const review=resolve({role:'review'});
+      assert.deepEqual([review.permission,review.codexSandbox,review.codexApproval],['read-only','read-only','never']);
     }
-    if (!allowPermission) assert.throws(()=>resolve({permission:'workspace-auto'}),/未授权/);
   }
-  policy.allowPermission=true;
-  settings.codexApproval='untrusted';
-  assert.throws(()=>resolve({permission:'workspace-auto'}));
-  assert.equal(resolve({permission:'workspace-safe'}).codexApproval,'untrusted');
   settings.codexSandbox='read-only';
-  settings.codexApproval='never';
-  assert.equal(resolve({}).mode,'read-only');
-  assert.throws(()=>resolve({role:'develop'}));
-  assert.throws(()=>resolve({permission:'workspace-safe'}));
-  settings.codexSandbox='inherit';
-  settings.codexApproval='inherit';
-  status.defaultSandbox='read-only';
-  assert.throws(()=>resolve({},'write'));
-  status.defaultSandbox='workspace-write';
-  status.defaultApproval=null;
-  assert.equal(resolve({}).mode,'read-only');
-  policy.maxPermission='read-only';
-  assert.throws(()=>resolve({permission:'workspace-safe'}));
+  assert.equal(resolve().mode,'read-only');
+  assert.throws(()=>resolve({role:'develop'}),/只读/);
+  assert.throws(()=>resolve({permission:'native'},'write'),/只读/);
+  for (const permission of ['workspace-safe','workspace-auto']) assert.throws(()=>resolve({permission}),/旧版/);
+  for (const field of ['sandbox','approval','codexSandbox','codexApproval','settings']) {
+    assert.throws(()=>resolve({[field]:'danger-full-access'}));
+  }
 });
 
-test('unverified CLI permissions never authorize automated writes, including legacy cached defaults', () => {
+test('an inherited Codex grant is checked on launch and never guessed from a stale catalog',()=>{
   const {resolve,settings,status}=fixture();
   const explicit=resolve({},'write');
   settings.codexSandbox='inherit';
   settings.codexApproval='inherit';
-  assert.throws(()=>resolve({},'write'),/写入超出/);
-  assert.throws(()=>assertCodexWriteDefaults(settings,status,explicit),/权限/);
-  status.codexConfigVerified=false;
-  assert.equal(resolve({},'read-only').mode,'read-only');
-  assert.throws(()=>resolve({permission:'workspace-safe'}),/写入超出/);
+  assert.equal(resolve().mode,'read-only');
+  const task=resolve({},'write');
+  assert.equal(task.codexSandbox,'inherit');
+  assert.throws(()=>assertCodexWriteDefaults(settings,status,task),/权限/);
   status.codexConfigVerified=true;
-  assert.equal(resolve({},'write').mode,'write');
-  status.defaultApproval='untrusted';
   assert.throws(()=>assertCodexWriteDefaults(settings,status,explicit),/权限/);
-  assert.equal(resolve({},'write').codexApproval,'untrusted');
-  status.defaultApproval=null;
-  assert.throws(()=>resolve({},'write'),/写入超出/);
-  settings.codexApproval='on-request';
-  assert.equal(resolve({},'write').mode,'write');
+  assert.doesNotThrow(()=>assertCodexWriteDefaults(settings,status,task));
+  status.defaultSandbox='read-only';
+  assert.throws(()=>assertCodexWriteDefaults(settings,status,task),/权限/);
+  assert.throws(()=>resolve({},'write'),/只读/);
+  assert.equal(resolve().mode,'read-only');
   status.defaultSandbox=null;
-  assert.throws(()=>resolve({},'write'),/写入超出/);
+  assert.equal(resolve().codexSandbox,'read-only');
+  assert.equal(resolve({},'write').codexSandbox,'inherit');
   settings.codexSandbox='workspace-write';
+  settings.codexApproval='on-request';
   status.codexConfigVerified=false;
   assert.doesNotThrow(()=>assertCodexWriteDefaults(settings,status,explicit));
 });
 
-test('OpenCode requires verified primary agents and disallows automatic unapproved writes', () => {
-  const {resolve,policy,agents}=fixture('opencode');
+test('OpenCode accepts installed primary roles and forces plan to read-only',()=>{
+  const {resolve,agents}=fixture('opencode');
   assert.equal(resolve({role:'plan'}).agent,'plan');
   const plan=resolve({agent:'plan'});
   assert.equal(plan.mode,'read-only');
   assert.equal(plan.role,'plan');
   assert.equal(plan.permission,'read-only');
-  assert.throws(()=>resolve({agent:'plan',permission:'workspace-safe'}),/只读/);
   assert.throws(()=>resolve({agent:'plan',role:'develop'}),/只读/);
   assert.equal(resolve({role:'test'}).agent,'build');
   assert.equal(resolve({role:'review',agent:'custom'}).agent,'custom');
-  for(const agent of ['general','explore']){
-    policy.agents.push(agent);
-    assert.throws(()=>resolve({agent}),/子 Agent/);
-  }
-  assert.throws(()=>resolve({agent:'plan'},'write'));
+  for(const agent of ['general','explore'])assert.throws(()=>resolve({agent}),/子 Agent/);
+  assert.throws(()=>resolve({agent:'plan'},'write'),/只读/);
   agents[0].mode=undefined;
   assert.throws(()=>resolve(),/主 Agent/);
   agents[0].mode='all';
   assert.equal(resolve().agent,'build');
-  policy.maxPermission='workspace-auto';
-  assert.throws(()=>resolve({permission:'workspace-auto'}));
-  policy.agents=[];
-  assert.throws(()=>resolve({agent:'custom'}));
+  assert.equal(resolve().permission,'native');
+  assert.throws(()=>resolve({permission:'workspace-auto'}),/旧版/);
+  assert.equal(resolve({agent:'custom'}).agent,'custom');
 });

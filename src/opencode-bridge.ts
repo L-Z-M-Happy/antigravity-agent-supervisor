@@ -54,6 +54,7 @@ export interface ActiveOpenCodeTurn {
 
 export interface OpenCodeTurnCallbacks {
   onSessionReady: (sessionId: string, userMessageId?: string) => void;
+  onModel?: (model: string, effort?: string, agent?: string) => void;
   onEvent: (event: TimelineEvent) => void;
   onPlanUpdate?: (steps: PlanStep[], explanation?: string) => void;
   onDiffs: (diffs: DiffFile[]) => void;
@@ -79,12 +80,14 @@ export interface OpenCodeTurnOptions {
   variant?: string;
   agent?: string;
   permissionProfile?: PermissionProfile;
-  assertBeforePrompt?: () => void;
+  assertBeforePrompt?: () => void | false | Promise<void | false>;
   resumeSessionId?: string;
   slashCommand?: { name: string; text: string };
 }
 
 type NativeMessage = {
+  model?: NativeSession['model'];
+  agent?: string;
   id?: string;
   sessionID?: string;
   type?: string;
@@ -142,6 +145,11 @@ function verifyLocation(session: NativeSession, workdir: string): void {
 // small set of read-only actions, preserving narrower denials and approval prompts.
 const READ_ONLY_ACTIONS = ['read', 'glob', 'grep', 'list', 'question', 'todowrite'];
 function readOnlyPermissions(agentRules: NativeRule[]): NativeRule[] {
+  if (!agentRules.length || agentRules.some(r => !r || typeof r.action !== 'string' ||
+      !r.action || (r.action !== '*' && /[?*]/.test(r.action)) || typeof r.resource !== 'string' ||
+      !['allow', 'ask', 'deny'].includes(r.effect))) {
+    throw new Error('无法核实 OpenCode Agent 权限规则，已阻止只读任务。');
+  }
   const rules: NativeRule[] = [{ action: '*', resource: '*', effect: 'deny' }];
   for (const action of READ_ONLY_ACTIONS) {
     for (const rule of agentRules) {
@@ -153,35 +161,26 @@ function readOnlyPermissions(agentRules: NativeRule[]): NativeRule[] {
   return rules;
 }
 
-// Only expose the agent's own read tools. Write-capable automated sessions
-// can request one operation at a time. Cross-directory access, web tools,
-// plugins and subagent calls never inherit the agent's wildcard allow.
-function automationPermissions(agentRules: NativeRule[], readOnly: boolean): NativeRule[] {
-  if (!agentRules.length || agentRules.some(r => !r || typeof r.action !== 'string' ||
-      !r.action || (r.action !== '*' && /[?*]/.test(r.action)) || typeof r.resource !== 'string' ||
-      !['allow', 'ask', 'deny'].includes(r.effect))) {
-    throw new Error('无法核实 OpenCode Agent 权限规则，已阻止自动调度。');
-  }
-  const rules = readOnlyPermissions(agentRules);
-  if (!readOnly) {
-    for (const action of ['edit','write','apply_patch','shell','bash']) {
-      for (const rule of agentRules) {
-        if (rule.action === action || rule.action === '*') {
-          rules.push({action, resource:rule.resource, effect:rule.effect === 'deny' ? 'deny' : 'ask'});
-        }
-      }
-    }
-  }
-  return rules;
-}
-
-function verifyPermissions(session: NativeSession, rules: NativeRule[], readOnly: boolean): void {
+function verifyPermissions(session: NativeSession, rules?: NativeRule[]): void {
   const actual = session.permissions;
+  if (!rules) {
+    // A session override can supersede the agent, including its denials.
+    // Do not silently reuse a legacy session with grants or narrower restrictions.
+    if (actual != null && (!Array.isArray(actual) || actual.length)) {
+      throw new Error('OpenCode 会话存在独立的权限设置，请新建会话以使用原生 Agent 权限。');
+    }
+    return;
+  }
   if (!Array.isArray(actual) || actual.length !== rules.length || rules.some((rule, i) =>
     actual[i]?.action !== rule.action || actual[i]?.resource !== rule.resource || actual[i]?.effect !== rule.effect)) {
-    throw new Error(readOnly ? 'OpenCode 未确认完整的只读规则，已阻止发送。请更新 OpenCode 并新建只读会话。'
-      : 'OpenCode 未确认自动任务的按需审批规则，已阻止发送。请新建会话。');
+    throw new Error('OpenCode 未确认完整的只读规则，已阻止发送。请更新 OpenCode 并新建只读会话。');
   }
+}
+
+// OpenCode 2 orders the active project's default agent first. Only expose
+// the model identifier and variant from its model reference, never settings.
+function defaultPrimaryAgent(agents: OpenCodeCapabilities['agents']): string {
+  return agents.find(a=>a.mode === 'primary' || a.mode === 'all')?.id || 'build';
 }
 
 function verifyAutomatedSession(session: NativeSession, opts: OpenCodeTurnOptions): void {
@@ -602,6 +601,7 @@ export class OpenCodeBridge {
         mcps: Array.isArray(caps.mcps) ? caps.mcps : [],
         plugins: Array.isArray(caps.plugins) ? caps.plugins : [],
       };
+      parsed.status.defaultAgent = defaultPrimaryAgent(parsed.capabilities.agents);
       if (typeof parsed.fetchedAtMs !== 'number') parsed.fetchedAtMs = 0;
       this.cachedInspect = parsed;
       if (parsed.stats7d && parsed.statsToday) {
@@ -1490,12 +1490,18 @@ export class OpenCodeBridge {
 
       const agents = (agentsRes?.data || [])
         .filter((a) => !a.hidden && a.id !== 'compaction' && a.id !== 'title' && a.id !== 'summary')
-        .map((a) => ({
-          id: String(a.id || a.name || ''),
-          name: String(a.name || a.id || ''),
-          mode: typeof a.mode === 'string' ? a.mode : undefined,
-          description: typeof a.description === 'string' ? a.description : undefined,
-        }))
+        .map((a) => {
+          const ref = a.model as NativeSession['model'];
+          const model = typeof ref?.providerID === 'string' && typeof ref.id === 'string'
+            ? ref.providerID + '/' + ref.id : undefined;
+          return {
+            id: String(a.id || a.name || ''),
+            name: String(a.name || a.id || ''),
+            mode: typeof a.mode === 'string' ? a.mode : undefined,
+            description: typeof a.description === 'string' ? a.description : undefined,
+            model, variant: model && typeof ref?.variant === 'string' && ref.variant !== 'default' ? ref.variant : undefined,
+          };
+        })
         .filter((a) => a.id);
 
       const commands = (commandsRes?.data || [])
@@ -1564,7 +1570,7 @@ export class OpenCodeBridge {
           path: cli.path,
           version: cli.version,
           defaultModel: defaultFullId,
-          defaultAgent: agents.find((a) => a.id === 'build')?.id || agents[0]?.id || 'build',
+          defaultAgent: defaultPrimaryAgent(agents),
         },
         models: Array.from(byId.values()),
         capabilities: { agents, commands, skills, mcps, plugins },
@@ -2012,6 +2018,16 @@ export class OpenCodeBridge {
 
   startTurn(opts: OpenCodeTurnOptions, callbacks: OpenCodeTurnCallbacks): ActiveOpenCodeTurn {
     const releaseTurnOp = this.beginDaemonOp(true);
+    // A CLI default is only a preference. A primary agent can resolve a
+    // different provider/model at execution time, without setting session.model.
+    const reportModel = (raw: unknown, agent: unknown) => {
+      const ref = raw as NativeSession['model'];
+      if (!ref || typeof ref.providerID !== 'string' || !ref.providerID ||
+          typeof ref.id !== 'string' || !ref.id) return;
+      callbacks.onModel?.(ref.providerID + '/' + ref.id,
+        typeof ref.variant === 'string' ? ref.variant : undefined,
+        typeof agent === 'string' ? agent : undefined);
+    };
     let sessionId = opts.resumeSessionId || '';
     let finished = false;
     let submitting: Promise<void> | undefined;
@@ -2019,7 +2035,10 @@ export class OpenCodeBridge {
     let textBuf = '';
     // Each text segment belongs to an assistant message + ordinal. The ended
     // event replaces its deltas, including when the SSE connection dropped.
-    type TextPart = { text: string; complete: boolean };
+    type TextPart = { text: string; complete: boolean; start?:number; end?:number };
+    // Completed segments point into the assembled buffer. Keep only mutable
+    // deltas separately, including when an older ordinal is corrected later.
+    const segment=(part:TextPart)=>part.start===undefined?part.text:textBuf.slice(part.start,part.end);
     const textMessages = new Map<string, Map<number, TextPart>>();
     let lastTextPart: TextPart | undefined;
     let legacyOrdinal = 0;
@@ -2080,11 +2099,27 @@ export class OpenCodeBridge {
     const refreshText = (append?: string) => {
       // Reassemble on a new segment, out-of-order edit or authoritative
       // replacement. Most deltas only extend the nonempty final segment.
-      const next = append !== undefined ? textBuf + append : Array.from(textMessages.values(), (parts) => {
-        const ordered = [...parts.entries()].sort(([a], [b]) => a - b);
-        lastTextPart = ordered.at(-1)?.[1];
-        return ordered.map(([, part]) => part.text).join('\n');
-      }).filter(Boolean).join('\n\n');
+      let next=textBuf;
+      if(append!==undefined)next+=append;
+      else {
+        const chunks:string[]=[];
+        let length=0;
+        for(const parts of textMessages.values()){
+          const ordered=[...parts.entries()].sort(([a],[b])=>a-b);
+          lastTextPart=ordered.at(-1)?.[1];
+          if(!ordered.length || (ordered.length===1 && !segment(ordered[0][1])))continue;
+          if(length){chunks.push('\n\n');length+=2;}
+          for(const [i,[,part]] of ordered.entries()){
+            if(i){chunks.push('\n');length++;}
+            const value=segment(part);
+            if(part.complete){
+              part.start=length;part.end=length+value.length;part.text='';
+            }
+            chunks.push(value);length+=value.length;
+          }
+        }
+        next=chunks.join('');
+      }
       if (next === textBuf) return;
       textBuf = next;
       callbacks.onTextDelta(textBuf);
@@ -2364,9 +2399,10 @@ export class OpenCodeBridge {
           }
           if (last?.id && last.id !== priorLastAssistantId &&
               (messageTime(last) >= promptSentMs || textMessages.has(last.id))) {
+            reportModel(last.model,last.agent);
             const full = contentText(last.content);
             const parts = [...(textMessages.get(last.id)?.values() ?? [])];
-            const confirmed = parts.every(part => part.complete) ? parts.map(part => part.text).join('\n') : '';
+            const confirmed = parts.every(part => part.complete) ? parts.map(segment).join('\n') : '';
             if (full && full.length >= confirmed.length) {
               // The final native message describes one assistant step, not all
               // steps in this turn. Preserve earlier commentary from other steps.
@@ -2392,6 +2428,7 @@ export class OpenCodeBridge {
       try {
         callbacks.onDone(status, textBuf, errMsg);
       } finally {
+        textBuf='';
         releaseTurnOp();
       }
     };
@@ -2406,7 +2443,9 @@ export class OpenCodeBridge {
       const assistantId = String(data.assistantMessageID || '');
       if ((assistantId && assistantId === priorLastAssistantId) || (evt.created && Number(evt.created) < promptSentMs)) return;
       if (type.startsWith('permission.') || type.startsWith('form.')) questionRevision++;
-      if (type === 'session.text.delta' || type === 'session.text.ended') {
+      if (type === 'session.step.started') {
+        reportModel(data.model,data.agent);
+      } else if (type === 'session.text.delta' || type === 'session.text.ended') {
         const ordinal = typeof data.ordinal === 'number' ? data.ordinal : legacyOrdinal;
         const parts = textMessages.get(assistantId) || new Map<number, TextPart>();
         const prev = parts.get(ordinal);
@@ -2417,7 +2456,7 @@ export class OpenCodeBridge {
           prev.text += delta;
           refreshText(delta);
         } else {
-          const text = completed ? String(data.text ?? prev?.text ?? '') : (prev?.text || '') + String(data.delta ?? data.text ?? '');
+          const text = completed ? String(data.text ?? (prev ? segment(prev) : '')) : (prev?.text || '') + String(data.delta ?? data.text ?? '');
           parts.set(ordinal, { text, complete: completed });
           textMessages.set(assistantId, parts);
           refreshText();
@@ -2765,9 +2804,9 @@ export class OpenCodeBridge {
         // can synchronously call onDone and remove it again.
         await Promise.resolve();
         if (finished) return;
-        const readOnly = opts.mode === 'read-only';
+        const readOnly = opts.mode === 'read-only' || opts.agent?.trim() === 'plan';
         const agent = opts.agent?.trim() || (readOnly ? 'plan' : '');
-        if (opts.permissionProfile && (opts.permissionProfile !== (readOnly ? 'read-only' : 'workspace-safe') ||
+        if (opts.permissionProfile && (opts.permissionProfile !== (readOnly ? 'read-only' : 'native') ||
             !opts.agent || !opts.model || opts.model.includes('#') || opts.slashCommand)) {
           throw new Error('OpenCode 自动调度需要明确模型、Agent 及受支持的权限，不支持执行斜杠命令。');
         }
@@ -2798,9 +2837,11 @@ export class OpenCodeBridge {
               (!readOnly && agent === 'plan'))) {
             throw new Error('当前 OpenCode 目录不支持该主 Agent 或权限组合，已阻止发送。');
           }
-          if (!active?.permissions?.length) throw new Error('无法确认 OpenCode Agent 的权限，已取消派单。');
-          permissions = opts.permissionProfile ? automationPermissions(active.permissions, readOnly) : readOnlyPermissions(active.permissions);
-          if (previous) verifyPermissions(previous, permissions, readOnly);
+          if (readOnly) {
+            if (!active?.permissions?.length) throw new Error('无法确认 OpenCode Agent 的权限，已取消派单。');
+            permissions = readOnlyPermissions(active.permissions);
+          }
+          if (previous) verifyPermissions(previous, permissions);
         }
 
         // Resolve from the actual destination, never another project's cached model.
@@ -2825,7 +2866,7 @@ export class OpenCodeBridge {
           sessionId = String(created?.data?.id || '');
           if (!sessionId) throw new Error('OpenCode 未返回会话 ID');
           if (finished) return;
-          if (permissions) verifyPermissions(created.data, permissions, readOnly);
+          if (permissions || opts.permissionProfile) verifyPermissions(created.data, permissions);
           if (opts.permissionProfile) verifyAutomatedSession(created.data, opts);
           if (created.data.location) verifyLocation(created.data, opts.workdir);
         } else {
@@ -2835,15 +2876,20 @@ export class OpenCodeBridge {
           }
           if (finished) return;
           if (agent) await this.apiRequest('POST', `${root}/agent`, { agent });
-          if (opts.permissionProfile && permissions) {
+          if (opts.permissionProfile) {
             const confirmed = await this.readSession(sessionId);
-            verifyPermissions(confirmed, permissions, readOnly);
+            verifyPermissions(confirmed, permissions);
             verifyAutomatedSession(confirmed, opts);
           }
         }
 
         if (finished) return;
-        opts.assertBeforePrompt?.();
+        const permit=opts.assertBeforePrompt?.();
+        if ((permit instanceof Promise ? await permit : permit) === false ||
+            finished || this.processes.closing) {
+          await finish('aborted');
+          return;
+        }
         // Register before submission: fast commands may emit events before HTTP returns.
         listener = { dispatchId: opts.dispatchId, sessionId, onEvent: handleEvent };
         let set = this.sessionListeners.get(sessionId);

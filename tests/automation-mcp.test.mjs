@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
@@ -23,7 +22,7 @@ async function fixture(t) {
     const id=executor==='codex'?'cx':'lab/oc';
     fs.writeFileSync(path.join(data,executor+'-inspect-cache.json'),JSON.stringify({
       directory:cwd,fetchedAtMs:Date.now(),quota:{updatedMs:Date.now()},
-      status:{available:true,defaultModel:id,defaultSandbox:'workspace-write',defaultApproval:'on-request'},
+      status:{available:true,codexConfigVerified:true,defaultModel:id,defaultSandbox:'workspace-write',defaultApproval:'on-request'},
       models:[{id,displayName:id,efforts:['low','high',executor==='codex'?'xhigh':'max']}],
       capabilities:{agents:[{id:'build',mode:'primary'},{id:'plan',mode:'primary'},{id:'explore',mode:'subagent'}]},
     }));
@@ -37,9 +36,7 @@ async function fixture(t) {
   };
   const ui={_ui_token:(await call('ui_handshake')).uiToken};
   const {policy:initial}=await call('automation_settings',ui);
-  const policy={...initial,enabled:true,allowModel:true,allowAgent:true,allowEffort:true,
-    allowPermission:true,allowWorkspace:true,maxConcurrent:1,minFreeMiB:0,
-    models:{codex:['cx'],opencode:['lab/oc']},agents:['build','plan']};
+  const policy={...initial,maxConcurrent:1,minFreeMiB:0};
   const job={batch_id:'review',title:'Review',
     tasks:[{id:'cx',executor:'codex',model:'cx',effort:'max',role:'review',prompt:'Task A'},
       {id:'oc',executor:'opencode',agent:'plan',effort:'max',model:'lab/oc',depends_on:['cx'],prompt:'Task B'}]};
@@ -69,8 +66,7 @@ test('only open_supervisor appears in both Antigravity menus and supports empty 
 test('opening a batch in the single pane uses the same scope, rules and reservation as dispatch_batch',async t=>{
   const {client,ui,call,policy,job}=await fixture(t);
   const launch={batch:job};
-  await assert.rejects(call('open_supervisor',launch),/未启用/);
-  await call('automation_settings',{...ui,policy});
+  assert.deepEqual(Object.keys(policy).sort(),['maxConcurrent','minFreeMiB','revision']);
   const missing=await client.callTool({name:'open_supervisor',arguments:launch});
   assert.ok(missing.isError);
   for (const invalid of [{...launch,prompt:'other'},{...launch,executor:'opencode'},{...launch,attachments:[]},
@@ -103,14 +99,15 @@ test('automation requires explicit panel consent, checks the full batch and neve
     assert.equal(direct.overwrite._ui_token,'');
   }
   await assert.rejects(call('automation_settings',{policy}),/面板/);
-  await assert.rejects(call('dispatch_batch',job),/未启用/);
-  await assert.rejects(call('open_supervisor',{executor:'codex',model:'cx',prompt:'no'}),/未开启/);
+  assert.ok(!tools.some(t=>t.name==='set_executor'));
+  await assert.rejects(call('automation_settings',{...ui,policy:{...policy,enabled:true}}));
+  await assert.rejects(call('automation_settings',{...ui,policy:{...policy,confirmEach:false}}));
   await assert.rejects(call('automation_settings',{...ui,policy:{...policy,maxConcurrent:99}}));
   const {policy:saved}=await call('automation_settings',{...ui,policy});
   await assert.rejects(call('automation_settings',{...ui,policy}),/另一窗口/);
   assert.equal((await call('list_models',{executor:'codex'})).automationPolicy.revision,saved.revision);
   const base=(await call('poll_state',ui)).settings;
-  for(const patch of [{model:'unapproved/private'},{effort:'mystery'},{agent:'explore'},
+  for(const patch of [{model:'missing-provider-prefix'},{effort:'mystery'},{agent:'explore'},
     {permission_profile:'workspace-safe'},{mode:'write'},{depends_on:['oc']},{codex_sandbox:'danger-full-access'}]){
     await assert.rejects(call('dispatch_batch',{...job,tasks:[job.tasks[0],{...job.tasks[1],...patch}]}));
   }
@@ -127,49 +124,40 @@ test('automation requires explicit panel consent, checks the full batch and neve
   const confirm={action:'approve',revision:batch.revision,batch_id:job.batch_id};
   await assert.rejects(call('batch_control',confirm),/面板/);
   await assert.rejects(call('batch_control',{...ui,...confirm,revision:0}));
-  await call('batch_control',{...ui,...confirm});
-  let pending;
-  for(let i=0;i<100;i++){
-    const snap=await call('poll_state',ui);
-    if(snap.tasks.length){pending=snap;break;}
-    await delay(20);
-  }
-  assert.equal(pending.tasks.length,1);
-  const [record]=pending.tasks;
-  assert.equal(record.batchId,job.batch_id);
-  assert.equal(record.status,'pending');
-  assert.equal(record.requestedExecutor,'codex');
-  assert.ok(record.needsWorkspaceConfirmation);
-  assert.equal(record.automation.effort,'xhigh');
-  assert.deepEqual(pending.settings,base);
-  await call('automation_settings',{...ui,policy:{...saved,enabled:false}});
-  const auth={...ui,dispatch_id:record.dispatchId,executor:'codex',expected_instance_id:record.instanceId,settings_revision:base.updatedMs};
-  const late=await call('confirm_pending',auth).catch(()=>null);
-  assert.ok(!late || late.receipt.status==='aborted');
-  const final=await call('poll_state',ui);
-  assert.ok(final.tasks.every(t=>!t.startedMs));
-  assert.deepEqual(final.settings,base);
+  assert.equal(batch.needsDirectoryGrant,true);
+  await assert.rejects(call('batch_control',{...ui,...confirm}),/目录/);
+  await assert.rejects(call('batch_control',{...ui,...confirm,authorize_directory:true,max_concurrent:2}),/并发/);
+  const change={...ui,batch_id:batch.batchId,action:'edit',revision:batch.revision};
+  await assert.rejects(call('batch_control',{...change,task:{...job.tasks[0],depends_on:['oc']}}),/循环/);
+  const {batch:edited}=await call('batch_control',{...change,task:{...job.tasks[0],prompt:'Revised',title:'New title'}});
+  assert.equal(edited.status,'awaiting');
+  assert.equal(edited.tasks[0].title,'New title');
+  assert.equal(edited.tasks[0].prompt,'Revised');
+  await assert.rejects(call('batch_control',{...ui,...confirm,authorize_directory:true}),/变化/);
+  assert.deepEqual((await call('poll_state',ui)).tasks,[]);
+  const {batch:approved}=await call('batch_control',{...ui,...confirm,revision:edited.revision,authorize_directory:true});
+  assert.equal(approved.status,'queued');
+  await assert.rejects(call('batch_control',{...ui,...confirm,revision:edited.revision,authorize_directory:true}),/变化/);
+  assert.deepEqual((await call('poll_state',ui)).settings,base);
 });
 
-test('enabled single model dispatch cannot bypass confirmation or workspace and role restrictions',async t=>{
-  const {ui,call,policy,scope}=await fixture(t);
-  const saved=(await call('automation_settings',{...ui,policy})).policy;
+test('single requests work without opt-in, use ordinary directory approval and never create a task group',async t=>{
+  const {ui,call,job}=await fixture(t);
   const req={executor:'codex',model:'cx',effort:'max',role:'review',prompt:'Review',dispatch_id:'one'};
   const result=await call('open_supervisor',req);
-  assert.equal(result.batch.status,'awaiting');
-  assert.equal(result.batch.tasks.length,1);
-  assert.equal(result.batch.tasks[0].dispatchId,'one');
-  assert.equal(result.batch.tasks[0].config.permission,'read-only');
-  await assert.rejects(call('open_supervisor',{...req,dispatch_id:'two',mode:'write'}));
-  const original=await call('get_batch_status',{batch_id:'one'});
-  const other=path.join(scope.cwd,'nested');fs.mkdirSync(other);
-  await assert.rejects(call('get_batch_status',{batch_id:'one',cwd:other}));
-  await call('batch_control',{...ui,batch_id:'one',action:'stop',revision:original.batch.revision});
-  const {batch}=await call('get_batch_status',{batch_id:'one'});
-  assert.equal(batch.status,'aborted');
-  await call('batch_control',{...ui,batch_id:'one',revision:batch.revision,action:'dismiss'});
+  assert.equal(result.receipt.status,'pending');
+  assert.equal(result.tasks[0].requestedExecutor,'codex');
+  assert.equal(result.tasks[0].mode,'read-only');
+  assert.equal(result.tasks[0].effort,'xhigh');
+  assert.equal(result.tasks[0].model,'cx');
+  assert.equal(result.tasks[0].needsWorkspaceConfirmation,true);
+  assert.equal(result.batch,undefined);
+  await assert.rejects(call('open_supervisor',{...req,dispatch_id:'two',mode:'write'}),/只读/);
+  const single=await call('dispatch_batch',{...job,tasks:[job.tasks[1]].map(({depends_on,...t})=>t)});
+  assert.equal(single.receipt.dispatchId,job.batch_id);
+  assert.equal(single.receipt.requestedExecutor,'opencode');
   assert.deepEqual((await call('poll_state',ui)).batches,[]);
-  assert.equal((await call('automation_settings',ui)).policy.revision,saved.revision);
+  assert.equal((await call('poll_state',ui)).settings.executor,'ask');
 });
 
 test('panel can revoke a missing directory group only under its exact recorded scope',async t=>{
@@ -195,4 +183,45 @@ test('panel can revoke a missing directory group only under its exact recorded s
   if (stopped) assert.equal(read.batch.revision,stopped.batch.revision);
   else assert.match(read.batch.message,/项目目录/);
   assert.equal((await call('batch_control',{...req,action:'dismiss',revision:read.batch.revision})).batch.tasks.length,0);
+});
+
+test('a one-member retry cannot duplicate an awaiting group or occupy its ID in reverse order',async t=>{
+  const {call,job}=await fixture(t);
+  const single={...job,tasks:[job.tasks[0]]};
+  const a=await call('dispatch_batch',job);
+  assert.equal(a.batch.status,'awaiting');
+  await assert.rejects(call('dispatch_batch',single),/占用/);
+  assert.equal((await call('dispatch_batch',{...single,batch_id:'solo'})).receipt.status,'pending');
+  await assert.rejects(call('dispatch_batch',{...job,batch_id:'solo'}),/占用/);
+});
+
+test('a missing model is corrected on its own pending card and cannot start an incomplete group',async t=>{
+  const {call,ui,job}=await fixture(t);
+  const {batch}=await call('dispatch_batch',{...job,tasks:[job.tasks[0],{...job.tasks[1],model:'lab/retired'}]});
+  assert.equal(batch.status,'awaiting');
+  assert.match(batch.tasks[1].config.selectionIssue,/模型/);
+  const req={...ui,batch_id:batch.batchId,revision:batch.revision};
+  await assert.rejects(call('batch_control',{...req,action:'approve',authorize_directory:true}),/模型/);
+  const {batch:fixed}=await call('batch_control',{...req,action:'edit',task:job.tasks[1]});
+  assert.equal(fixed.tasks[1].config.selectionIssue,undefined);
+  assert.deepEqual(batch.tasks[0],fixed.tasks[0]);
+  assert.deepEqual((await call('poll_state',ui)).tasks,[]);
+});
+
+test('review_of accepts only direct writing predecessors in a group and never a raw checkout path',async t=>{
+  const {ui,call,job}=await fixture(t);
+  const writer={...job.tasks[1],id:'write',depends_on:[],mode:'write',agent:'build'};
+  const review={...job.tasks[0],id:'read',depends_on:['write'],review_of:'write'};
+  for (const patch of [{review_of:'/tmp/path'},{review_of:'other'},{depends_on:[]},
+      {mode:'write',role:'develop'},{workdir:'/tmp/path'}]) {
+    await assert.rejects(call('open_supervisor',{batch:{...job,tasks:[writer,{...review,...patch}]}}));
+  }
+  await assert.rejects(call('open_supervisor',{batch:{...job,tasks:[{...writer,review_of:'other'}]}}));
+  const group=(await call('open_supervisor',{batch:{...job,tasks:[writer,review]}})).batch;
+  assert.equal(group.tasks[1].reviewOf,'write');
+  assert.equal(group.status,'awaiting');
+  const args={action:'rereview',batch_id:group.batchId,revision:group.revision,task_id:'read'};
+  await assert.rejects(call('batch_control',args),/面板/);
+  await assert.rejects(call('batch_control',{...args,...ui}));
+  assert.deepEqual((await call('poll_state',ui)).tasks,[]);
 });

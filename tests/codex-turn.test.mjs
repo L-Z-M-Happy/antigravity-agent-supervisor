@@ -80,11 +80,12 @@ async function launch(t, options = {}, { thread = {}, start } = {}) {
       write({ id: msg.id, result: {} });
     }
   });
-  const log = { ready: [], events: [], diffs: [], questions: [], resolved: [], text: [], plans: [], done: [] };
+  const log = { models: [], ready: [], events: [], diffs: [], questions: [], resolved: [], text: [], plans: [], done: [] };
   const handle = server.bridge.startTurn({
     dispatchId: 'test', prompt: 'test', workdir: tmp, mode: 'write', ...options,
   }, {
     onSessionReady: (...args) => log.ready.push(args),
+    onModel: (...args) => log.models.push(args),
     onEvent: ev => log.events.push(ev),
     onDiffs: diffs => log.diffs.push(...diffs),
     onUsage() {}, onCompaction() {},
@@ -517,4 +518,12 @@ test('deferred Codex constraints roll back every state DB and preserve both roll
     assert.ok(!existsSync(file));
     assert.equal(db.prepare('SELECT id FROM threads WHERE id = ?').get(threadId), undefined);
   }
+});
+
+test('native model metadata uses Codex thread defaults unless the turn sets an override',async t=>{
+  const thread={model:'default-native',reasoningEffort:'high'};
+  const first=await launch(t,{},{thread});
+  assert.deepEqual(first.models,[['default-native','high']]);
+  const second=await launch(t,{resumeSessionId:threadId,model:'new-model',effort:'medium'},{thread});
+  assert.deepEqual(second.models,[['new-model','medium']]);
 });

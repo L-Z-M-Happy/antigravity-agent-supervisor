@@ -204,7 +204,7 @@ export function wireUpdates(
       list.some(i => i.latest) ? '暂无可用更新' : '尚未检查更新';
     get('updates-dot').hidden = available === 0;
     get('settings-update-dot').hidden = available === 0;
-    button('btn-settings').title = '设置 · 自动调度、资源监控与组件更新' + (available ? ' · ' + summary : '');
+    button('btn-settings').title = '设置 · 任务并发、资源监控与组件更新' + (available ? ' · ' + summary : '');
     opener.title = '组件更新 · ' + summary;
     opener.setAttribute('aria-label', opener.title);
     if (!dialog.open) return;

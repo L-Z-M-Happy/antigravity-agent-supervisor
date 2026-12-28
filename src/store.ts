@@ -23,6 +23,7 @@ import type {
   PlanStep,
   TaskMode,
   TaskStatus,
+  TurnMetadata,
   TimelineEvent,
   TokenUsage,
   WorkspaceKind,
@@ -58,6 +59,13 @@ export type DispatchSummary = Pick<DispatchRecord,
   | 'sourceCwd' | 'workdir' | 'workspaceKind' | 'nativeSessionId' | 'nativeOwned'
   | 'compactingState' | 'createdMs' | 'updatedMs'
 >;
+
+// Keep per-turn binding and observed permission metadata small. Scope, identity
+// and native session fields always come from the typed dispatch columns.
+function turnMetadata(rec:TurnMetadata):string {
+  const {batchMemberId,effectiveSandbox,effectiveApproval,reviewTarget,reviewStale,resultStale,memberQueued,outputVersion}=rec;
+  return JSON.stringify({batchMemberId,effectiveSandbox,effectiveApproval,reviewTarget,reviewStale,resultStale,memberQueued,outputVersion});
+}
 
 function safeJson<T>(raw: unknown, fallback: T): T {
   if (typeof raw !== 'string' || !raw) return fallback;
@@ -121,6 +129,7 @@ export class SupervisorStore {
         requested_executor TEXT NOT NULL DEFAULT '',
         automation_json TEXT NOT NULL DEFAULT '',
         batch_id TEXT NOT NULL DEFAULT '',
+        turn_meta TEXT NOT NULL DEFAULT '{}',
         mode TEXT NOT NULL DEFAULT 'write',
         prompt TEXT NOT NULL,
         title TEXT NOT NULL,
@@ -128,6 +137,7 @@ export class SupervisorStore {
         workdir TEXT NOT NULL DEFAULT '',
         workspace_kind TEXT NOT NULL DEFAULT 'in-place',
         worktree_identity TEXT NOT NULL DEFAULT '',
+        source_identity TEXT NOT NULL DEFAULT '',
         workspace_mode_requested TEXT NOT NULL DEFAULT '',
         base_commit TEXT NOT NULL DEFAULT '',
         model TEXT NOT NULL DEFAULT '',
@@ -303,7 +313,9 @@ export class SupervisorStore {
       addColIfMissing(dCols, 'needs_workspace_confirmation', 'ALTER TABLE dispatches ADD COLUMN needs_workspace_confirmation INTEGER NOT NULL DEFAULT 0');
       addColIfMissing(dCols, 'requested_executor', "ALTER TABLE dispatches ADD COLUMN requested_executor TEXT NOT NULL DEFAULT ''");
       addColIfMissing(dCols, 'automation_json', "ALTER TABLE dispatches ADD COLUMN automation_json TEXT NOT NULL DEFAULT ''");
+      addColIfMissing(dCols, 'source_identity', "ALTER TABLE dispatches ADD COLUMN source_identity TEXT NOT NULL DEFAULT ''");
       addColIfMissing(dCols, 'worktree_identity', "ALTER TABLE dispatches ADD COLUMN worktree_identity TEXT NOT NULL DEFAULT ''");
+      addColIfMissing(dCols, 'turn_meta', "ALTER TABLE dispatches ADD COLUMN turn_meta TEXT NOT NULL DEFAULT '{}'");
       addColIfMissing(dCols, 'batch_id', "ALTER TABLE dispatches ADD COLUMN batch_id TEXT NOT NULL DEFAULT ''");
       addColIfMissing(dCols, 'stop_requested', 'ALTER TABLE dispatches ADD COLUMN stop_requested INTEGER NOT NULL DEFAULT 0');
       const needCountBackfill = !dCols.has('event_count') || !dCols.has('diff_count');
@@ -419,6 +431,7 @@ export class SupervisorStore {
   private mapDispatchRow(row: Record<string, unknown>): DispatchRecord {
     return {
       automation: row.automation_json ? JSON.parse(String(row.automation_json)) : undefined,
+      ...safeJson<TurnMetadata>(row.turn_meta,{}),
       batchId: String(row.batch_id || '') || undefined,
       instanceId: String(row.instance_id),
       dispatchId: String(row.dispatch_id),
@@ -436,6 +449,7 @@ export class SupervisorStore {
       sourceCwd: String(row.source_cwd || ''),
       workdir: String(row.workdir || ''),
       workspaceKind: (row.workspace_kind as WorkspaceKind) || 'in-place',
+      sourceIdentity: row.source_identity ? String(row.source_identity) : undefined,
       worktreeIdentity: row.worktree_identity ? String(row.worktree_identity) : undefined,
       workspaceModeRequested: (row.workspace_mode_requested as WorkspaceMode | '') || '',
       baseCommit: String(row.base_commit || ''),
@@ -520,7 +534,7 @@ export class SupervisorStore {
           final_message, error, compacting_state, compacting_error,
           created_ms, started_ms, ended_ms, updated_ms, revision, notify_parent,
           event_count, diff_count, attachments_json, owner_pid, owner_birth, diff_warning, request_hash, needs_workspace_confirmation, requested_executor,
-          automation_json, batch_id, worktree_identity
+          automation_json, batch_id, worktree_identity, source_identity, turn_meta
         ) VALUES (
           ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
@@ -529,7 +543,7 @@ export class SupervisorStore {
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         )`,
       )
       .run(
@@ -584,6 +598,8 @@ export class SupervisorStore {
         rec.automation ? JSON.stringify(rec.automation) : '',
         rec.batchId || '',
         rec.worktreeIdentity || '',
+        rec.sourceIdentity || '',
+        turnMetadata(rec),
       );
     rec.instanceId = instanceId;
     return rec;
@@ -772,7 +788,7 @@ export class SupervisorStore {
     this.db
       .prepare(
         `UPDATE dispatches SET
-          executor = ?, status = ?, workdir = ?, workspace_kind = ?, base_commit = ?,
+          executor = ?, status = ?, workdir = ?, workspace_kind = ?, base_commit = ?, turn_meta = ?,
           model = ?, effort = ?, codex_speed = ?, codex_sandbox = ?, codex_approval = ?,
           opencode_agent = ?, native_session_id = ?, native_turn_id = ?, native_owned = ?, native_owned_verified = 1,
           events_json = ?, plan_json = ?, plan_explanation = ?, diffs_json = ?, context_json = ?, tokens_json = ?,
@@ -790,6 +806,7 @@ export class SupervisorStore {
         current.workdir,
         current.workspaceKind,
         current.baseCommit,
+        turnMetadata(current),
         current.model,
         current.effort,
         current.codexSpeed,
@@ -832,6 +849,7 @@ export class SupervisorStore {
   private mapDispatchSummaryRow(row: Record<string, unknown>): DispatchRecord {
     return {
       automation: row.automation_json ? JSON.parse(String(row.automation_json)) : undefined,
+      ...safeJson<TurnMetadata>(row.turn_meta,{}),
       batchId: String(row.batch_id || '') || undefined,
       instanceId: String(row.instance_id),
       dispatchId: String(row.dispatch_id),
@@ -891,7 +909,7 @@ export class SupervisorStore {
     this.db
       .prepare(
         `UPDATE dispatches SET
-          executor = ?, status = ?, workdir = ?, workspace_kind = ?, base_commit = ?,
+          executor = ?, status = ?, workdir = ?, workspace_kind = ?, base_commit = ?, turn_meta = ?,
           model = ?, effort = ?, codex_speed = ?, codex_sandbox = ?, codex_approval = ?,
           opencode_agent = ?, native_session_id = ?, native_turn_id = ?, native_owned = ?, native_owned_verified = 1,
           events_json = ?, plan_json = ?, plan_explanation = ?, diffs_json = ?, context_json = ?, tokens_json = ?,
@@ -907,6 +925,7 @@ export class SupervisorStore {
         rec.workdir,
         rec.workspaceKind,
         rec.baseCommit,
+        turnMetadata(rec),
         rec.model,
         rec.effort,
         rec.codexSpeed,
@@ -964,7 +983,7 @@ export class SupervisorStore {
     const summary = Boolean(opts.summary);
     const includeFullIds = opts.includeFullIds;
     const needsFullScan = Boolean(q || opts.filter || opts.noLimit || opts.priorityOnly);
-    const summaryCols = `dispatch_id, instance_id, conversation_id, parent_dispatch_id, executor, status, mode, automation_json, batch_id,
+    const summaryCols = `dispatch_id, instance_id, conversation_id, parent_dispatch_id, executor, status, mode, automation_json, batch_id, turn_meta,
       CASE WHEN status = 'pending' THEN prompt ELSE substr(prompt, 1, 400) END AS prompt,
       attachments_json, diff_warning, needs_workspace_confirmation, requested_executor, title, source_cwd, workdir, workspace_kind, workspace_mode_requested,
       base_commit, model, effort, codex_speed, codex_sandbox, codex_approval,
@@ -1142,17 +1161,20 @@ export class SupervisorStore {
   batchResult(conversationId: string, cwd: string, batchId: string, dispatchId: string, instanceId: string, limit: number): string | undefined {
     // Read only the bounded result, never the full event or patch payload.
     const row = this.db.prepare(`SELECT substr(final_message, 1, ?) AS result FROM dispatches
-      WHERE conversation_id=? AND source_cwd=? AND batch_id=? AND dispatch_id=? AND instance_id=? AND status='completed'`)
+      WHERE conversation_id=? AND source_cwd=? AND batch_id=? AND dispatch_id=? AND instance_id=? AND status='completed'
+        AND NOT coalesce(json_extract(turn_meta,'$.reviewStale'),0)
+        AND NOT coalesce(json_extract(turn_meta,'$.resultStale'),0)`)
       .get(limit, conversationId, cwd, batchId, dispatchId, instanceId);
     return row && String(row.result ?? '');
   }
 
   listRunningDispatches() {
     return this.db.prepare(`SELECT dispatch_id AS dispatchId, executor, native_session_id AS nativeSessionId, mode,
-      workdir, workspace_kind AS workspaceKind, source_cwd AS sourceCwd FROM dispatches
+      workdir, workspace_kind AS workspaceKind, source_cwd AS sourceCwd,
+      json_type(turn_meta,'$.reviewTarget')='object' AS reviewing FROM dispatches
       WHERE status='running' OR dispatch_id IN (SELECT dispatch_id FROM session_operations WHERE operation='revert')
         OR dispatch_id IN (SELECT dispatch_id FROM pending_reverts)`)
-      .all() as Array<Pick<DispatchRecord,'dispatchId'|'executor'|'nativeSessionId'|'mode'|'workdir'|'workspaceKind'|'sourceCwd'>>;
+      .all() as Array<{reviewing?:number} & Pick<DispatchRecord,'dispatchId'|'executor'|'nativeSessionId'|'mode'|'workdir'|'workspaceKind'|'sourceCwd'>>;
   }
 
   latestRevertTarget(rec: DispatchRecord): DispatchRecord | null {

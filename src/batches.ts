@@ -4,7 +4,7 @@ import os from 'node:os';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AutomationPolicy, BatchAction, BatchScope, BatchTask, BatchTaskView, BatchView } from './automation-types.js';
 import type { SupervisorStore } from './store.js';
-import type { ResourceMode, TaskStatus } from './types.js';
+import type { DispatchRecord, ResourceMode, ReviewTarget, TaskStatus, TurnMetadata, WorkspaceKind } from './types.js';
 import { alive, birth } from './ownership.js';
 import { assertValidConversationId, assertValidDispatchId } from './validation.js';
 import { assertProjectIdentity, projectIdentity } from './project-identity.js';
@@ -16,7 +16,13 @@ const APPROVAL_TTL = 30 * 60_000;
 const HISTORY_TTL = 7 * 24 * 60 * 60_000;
 const LIMIT = { eco: 2, balanced: 3, performance: 6 };
 const terminal = (s: string) => s === 'completed' || s === 'failed' || s === 'aborted';
-type Task = BatchTaskView & {notifyParent: boolean; runner?: string};
+type Task = BatchTaskView & {
+  notifyParent:boolean; runner?:string; previousTokens?:number; continuation?:boolean;
+  queueOrder?:number;
+  directGrant?:boolean;
+  prior?:{dispatchId:string;instanceId:string;continuation?:boolean;directGrant?:boolean};
+  blockedByReview?:boolean; deferred?:boolean; reviewPrompt?:string; recheck?:boolean;
+};
 interface Group extends BatchScope, Omit<BatchView, 'tasks'> {
   tasks: Task[];
   requestFingerprint: string;
@@ -27,17 +33,21 @@ interface Group extends BatchScope, Omit<BatchView, 'tasks'> {
   removed?: boolean;
   withdrawn?: boolean;
   silentStop?: boolean;
+  manualOnly?: boolean;
+  directoryGrant?: boolean;
 }
 interface Submission {
   batchId: string;
   title: string;
   tasks: BatchTask[];
-  requireConfirmation: boolean;
+  serializeWrites?: boolean;
   requestFingerprint: string;
 }
 type Dependency = {dispatchId: string; instanceId: string; id: string};
 interface Hooks {
-  launch(batchId: string, task: BatchTask, scope: BatchScope, dependencies: Dependency[]): Promise<{status:string; executor:string}>;
+  launch(batchId: string, task: BatchTask & {recheck?:boolean}, scope: BatchScope, dependencies: Dependency[]): Promise<{status:string; executor:string}>;
+  canResume?(dir:string):boolean;
+  resume?(dispatchId:string,instanceId:string):Promise<void>;
   stop(dispatchId: string, scope: BatchScope, instanceId: string, batchId: string): Promise<unknown>;
   policy(scope: BatchScope): AutomationPolicy;
   mode(): ResourceMode;
@@ -52,9 +62,12 @@ const scopeMatches = (g: BatchScope, scope: BatchScope) =>
 
 function view(g: Group): BatchView {
   return {
-    batchId:g.batchId, title:g.title, status:g.status, revision:g.revision, message:g.message,
-    createdMs:g.createdMs, totalTokens:g.totalTokens,
-    tasks: g.tasks.map(({notifyParent,runner,...task}) => task),
+    stopped:!!(g.silentStop || g.withdrawn || g.removed), batchId:g.batchId, title:g.title, status:g.status, revision:g.revision, message:g.message,
+    createdMs:g.createdMs, startedMs:g.startedMs, endedMs:g.endedMs, totalTokens:g.totalTokens, maxConcurrent:g.maxConcurrent, serializeWrites:g.serializeWrites,
+    tasks: g.tasks.map(({notifyParent,runner,previousTokens,continuation,deferred,reviewPrompt,recheck,prior,queueOrder,directGrant,...task}) => ({
+      ...task, turnCount:task.turnCount||1,tokens:(task.tokens||0)+(previousTokens||0),
+      status:deferred && task.status==='pending' ? 'queued' : task.status,
+    })),
   };
 }
 
@@ -106,20 +119,35 @@ export class BatchStore {
     this.db.prepare('DELETE FROM task_batches WHERE batch_id=?').run(id);
   }
 
+  expire(id:string,instance:string) {
+    this.db.prepare(`UPDATE dispatches SET turn_meta=json_set(turn_meta,'$.reviewStale',json('true')),
+      revision=revision+1,updated_ms=MAX(updated_ms+1,?) WHERE dispatch_id=? AND instance_id=?`).run(Date.now(),id,instance);
+  }
+
+  expireResult(id:string,instance:string) {
+    this.db.prepare(`UPDATE dispatches SET turn_meta=json_set(turn_meta,'$.resultStale',json('true')),
+      revision=revision+1,updated_ms=MAX(updated_ms+1,?) WHERE dispatch_id=? AND instance_id=?
+      AND NOT coalesce(json_extract(turn_meta,'$.resultStale'),0)`).run(Date.now(),id,instance);
+  }
+
   state(id:string) {
     const row = this.db.prepare(`SELECT conversation_id,source_cwd,instance_id,status,
-      substr(error,1,360) error,tokens_json FROM dispatches WHERE dispatch_id=?`).get(id);
+      substr(error,1,360) error,tokens_json,turn_meta,workspace_kind,workdir FROM dispatches WHERE dispatch_id=?`).get(id);
     if (!row) return;
+    const meta:TurnMetadata=JSON.parse(String(row.turn_meta || '{}'));
     let tokens = 0;
     try { tokens = Number(JSON.parse(String(row.tokens_json))?.total) || 0; } catch { /* pre-upgrade data */ }
     return {
       conversationId:String(row.conversation_id), sourceCwd:String(row.source_cwd),
       instanceId:String(row.instance_id), status:row.status as TaskStatus, tokens,
-      error:String(row.error || ''),
+      error:String(row.error || ''),meta,workdir:String(row.workdir),workspaceKind:row.workspace_kind as WorkspaceKind,
     };
   }
 
   checkReservation(id: string, instanceId?: string): void {
+    if (this.db.prepare('SELECT 1 FROM task_batches WHERE batch_id=?').get(id)) {
+      throw new Error('该编号已由任务组占用，请核对原请求。');
+    }
     const row=this.db.prepare('SELECT instance_id FROM batch_members WHERE dispatch_id=?').get(id);
     if (row && (!instanceId || row.instance_id !== instanceId)) throw new Error('派单编号已由任务组保留，请更换编号。');
   }
@@ -215,13 +243,19 @@ function validate(scope:BatchScope, input:Submission) {
     if (path.has(id)) throw new Error('任务依赖存在循环。');
     path.add(id);
     item.dependsOn.forEach(visit);
+    item.serialAfter?.forEach(visit);
     path.delete(id);
     visited.add(id);
   }
   tasks.forEach(task=>visit(task.id));
 }
 
-type Launch = {group:Group; task:Task; deps:Dependency[]};
+export class CapacityChanged extends Error {}
+export class ReviewChanged extends Error {}
+export class DependencyChanged extends Error {}
+export class MemberCancelled extends Error {}
+
+type Launch = {group:Group; task:Task; deps:Dependency[]; resume?:boolean};
 type Stop = {scope:BatchScope; id:string; instanceId:string; batchId:string};
 
 export class BatchManager {
@@ -233,7 +267,7 @@ export class BatchManager {
   private closed=false;
   private stopping=new Set<string>();
   private readonly notices:Group[]=[];
-  private lastLaunch?: {dispatchId:string; error:string};
+  private lastLaunch?: {dispatchId:string; error:string; deferred:boolean; stale:boolean; blocked:boolean};
 
   constructor(private readonly store:SupervisorStore, private readonly hooks:Hooks) {
     this.rows=store.batchRows;
@@ -244,15 +278,23 @@ export class BatchManager {
     assertProjectIdentity(g.cwd, g.tasks[0]?.config.projectIdentity);
     const policy=this.hooks.policy(scopeOf(g));
     const version=this.store.getChatSettings(g.conversationId).updatedMs;
-    if (!policy.enabled || g.tasks.some(t=>t.config.policyRevision!==policy.revision ||
+    if (g.tasks.some(t=>t.config.schemaVersion!==2 || t.config.single ||
         t.config.settingsRevision!==version)) {
-      throw new Error('自动调度授权或对话配置已改变，请核对后重新派单。');
+      throw new Error('任务组授权或对话配置已改变，请核对后重新派单。');
     }
     return policy;
   }
 
-  private capacity(policy:AutomationPolicy, except='') {
-    const limit=policy.maxConcurrent || LIMIT[this.hooks.mode()];
+  limit(policy:AutomationPolicy): number {
+    return policy.maxConcurrent || LIMIT[this.hooks.mode()];
+  }
+
+  private capacity(policy:AutomationPolicy, except='', group?:Group) {
+    const limit=this.limit(policy);
+    if (group?.maxConcurrent && group.tasks.filter(t=>t.dispatchId!==except &&
+        (t.status==='starting' || t.status==='running')).length>=group.maxConcurrent) {
+      return '已达到本组并发上限（'+group.maxConcurrent+'），等待空位。';
+    }
     if (this.rows.booked(except)>=limit) return '已达到并发上限（'+limit+'），等待其他任务结束。';
     if (policy.minFreeMiB>0 && availableMiB()<policy.minFreeMiB) {
       return '可用内存低于 '+policy.minFreeMiB+' MiB，暂停启动新任务。';
@@ -262,7 +304,7 @@ export class BatchManager {
 
   assertCapacity(policy:AutomationPolicy): void {
     const reason=this.capacity(policy);
-    if (reason) throw new Error(reason);
+    if (reason) throw new Error(reason+' 本次单派未启动，请稍后重试。');
   }
 
   private read(scope:BatchScope,id:string) {
@@ -290,16 +332,17 @@ export class BatchManager {
     const result=this.store.withWriteLock(()=>{
       const existing=this.replay(scope,input.batchId,input.requestFingerprint);
       if (existing) return existing;
+      if (this.store.dispatchVersion(input.batchId)) throw new Error('该编号已由普通派单占用，请核对原请求。');
+      this.rows.checkReservation(input.batchId);
       this.store.assertUpdateIdle('supervisor');
       if (this.rows.list().length>=MAX_GROUPS) throw new Error('等待或运行中的任务组已达 8 组，请稍后重试。');
-      const policy=this.hooks.policy(scope);
-      const status=input.requireConfirmation || policy.confirmEach ? 'awaiting' : 'queued';
+      const status='awaiting';
       const group: Group = {
         ...scopeOf(scope), batchId:input.batchId,title:input.title,requestFingerprint:input.requestFingerprint,
         // Approval and stop receipts for removed groups must not target a
         // replacement with a reused human-provided batch ID.
         createdMs:Date.now(),revision:randomBytes(6).readUIntBE(0,6),
-        owner:this.owner,pid:process.pid,birth,previousTokens:0,totalTokens:0,status,
+        owner:this.owner,pid:process.pid,birth,previousTokens:0,totalTokens:0,status,serializeWrites:input.serializeWrites,
         tasks:input.tasks.map(task=>({...task,config:{...task.config, projectIdentity:identity},status})),
       };
       this.checkPolicy(group);
@@ -341,7 +384,17 @@ export class BatchManager {
     return view(g);
   }
 
-  control(scope:BatchScope,batchId:string,action:BatchAction,revision:number):BatchView {
+  // A one-group grant is never copied to the conversation or reused by a follow-up.
+  hasDirectoryGrant(scope:BatchScope,id:string,dispatchId:string): boolean {
+    const group=this.read(scope,id);
+    return group.directoryGrant === true && group.owner===this.owner &&
+      group.tasks.some(t=>t.dispatchId===dispatchId && t.status==='starting' && !t.stopping);
+  }
+
+  control(scope:BatchScope,batchId:string,action:BatchAction,revision:number,options:{
+    taskId?:string; maxConcurrent?:number; directoryGrant?:boolean;
+    replacement?:BatchTask[]; serializeWrites?:boolean;
+  }={}):BatchView {
     if (this.closed) throw new Error('监管器正在退出。');
     const result=this.store.withWriteLock(()=>{
       const g=this.read(scope,batchId);
@@ -354,27 +407,98 @@ export class BatchManager {
         g.message='已移除任务组历史，派单记录和工作文件已保留。';
         return view(g);
       }
-      if (action==='stop') {
+      if (action==='edit') {
+        this.checkPolicy(g);
+        const items=options.replacement;
+        if (g.status!=='awaiting' || !items || items.length!==g.tasks.length ||
+            items.some((t,i)=>t.id!==g.tasks[i].id || t.dispatchId!==g.tasks[i].dispatchId)) {
+          throw new Error('仅允许修改当前待确认组的成员。');
+        }
+        validate(scope,{...g,tasks:items});
+        g.tasks=items.map((t,i)=>({...t,status:'awaiting',notifyParent:g.tasks[i].notifyParent}));
+        g.serializeWrites=options.serializeWrites;
+        this.checkPolicy(g);
+        this.rows.save(g);
+        return view(g);
+      }
+      if (action==='stop_member') {
+        const t=g.tasks.find(task=>task.id===options.taskId);
+        if (!t || !['running','queued'].includes(g.status) ||
+            !['running','pending','starting','queued'].includes(t.status)) throw new Error('此成员当前不能停止。');
+        if (t.instanceId) t.stopping=true;
+        else { t.status='aborted'; t.prompt=''; t.error='已取消此项。'; }
+      } else if (action==='stop') {
         if (terminal(g.status)) return view(g);
         this.halt(g,'已请求停止任务组。');
       } else {
         this.checkPolicy(g);
+        if (g.tasks.some(t=>t.config.selectionIssue)) throw new Error('请先调整不可用的模型。');
         if (action==='approve' && g.status==='awaiting') {
           if (Date.now()-g.createdMs>=APPROVAL_TTL) throw new Error('任务组确认已过期，请重新派单。');
-          for (const t of g.tasks) t.status='queued';
-        } else if (action==='retry' && g.status==='failed') {
+          const max=options.maxConcurrent ?? 0;
+          if (!Number.isInteger(max) || max<0 || max>this.limit(this.hooks.policy(scope))) {
+            throw new Error('本组并发数不能超过当前全局上限，请刷新后重试。');
+          }
+          g.maxConcurrent=max;
+          g.directoryGrant=options.directoryGrant===true;
+          for (const t of g.tasks) {
+            t.status='queued';
+            if (t.reviewOf)t.reviewPrompt=t.prompt;
+          }
+        } else if (action==='rereview' && terminal(g.status)) {
+          const t=g.tasks.find(t=>t.id===options.taskId);
+          if (!t?.reviewStale || !t.reviewOf || !t.reviewPrompt || !['completed','failed'].includes(t.status) ||
+              !g.tasks.some(w=>w.id===t.reviewOf && w.status==='completed') || g.removed || g.silentStop || g.withdrawn) {
+            throw new Error('审查对象未就绪或任务已撤销。');
+          }
           if (this.rows.list().length>=MAX_GROUPS) throw new Error('活动任务组已达上限。');
+          this.store.withdrawBatchNotification(g.batchId,g.revision);
+          g.directoryGrant=options.directoryGrant===true;
+          g.previousTokens+=t.tokens||0;
+          t.previousTokens=(t.previousTokens||0)+(t.tokens||0); t.tokens=0;
+          t.turnCount=(t.turnCount||1)+1;
+          t.prompt=t.reviewPrompt;
+          t.status='queued';t.dispatchId='review-'+randomUUID();t.recheck=true;
+          // Only release never-started descendants that were waiting on this
+          // verdict. Other failed members and completed work stay untouched.
+          const released=new Set([t.id]);
+          for(let n=0;n<g.tasks.length;n++){
+            const before=released.size;
+            for(const downstream of g.tasks){
+              if(!downstream.blockedByReview || downstream.status!=='blocked' || downstream.instanceId ||
+                  !downstream.dependsOn.some(id=>released.has(id)))continue;
+              downstream.status='queued';
+              downstream.dispatchId='after-review-'+randomUUID();
+              delete downstream.blockedByReview;delete downstream.error;
+              released.add(downstream.id);
+            }
+            if(released.size===before)break;
+          }
+          delete t.instanceId;delete t.error;delete t.reviewTurn;delete t.reviewStale;delete t.resultStale;delete t.workdir;delete t.workspaceKind;
+          delete t.effectiveSandbox;delete t.effectiveApproval;delete t.continuation;
+
+        } else if (action==='retry' && g.status==='failed') {
+          if(g.tasks.some(t=>t.status==='failed' && t.continuation)) {
+            throw new Error('请进入失败成员的原会话重新发送，避免在其他工作目录重放追问。');
+          }
+          if (this.rows.list().length>=MAX_GROUPS) throw new Error('活动任务组已达上限。');
+          g.directoryGrant=options.directoryGrant===true;
           this.store.withdrawBatchNotification(g.batchId,g.revision);
           for (const t of g.tasks) {
             if (t.status!=='failed' && t.status!=='blocked') continue;
             if (!t.prompt) throw new Error('原始指令已清理，请重新派单。');
             g.previousTokens+=t.tokens || 0;
+            t.previousTokens=(t.previousTokens||0)+(t.tokens||0); t.turnCount=(t.turnCount||1)+1;
+            delete t.reviewStale;delete t.resultStale;delete t.reviewTurn;delete t.workdir;delete t.workspaceKind;
+            delete t.effectiveApproval;delete t.effectiveSandbox;delete t.continuation;
             t.dispatchId='retry-'+randomUUID();
             t.status='queued';
             delete t.error; delete t.instanceId; delete t.tokens; delete t.runner;
           }
         } else throw new Error('当前任务组不支持该操作。');
         this.store.assertUpdateIdle('supervisor');
+        g.startedMs ??= Date.now();
+        delete g.endedMs;
         g.status='queued';
         g.owner=this.owner; g.pid=process.pid; g.birth=birth;
         delete g.message;
@@ -387,12 +511,183 @@ export class BatchManager {
     return result;
   }
 
+  /** Replace just the current pointer. Earlier rounds remain in dispatches,
+   * never in the resident group snapshot. Called inside the child insert. */
+  follow(parent:DispatchRecord,child:DispatchRecord,instanceId:string,blockedByReview:boolean,directGrant=false):void {
+    if(!parent.batchId || !parent.instanceId)return;
+    const g=this.rows.get(parent.batchId);
+    if(!g || !scopeMatches(g,{conversationId:parent.conversationId,cwd:parent.sourceCwd})) {
+      if(parent.reviewTarget) throw new Error('审查所属任务组已移除，请新建审查。');
+      return; // An archived group must never be revived by a normal conversation.
+    }
+    const t=g.tasks.find(t=>t.dispatchId===parent.dispatchId && t.instanceId===parent.instanceId);
+    if(!t || t.stopping || g.removed || g.withdrawn || g.silentStop ||
+       g.status==='stopping' || g.status==='awaiting') {
+      throw new Error('该组已停止或成员已更换，请查看最新轮次或新建会话。');
+    }
+    if(t.reviewStale || parent.reviewStale)throw new Error('审查已过期，请在协作总览重新审查。');
+    if (t.resultStale || parent.resultStale) this.dependencies(g,t);
+    const actual=this.rows.state(parent.dispatchId);
+    if(!actual || actual.instanceId!==t.instanceId || !terminal(actual.status))throw new Error('成员仍在运行或已更换。');
+    const policy=this.checkPolicy(g);
+    if(terminal(g.status)){
+      if(this.rows.list().length>=MAX_GROUPS) throw new Error('活动任务组已达上限，稍后再试。');
+      this.store.withdrawBatchNotification(g.batchId,g.revision);
+      g.owner=this.owner;g.pid=process.pid;g.birth=birth;
+      g.manualOnly=child.notifyParent===false;
+      delete g.endedMs;
+    }else if(!alive(g.pid,g.birth)){
+      throw new Error('任务组正在恢复，请稍后重试。');
+    }
+    if(child.notifyParent!==false)g.manualOnly=false;
+    if (g.tasks.some(other=>other.status==='starting' && !other.instanceId && other.dependsOn.includes(t.id))) {
+      throw new Error('正在交接本轮结果，请在前置交接完成后重试。');
+    }
+    if (parent.reviewTarget && g.tasks.some(w=>w.id===t.reviewOf && w.deferred)) {
+      throw new Error('开发成员已有写入追问排队，请更新代码后复审。');
+    }
+    if(child.mode==='write' && g.tasks.some(r=>r.reviewOf===t.id && r.deferred))blockedByReview=true;
+    child.batchId=g.batchId;
+    child.batchMemberId=t.id;
+    const reason=blockedByReview ? '等待只读审查结束' : this.capacity(policy,t.dispatchId,g);
+    if(reason){
+      t.prior={dispatchId:t.dispatchId,instanceId:parent.instanceId,continuation:t.continuation,directGrant:t.directGrant};
+      t.queueOrder=g.revision+1;
+    }
+    t.directGrant=directGrant;
+    g.previousTokens+=actual.tokens;
+    t.turnCount=(t.turnCount||1)+1;
+    t.previousTokens=(t.previousTokens||0)+actual.tokens;
+    t.tokens=0;
+    t.instanceId=instanceId;
+    t.dispatchId=child.dispatchId;
+    // Never copy an unbounded message (or re-run an interrupted follow-up as
+    // a fresh task in a different checkout). The dispatch holds the full text.
+    t.prompt=child.prompt.slice(0,32768);
+    t.runner=this.owner;
+    t.continuation=true;
+    t.status='running';
+    delete t.error;
+    delete t.currentStep;
+    delete t.effectiveSandbox;
+    delete t.effectiveApproval;
+    if(reason){
+      child.status='pending';
+      child.startedMs=null;
+      child.memberQueued=true;
+      t.status='pending';
+      t.currentStep=reason;
+      t.deferred=true;
+    }else this.replaceOutput(g,t);
+    g.status='running';
+    delete g.message;
+    this.rows.save(g);
+    this.wake();
+  }
+
+  // Results already produced from an older version remain readable in
+  // history. They cannot be presented as fresh or consumed by a new job.
+  private expireDependentResults(g:Group,source:Task) {
+    const affected=new Set([source.id]);
+    for(let i=0;i<g.tasks.length;i++){
+      const size=affected.size;
+      for(const t of g.tasks){
+        if(affected.has(t.id) || !t.dependsOn.some(id=>affected.has(id)))continue;
+        affected.add(t.id);
+        if(!t.instanceId || t.reviewStale || t.deferred || t.status==='aborted')continue;
+        t.resultStale=true;
+        if(terminal(t.status))this.rows.expireResult(t.dispatchId,t.instanceId);
+      }
+      if(size===affected.size)break;
+    }
+  }
+
+  private replaceOutput(g:Group,t:Task) {
+    delete t.resultStale;
+    if(t.config.mode==='write')this.invalidateReviews(g,t);
+    this.expireDependentResults(g,t);
+  }
+
+  private invalidateReviews(g:Group,writer:Task) {
+    for(const t of g.tasks) {
+      if(t.reviewOf!==writer.id || !t.instanceId)continue;
+      // The reviewer may already have committed while the owner still shows it
+      // as running. The database row is authoritative inside this transaction.
+      const actual=this.rows.state(t.dispatchId);
+      if(actual?.instanceId!==t.instanceId || !terminal(actual.status))continue;
+      if(!t.reviewStale)this.rows.expire(t.dispatchId,t.instanceId);
+      t.reviewStale=true;
+    }
+  }
+
+  /** Recheck the writer captured before CLI discovery under BEGIN IMMEDIATE. */
+  private verifyReview(g:Group,t:Task,target?:ReviewTarget):void {
+    if(!target && !t.reviewOf)return;
+    const writer=g.tasks.find(dep=>dep.id===t.reviewOf);
+    // Pending messages have not changed any files. Readers ahead of a queued
+    // write still own the last completed version of the author's work.
+    const w=writer?.deferred && writer.prior
+      ? {...writer,...writer.prior,status:this.rows.state(writer.prior.dispatchId)?.status} : writer;
+    const source=w && this.rows.state(w.dispatchId);
+    if(!target || !w || w.id!==target.memberId || w.dispatchId!==target.dispatchId ||
+       w.instanceId!==target.instanceId || w.config.mode!=='write' ||
+       w.status!=='completed' || source?.status!=='completed' || source.instanceId!==target.instanceId ||
+       source.workspaceKind==='discarded' || source.conversationId!==g.conversationId || source.sourceCwd!==g.cwd) {
+      throw new Error('审查目标轮次已变化，请重新核对。');
+    }
+  }
+
+  activateFollowUp(rec:DispatchRecord,authorized:boolean):void {
+    const g=this.read({conversationId:rec.conversationId,cwd:rec.sourceCwd},rec.batchId!);
+    const t=g.tasks.find(item=>item.dispatchId===rec.dispatchId && item.instanceId===rec.instanceId);
+    if(!t?.deferred || t.stopping || g.status==='stopping' || g.removed || g.withdrawn ||
+       g.owner!==this.owner || t.status!=='pending')throw new MemberCancelled('排队的追问已取消。');
+    if(!authorized && !t.directGrant)throw new Error('工作区授权已失效，追问未发送。请核对目录后手动重发。');
+    const blocked=this.capacity(this.checkPolicy(g),rec.dispatchId,g);
+    if(blocked)throw new CapacityChanged(blocked);
+    this.verifyReview(g,t,rec.reviewTarget);
+    this.replaceOutput(g,t);
+    t.status='running';
+    t.runner=this.owner;
+    delete t.deferred;
+    delete t.prior;
+    delete t.queueOrder;
+    delete t.currentStep;
+    this.rows.save(g);
+  }
+
+  markReviewStale(scope:BatchScope,groupId:string,id:string,instance:string) {
+    if (this.closed || this.store.isClosed)return false;
+    return this.store.tryWrite(()=>{
+      const g=this.rows.get(groupId);
+      const t=g?.tasks.find(t=>t.dispatchId===id && t.instanceId===instance);
+      if(!g || !scopeMatches(g,scope) || !t?.reviewOf || t.reviewStale || !terminal(t.status))return;
+      this.store.withdrawBatchNotification(g.batchId,g.revision);
+      this.rows.expire(id,instance);
+      t.reviewStale=true;
+      this.expireDependentResults(g,t);
+      if(g.status==='completed')g.message='代码已变化，请重新审查。';
+      this.rows.save(g);
+    });
+  }
+
+  // A second panel can cancel while the native process is still starting.
+  // Return the scope-limited directory grant only for the exact live instance.
+  checkRunningMember(scope:BatchScope,batchId:string,dispatchId:string,instanceId:string):boolean {
+    const g=this.read(scope,batchId);
+    const t=g.tasks.find(t=>t.dispatchId===dispatchId);
+    if (this.closed || !t || !instanceId || t.instanceId!==instanceId || t.runner!==this.owner ||
+        t.stopping || g.status==='stopping' || g.removed || terminal(g.status) ||
+        !['starting','running'].includes(t.status)) throw new MemberCancelled('任务组或成员已停止，未发送指令。');
+    return t.continuation ? t.directGrant===true : g.directoryGrant===true;
+  }
+
   // Invoked by the coordinator in the dispatch insertion / pending approval
   // transaction, after slow CLI lookups and before spawning any writer.
-  assertCanLaunch(dispatchId:string,batchId:string,instanceId:string):void {
+  assertCanLaunch(dispatchId:string,batchId:string,instanceId:string,target?:ReviewTarget):void {
     const g=this.rows.get(batchId);
     const t=g?.tasks.find(t=>t.dispatchId===dispatchId);
-    if (this.closed || !g || !t || !instanceId || g.removed || g.withdrawn || g.status==='stopping' || !alive(g.pid,g.birth) ||
+    if (this.closed || !g || !t || t.stopping || !instanceId || g.removed || g.withdrawn || g.status==='stopping' || !alive(g.pid,g.birth) ||
         !((t.status==='starting' && g.owner===this.owner && !t.instanceId) ||
           ((t.status==='pending' || t.status==='starting') && t.instanceId===instanceId))) {
       throw new Error('任务组已停止或排队状态已改变，未启动任务。');
@@ -401,9 +696,11 @@ export class BatchManager {
       throw new Error('关联任务已删除或替换，未启动新的任务。');
     }
     const policy=this.checkPolicy(g);
-    const blocked=this.capacity(policy,dispatchId);
-    if (blocked) throw new Error(blocked);
+    const blocked=this.capacity(policy,dispatchId,g);
+    if (blocked) throw new CapacityChanged(blocked);
     this.dependencies(g,t);
+    this.verifyReview(g,t,target);
+    if(target)t.reviewTurn=target.turn;
     t.instanceId=instanceId;
     t.runner=this.owner;
     this.rows.save(g);
@@ -414,7 +711,7 @@ export class BatchManager {
     return t.dependsOn.map(id=>{
       const dep=g.tasks.find(task=>task.id===id);
       const state=dep?.instanceId && this.rows.state(dep.dispatchId);
-      if (!dep || !state || state.instanceId!==dep.instanceId || state.conversationId!==g.conversationId ||
+      if (!dep || dep.reviewStale || dep.resultStale || !state || state.meta.reviewStale || state.meta.resultStale || state.instanceId!==dep.instanceId || state.conversationId!==g.conversationId ||
           state.sourceCwd!==g.cwd || state.status!=='completed') {
         throw new Error('前置任务已删除或未成功完成，无法继续。');
       }
@@ -444,10 +741,17 @@ export class BatchManager {
     const wasDone=terminal(g.status);
     g.totalTokens=g.previousTokens+g.tasks.reduce((n,t)=>n+(t.tokens || 0),0);
     if (g.tasks.every(t=>terminal(t.status) || t.status==='blocked')) {
+      g.endedMs ??= Date.now();
       g.status=g.tasks.every(t=>t.status==='completed') ? 'completed'
-        : g.status!=='stopping' && !g.withdrawn && g.tasks.some(t=>t.status==='failed') ? 'failed' : 'aborted';
-      if (g.status==='completed') delete g.message;
-      if (g.status==='failed') g.message='部分任务失败。仅重试失败的成员及其受阻的下游任务。';
+        : g.status!=='stopping' && !g.withdrawn && g.tasks.some(t=>t.status==='failed'||t.blockedByReview) ? 'failed' : 'aborted';
+      if (g.status==='completed') {
+        if(g.tasks.some(t=>t.reviewStale))g.message='代码已变化，请重新审查。';
+        else if(g.tasks.some(t=>t.resultStale))g.message='前置结果已更新，请进入标记的成员对话重新核对。';
+        else delete g.message;
+      }
+      if (g.status==='failed') g.message=g.tasks.some(t=>t.reviewStale)
+        ? '代码已变化，复审前暂停后续任务。' : g.tasks.some(t=>t.status==='failed' && t.continuation)
+          ? '追问失败，请进入原成员会话核对后重新发送。' : '部分任务失败。仅重试失败的成员及其受阻的下游任务。';
       if (g.status==='aborted' && !g.silentStop && !g.withdrawn && !g.removed && g.tasks.some(t=>t.status==='completed')) {
         g.message='部分任务已中止，其他成员的结果已保留。';
       }
@@ -461,7 +765,7 @@ export class BatchManager {
     this.rows.save(g);
     // A failed outbox write rolls back the group transition, not the CLI
     // results. The next drive reads those same completed instances again.
-    if (!wasDone && terminal(g.status) && !g.removed && !g.silentStop &&
+    if (!wasDone && terminal(g.status) && !g.removed && !g.silentStop && !g.manualOnly &&
         g.tasks.some(t=>t.notifyParent) &&
         g.tasks.some(t=>t.status==='completed' || t.status==='failed')) {
       this.hooks.enqueueCompletion?.(scopeOf(g),view(g));
@@ -521,6 +825,17 @@ export class BatchManager {
         // A previous start returned without committing a row. Retrying only
         // the status update after SQLITE_BUSY cannot resubmit any prompt.
         if (g.owner===this.owner && t.status==='starting') {
+          if (this.lastLaunch?.dispatchId===t.dispatchId && this.lastLaunch.deferred) {
+            t.status='queued';
+            g.message=this.lastLaunch.error;
+            changed=true;
+            continue;
+          }
+          if(this.lastLaunch?.dispatchId===t.dispatchId && this.lastLaunch.blocked){
+            t.status='blocked';t.blockedByReview=true;t.error=this.lastLaunch.error;
+            changed=true;continue;
+          }
+          if(this.lastLaunch?.dispatchId===t.dispatchId && this.lastLaunch.stale)t.reviewStale=true;
           t.status='failed';
           t.error=(this.lastLaunch?.dispatchId===t.dispatchId && this.lastLaunch.error) || '未收到持久化的任务回执。';
           changed=true;
@@ -534,6 +849,29 @@ export class BatchManager {
         changed=true;
         continue;
       }
+      if(t.deferred && t.prior && actual.status==='aborted' && !g.silentStop && !g.withdrawn && !g.removed && g.status!=='stopping'){
+        const prev=this.rows.state(t.prior.dispatchId);
+        if(prev && prev.instanceId===t.prior.instanceId && terminal(prev.status) &&
+           prev.sourceCwd===g.cwd && prev.conversationId===g.conversationId) {
+          this.stopping.delete(t.instanceId);
+          Object.assign(t,t.prior);
+          t.status=prev.status;t.tokens=prev.tokens;t.turnCount=Math.max(1,(t.turnCount||2)-1);
+          t.previousTokens=Math.max(0,(t.previousTokens||0)-prev.tokens);
+          g.previousTokens=Math.max(0,g.previousTokens-prev.tokens);
+          t.effectiveSandbox=prev.meta.effectiveSandbox;t.effectiveApproval=prev.meta.effectiveApproval;
+          t.reviewStale=prev.meta.reviewStale;t.resultStale=prev.meta.resultStale;
+          t.error=prev.error||undefined;t.prompt='';
+          delete t.deferred;delete t.queueOrder;delete t.prior;delete t.currentStep;delete t.runner;delete t.stopping;
+          changed=true;
+          continue;
+        }
+      }
+      if(actual.status==='running' || terminal(actual.status)) {
+        for(const field of ['workdir','workspaceKind','effectiveSandbox','effectiveApproval','reviewStale'] as const) {
+          const value=field==='workdir'?actual.workdir:field==='workspaceKind'?actual.workspaceKind:actual.meta[field];
+          if(value!==undefined && t[field]!==value){ Object.assign(t,{[field]:value});changed=true; }
+        }
+      }
       if (actual.status!==t.status) {
         changed=true;
         t.status=actual.status;
@@ -541,27 +879,34 @@ export class BatchManager {
         if (actual.error) t.error=actual.error;
       }
       if (terminal(t.status)) {
+        if(t.resultStale && !actual.meta.resultStale)this.rows.expireResult(t.dispatchId,t.instanceId);
+        if(actual.meta.resultStale && !t.resultStale){t.resultStale=true;changed=true;}
         this.stopping.delete(t.instanceId);
         delete t.runner;
+        delete t.deferred;delete t.prior;delete t.queueOrder;
+        delete t.currentStep;
+        delete t.stopping;
         if (t.status!=='failed') t.prompt='';
       }
-      const withdraw = t.status==='pending' && g.owner===this.owner && (g.status==='stopping' || g.removed || g.withdrawn);
-      const interrupt = t.status==='running' && t.runner===this.owner && g.status==='stopping';
+      const withdraw = t.status==='pending' && g.owner===this.owner && (g.status==='stopping' || t.stopping || g.removed || g.withdrawn);
+      const interrupt = t.status==='running' && t.runner===this.owner && (g.status==='stopping' || t.stopping);
       if ((withdraw || interrupt) && !this.stopping.has(t.instanceId)) {
         stops.push({scope:scopeOf(g), id:t.dispatchId, instanceId:t.instanceId, batchId:g.batchId});
       }
     }
     if (g.owner!==this.owner || g.status==='stopping') return changed;
+    if(changed)for(const t of g.tasks)if(t.reviewStale || t.resultStale)this.expireDependentResults(g,t);
     // Propagate failures transitively, even for reverse-ordered DAGs.
     let blocked=false;
     do {
       blocked=false;
       for (const task of g.tasks) {
         if (task.status!=='queued') continue;
-        const failed=g.tasks.find(t=>task.dependsOn.includes(t.id) && ['failed','blocked','aborted'].includes(t.status));
+        const failed=g.tasks.find(t=>task.dependsOn.includes(t.id) && (['failed','blocked','aborted'].includes(t.status) || t.reviewStale || t.resultStale));
         if (failed) {
           task.status='blocked';
-          task.error='前置任务「'+failed.id+'」未成功。';
+          task.blockedByReview=!!(failed.reviewStale || failed.resultStale || failed.blockedByReview);
+          task.error=task.blockedByReview ? '等待前置审查更新。' : '前置任务「'+failed.id+'」未成功。';
           changed=blocked=true;
         }
       }
@@ -606,9 +951,22 @@ export class BatchManager {
           this.update(g);
           continue;
         }
-        const task=queued.find(t=>t.dependsOn.every(id=>g.tasks.some(d=>d.id===id && d.status==='completed')));
+        const pending=g.tasks.filter(t=>t.status==='pending' && t.deferred && !t.stopping)
+          .sort((a,b)=>(a.queueOrder||0)-(b.queueOrder||0))
+          .find(t=>t.config.mode!=='write' || (!g.tasks.some(r=>r.reviewOf===t.id && r.deferred) &&
+            (!t.workdir || this.hooks.canResume?.(t.workdir)!==false)));
+        if(pending && !this.capacity(policy,pending.dispatchId,g)) {
+          launch={group:g,task:pending,deps:[],resume:true};
+          continue;
+        }
+        const writing=g.serializeWrites && g.tasks.some(t=>t.config.mode==='write' &&
+          ['starting','pending','running'].includes(t.status));
+        const task=queued.find(t=>(!writing || t.config.mode!=='write') &&
+          (!t.serialAfter || t.serialAfter.every(id=>g.tasks.some(p=>p.id===id && (terminal(p.status)||p.status==='blocked')))) &&
+          t.dependsOn.every(id=>g.tasks.some(d=>d.id===id && d.status==='completed' &&
+            (!d.reviewOf || !g.tasks.some(w=>w.id===d.reviewOf && w.deferred)))));
         if (!task) continue;
-        const msg=this.capacity(policy);
+        const msg=this.capacity(policy,'',g);
         if (msg) {
           if (g.message!==msg) { g.message=msg; this.update(g); }
           continue;
@@ -640,17 +998,24 @@ export class BatchManager {
     }
   }
 
-  private async launch({group,task,deps}: Launch) {
-    let failure='';
+  private async launch({group,task,deps,resume}: Launch) {
+    if(resume && task.instanceId && this.hooks.resume) {
+      await this.hooks.resume(task.dispatchId,task.instanceId);
+      return;
+    }
+    let failure='', deferred=false, stale=false, blocked=false;
     try {
       await this.hooks.launch(group.batchId,{
-        id:task.id,dispatchId:task.dispatchId,prompt:task.prompt,dependsOn:task.dependsOn,
+        id:task.id,title:task.title,recheck:task.recheck,reviewOf:task.reviewOf,dispatchId:task.dispatchId,prompt:task.prompt,dependsOn:task.dependsOn,
         config:task.config,notifyParent:task.notifyParent,
       },scopeOf(group),deps);
     } catch(err) {
+      deferred=err instanceof CapacityChanged;
+      stale=err instanceof ReviewChanged;
+      blocked=err instanceof DependencyChanged;
       failure=String(err instanceof Error ? err.message : err).slice(0,360);
     }
-    this.lastLaunch={dispatchId:task.dispatchId,error:failure};
+    this.lastLaunch={dispatchId:task.dispatchId,error:failure,deferred,stale,blocked};
   }
 
   wake():void {
@@ -675,7 +1040,7 @@ export class BatchManager {
       for (const s of work.stops) void this.interrupt(s);
       if (work.launch) {
         await this.launch(work.launch);
-        this.rerun=true;
+        if(!work.launch.resume)this.rerun=true;
       }
     } catch (err) {
       this.notices.length=0;

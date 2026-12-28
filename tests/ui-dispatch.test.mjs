@@ -650,3 +650,30 @@ panelTest('a recovered native stage needs review and explicit cancellation, reta
   await wait(()=>$('#panel-error-text').textContent.includes('文件已变化'),'conflict warning');
   check(get('run_opencode_action')[1].preview_fingerprint==='restored'&&!$(clear),'wrong stale confirmation');
 });
+
+panelTest('native model metadata on the live card stays separate from the composer default',async ({
+  $,check,wait,flush,state,task,show,intercept,
+})=>{
+  let send;
+  intercept((name,args,ok)=>{
+    if (name!=='stream_task')return false;
+    send=ok;
+    return true;
+  });
+  state.settings.executor='opencode';
+  state.executors.opencode.defaultModel='provider/default';
+  state.tasks=[{...task,executor:'opencode',status:'running',model:'',endedMs:null}];
+  show();
+  await wait(()=>send && $('.task-model'),'initial card');
+  check($('.task-model').innerText==='模型确认中','premature model');
+  send({changed:true,dispatchId:'ID',status:'running',revision:2,model:'lab/team/actual',effort:'max',opencodeAgent:'orchestrator'});
+  await flush();
+  await wait(()=>$('.task-model')?.title==='lab/team/actual','model tooltip');
+  const meta=$('.hero-meta-line').innerText;
+  check(meta.includes('team/actual') && meta.includes('max') && meta.includes('orchestrator'),'missing actual values');
+  check($('#pick-model-label').textContent==='default','model pinned into composer');
+  state.executors.opencode.defaultModel='provider/other';
+  state.tasks[0]={...state.tasks[0],revision:3,status:'completed',model:'lab/team/actual',opencodeAgent:'orchestrator',effort:'max'};
+  show();await flush();
+  check($('.task-model').title==='lab/team/actual' && $('#pick-model-label').textContent==='other','history changed');
+});

@@ -67,7 +67,8 @@ async function codex(t, change={}, opts={}, configRead) {
   });
   const {callbacks,done,questions}=listener();
   const handle=bridge.startTurn({dispatchId:'test',workdir:dir,mode:'write',prompt:'test',model:'cx',
-    permissionProfile:'workspace-safe',sandbox:'workspace-write',approval:'on-request',effort:'high',...opts},callbacks);
+    permissionProfile:'native',sandbox:'workspace-write',approval:'on-request',effort:'high',
+    inheritedPermissions:{codexSandbox:'workspace-write',codexApproval:'on-request'},...opts},callbacks);
   await tick();
   return {done,questions,emit,handle,messages,sandbox,threadId,turnId};
 }
@@ -76,10 +77,8 @@ test('automatic Codex writes check uncached CLI defaults before thread creation 
   const inheritedPermissions={codexSandbox:'inherit',codexApproval:'inherit'};
   const valid={config:{sandbox_mode:'workspace-write',approval_policy:'on-request'}};
   for (const resumeSessionId of [undefined,'10000000-1000-4000-8000-100000000001']) {
-    const opts={resumeSessionId,inheritedPermissions};
-    for(const response of [new Error('busy'),{}, {config:{}},
-      {config:{...valid.config,sandbox_mode:'read-only'}},
-      {config:{...valid.config,approval_policy:'untrusted'}}]){
+    const opts={resumeSessionId,inheritedPermissions,sandbox:'inherit',approval:'inherit'};
+    for(const response of [new Error('busy'),{}, {config:{...valid.config,sandbox_mode:'read-only'}}]){
       const f=await codex(t,{},opts,()=>response);
       assert.deepEqual(f.messages.map(m=>m.method),['initialize','initialized','config/read']);
       assert.equal(f.done[0]?.status,'failed');
@@ -89,9 +88,23 @@ test('automatic Codex writes check uncached CLI defaults before thread creation 
     assert.deepEqual(ok.messages.map(m=>m.method),['initialize','initialized','config/read',
       resumeSessionId?'thread/resume':'thread/start','turn/start']);
     assert.deepEqual(ok.messages[2].params,{cwd:dir,includeLayers:false});
+    const launch=ok.messages[3].params;
+    assert.ok(!Object.hasOwn(launch,'sandbox')&&!Object.hasOwn(launch,'approvalPolicy'));
+    assert.ok(!Object.hasOwn(ok.messages[4].params,'sandboxPolicy')&&!Object.hasOwn(ok.messages[4].params,'approvalPolicy'));
+    const noWrite=await codex(t,{sandbox:{type:'readOnly',networkAccess:false}},opts,()=>({config:{}}));
+    assert.ok(!noWrite.messages.some(m=>m.method==='turn/start'));
+    const unexpectedFull=await codex(t,{sandbox:{type:'dangerFullAccess'}},opts,()=>({config:{}}));
+    assert.ok(!unexpectedFull.messages.some(m=>m.method==='turn/start'));
+    const changed=await codex(t,{approvalPolicy:'never'},opts,()=>valid);
+    assert.ok(!changed.messages.some(m=>m.method==='turn/start'));
+    const conflict=await codex(t,{},opts,()=>({config:{...valid.config,approval_policy:'untrusted'}}));
+    assert.ok(!conflict.messages.some(m=>m.method==='turn/start'));
+    const full=await codex(t,{sandbox:{type:'dangerFullAccess'},approvalPolicy:'never'},opts,
+      ()=>({config:{sandbox_mode:'danger-full-access',approval_policy:'never'}}));
+    assert.ok(full.messages.some(m=>m.method==='turn/start'));
   }
   const source=path.dirname(dir);
-  const checkout=await codex(t,{}, {inheritedPermissions,permissionCwd:source},cwd=>cwd===source
+  const checkout=await codex(t,{}, {inheritedPermissions,sandbox:'inherit',approval:'inherit',permissionCwd:source},cwd=>cwd===source
     ? valid : {config:{...valid.config,sandbox_mode:'read-only'}});
   assert.deepEqual(checkout.messages.filter(m=>m.method==='config/read').map(m=>m.params.cwd),[source,dir]);
   assert.equal(checkout.done[0]?.status,'failed');
@@ -150,13 +163,18 @@ test('Codex catalog preserves unknown permissions; fresh checks read only the ta
 });
 
 test('automatic Codex tasks pin approval reviewer, restrict temporary roots and only allow single approvals',async t=>{
-  const {messages,emit,questions,handle,sandbox,threadId,turnId}=await codex(t);
+  const {messages,emit,questions,handle,threadId,turnId}=await codex(t);
   const start=messages.find(m=>m.method==='thread/start').params;
   assert.equal(start.approvalsReviewer,'user');
   assert.equal(start.config['features.multi_agent'],false);
   assert.equal(start.config.model_reasoning_effort,'high');
   const turn=messages.find(m=>m.method==='turn/start').params;
-  assert.deepEqual(turn.sandboxPolicy,sandbox);
+  assert.equal(start.sandbox,'workspace-write');
+  assert.equal(start.config['sandbox_workspace_write.exclude_tmpdir_env_var'],true);
+  assert.equal(start.config['sandbox_workspace_write.exclude_slash_tmp'],true);
+  assert.equal(start.config['sandbox_workspace_write.network_access'],false);
+  assert.deepEqual(start.config['sandbox_workspace_write.writable_roots'],[]);
+  assert.ok(!Object.hasOwn(turn,'sandboxPolicy'));
   assert.equal(turn.model,'cx');
   assert.equal(turn.effort,'high');
   emit({id:45,method:'item/commandExecution/requestApproval',params:{threadId,turnId,command:'test'}});
@@ -167,6 +185,30 @@ test('automatic Codex tasks pin approval reviewer, restrict temporary roots and 
     assert.ok(!questions[i].options.some(o=>o.value===choice));
     await assert.rejects(handle.answerQuestion(questions[i].questionId,choice),/自动任务/);
     assert.equal(await handle.answerQuestion(questions[i].questionId,'decline'),true);
+  }
+});
+
+test('Codex preserves explicit full access, refuses direct overrides, and guards isolated inherited roots',async t=>{
+  const full={codexSandbox:'danger-full-access',codexApproval:'never'};
+  const wide=await codex(t,{sandbox:{type:'dangerFullAccess'},approvalPolicy:'never'},
+    {inheritedPermissions:full,sandbox:'danger-full-access',approval:'never'});
+  const launch=wide.messages.find(m=>m.method==='thread/start').params;
+  assert.equal(launch.sandbox,'danger-full-access');
+  assert.equal(launch.approvalPolicy,'never');
+  assert.ok(!Object.hasOwn(wide.messages.find(m=>m.method==='turn/start').params,'sandboxPolicy'));
+  for (const input of [{sandbox:'danger-full-access'},{approval:'never'},{permissionProfile:'workspace-safe'},
+    {permissionProfile:'workspace-auto'},{inheritedPermissions:undefined}]) {
+    const bad=await codex(t,{},input);
+    assert.ok(!bad.messages.some(m=>m.method==='thread/start'));
+    assert.match(bad.done[0]?.error,/权限/);
+  }
+  const parent=path.dirname(dir);
+  const inherited={codexSandbox:'inherit',codexApproval:'inherit'};
+  for (const changed of [{sandbox_mode:'danger-full-access'},{approval_policy:'never'}]) {
+    const bad=await codex(t,{}, {sandbox:'inherit',approval:'inherit',inheritedPermissions:inherited,permissionCwd:parent},
+      cwd=>({config:{sandbox_mode:'workspace-write',approval_policy:'on-request',...(cwd===dir?changed:{})}}));
+    assert.ok(!bad.messages.some(m=>m.method==='thread/start'));
+    assert.match(bad.done[0]?.error,/工作树/);
   }
 });
 
@@ -188,7 +230,9 @@ async function opencode(t, options={}, changeSession=()=>{}, agentMode='primary'
     {action:'edit',resource:'**/protected',effect:'deny'},{action:'bash',resource:'restricted',effect:'deny'}];
   const requests=[];
   const {callbacks,done,questions}=listener();
-  const session={id:sessionId,time:{},location:{directory:dir}};
+  const session={id:sessionId,time:{},location:{directory:dir},agent:'demo',
+    model:{providerID:'provider',id:'demo',variant:'max'}};
+  if(options.resumeSessionId)changeSession(session);
   bridge.ensureServer=async()=>{};
   bridge.warmLocation=async()=>{};
   bridge.isServerAlive=()=>true;
@@ -203,14 +247,14 @@ async function opencode(t, options={}, changeSession=()=>{}, agentMode='primary'
       return {data:session};
     }
     if(url.endsWith('/prompt'))return {data:{id:'message',sessionID:sessionId}};
-    if(url.endsWith('/reply'))return {};
+    if(url.endsWith('/reply')||url.endsWith('/agent')||url.endsWith('/model'))return {};
     if(url.endsWith('/inbox')||url.includes('/message?'))return {data:[]};
     if(url.endsWith('/'+sessionId))return {data:session};
     throw Error('unexpected path '+url);
   };
   t.after(()=>bridge.shutdown());
   const handle=bridge.startTurn({dispatchId:'batch',workdir:dir,title:'demo',prompt:'test',model:'provider/demo',
-    variant:'max',agent:'demo',mode:'write',permissionProfile:'workspace-safe',...options},callbacks);
+    variant:'max',agent:'demo',mode:'write',permissionProfile:'native',...options},callbacks);
   await tick();
   const emit=(type,data={})=>bridge.handleSseBlock('data: '+JSON.stringify({type,data:{...data,sessionID:sessionId}}));
   return {done,questions,requests,session,emit,handle};
@@ -228,19 +272,14 @@ test('a changed project during the native session handshake prevents both prompt
   assert.match(oc.done[0]?.error,/项目目录已变化/);
 });
 
-test('automatic OpenCode grants enforce original denials, require one-time edit and command review, and deny other tools',async t=>{
+test('native OpenCode jobs preserve primary agent permissions without adding session overrides',async t=>{
   const f=await opencode(t);
-  const p=f.session.permissions;
-  assert.deepEqual(p[0],{action:'*',resource:'*',effect:'deny'});
-  for(const action of ['edit','bash']){
-    assert.ok(p.some(r=>r.action===action&&r.effect==='ask'));
-    assert.ok(p.some(r=>r.action===action&&r.effect==='deny'));
-    assert.ok(!p.some(r=>r.action===action&&r.effect==='allow'));
-  }
-  assert.ok(p.some(r=>r.action==='shell'&&r.effect==='ask'));
-  assert.ok(!p.some(r=>['subagent','external_directory','webfetch'].includes(r.action)));
-  assert.ok(p.some(r=>r.action==='read'&&r.resource==='*.env'&&r.effect==='ask'));
+  assert.ok(!Object.hasOwn(f.requests.find(r=>r.url==='/api/session').body,'permissions'));
   assert.ok(f.requests.some(r=>r.url.endsWith('/prompt')));
+  const resumed=await opencode(t,{resumeSessionId:'session1'});
+  assert.ok(resumed.requests.some(r=>r.url.endsWith('/prompt')));
+  assert.equal(resumed.requests.filter(r=>r.url.endsWith('/session1')).length,2);
+  // If the agent itself requests approval, forward it only to the user.
   f.emit('permission.asked',{id:'approval1',action:'edit',resources:['demo']});
   await tick();
   const [q]=f.questions;
@@ -260,13 +299,44 @@ test('automatic OpenCode read-only tasks can use an approved primary role but no
 
 test('OpenCode blocks an altered native acknowledgement, missing role, incompatible resume or elevated profile',async t=>{
   for(const args of [
-    [{},s=>{s.permissions=[];}], [{},s=>{s.agent='other';}], [{},s=>{s.model.id='other';}],
+    [{},s=>{s.permissions=[{action:'*',resource:'*',effect:'allow'}];}], [{},s=>{s.agent='other';}], [{},s=>{s.model.id='other';}],
     [{},s=>{s.model.variant='low';}], [{},s=>{delete s.location;}], [{},()=>{},'subagent'],
-    [{resumeSessionId:'session1'}], [{permissionProfile:'workspace-auto'}],
+    [{resumeSessionId:'session1'},s=>{s.permissions=[{action:'*',resource:'*',effect:'deny'}];}],
+    [{resumeSessionId:'session1'},s=>{s.agent='other';}], [{permissionProfile:'workspace-auto'}],
+    [{permissionProfile:'workspace-safe'}], [{agent:'plan'}],
     [{permissionProfile:'read-only',mode:'write'}],
   ]){
     const f=await opencode(t,...args);
     assert.ok(!f.requests.some(r=>r.url.endsWith('/prompt')));
     assert.equal(f.done[0]?.status,'failed');
   }
+});
+
+test('the project default primary Agent and its model can differ from build and the global provider',async t=>{
+  const previous=process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME=dir;
+  t.after(()=>{if(previous===undefined)delete process.env.XDG_CONFIG_HOME;else process.env.XDG_CONFIG_HOME=previous;});
+  const bridge=new OpenCodeBridge();
+  t.after(()=>bridge.shutdown());
+  bridge.detectCliAsync=async()=>({path:'mock-only'});
+  bridge.ensureServer=async()=>{};
+  bridge.warmLocation=async()=>{};
+  bridge.refreshStatsBackground=()=>{};
+  bridge.apiRequest=async(method,url)=>{
+    if (url.startsWith('/api/agent?')) return {data:[
+      {id:'hidden',mode:'primary',hidden:true},
+      {id:'helper',mode:'subagent'},
+      {id:'main',mode:'all',model:{providerID:'demo',id:'custom/sub',variant:'high',settings:{apiKey:'not-exposed'}}},
+      {id:'build',mode:'primary'},
+    ]};
+    if (url.startsWith('/api/model/default?')) return {data:{providerID:'demo',id:'base'}};
+    if (url.startsWith('/api/model?')) return {data:[{providerID:'demo',id:'custom/sub',variants:[{id:'high'}]}]};
+    return {data:[]};
+  };
+  const catalog=await bridge.runInspect(dir,false);
+  assert.equal(catalog.status.defaultModel,'demo/base');
+  assert.equal(catalog.status.defaultAgent,'main');
+  assert.equal(catalog.capabilities.agents[1].model,'demo/custom/sub');
+  assert.equal(catalog.capabilities.agents[1].variant,'high');
+  assert.doesNotMatch(JSON.stringify(catalog.capabilities.agents),/not-exposed/);
 });

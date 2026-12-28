@@ -30,7 +30,7 @@ function setup(t) {
   const bridge = new OpenCodeBridge();
   const calls = [];
   const fixture = {
-    bridge, calls, session: { id: sid, location: { directory: workdir }, time: {} },
+    bridge, calls, models: [], session: { id: sid, location: { directory: workdir }, time: {} },
     inbox: [], history: [], diffs: [], warnings: [], events: [], texts: [], plans: [], questions: [], resolved: [], ready: [], done: [],
     emit: (type, data = {}, meta = {}) => bridge.handleSseBlock('data: ' + JSON.stringify({
       type, ...meta, data: { sessionID: sid, ...data },
@@ -40,6 +40,7 @@ function setup(t) {
         dispatchId: 'd1', prompt: 'fixture', title: 'title', workdir, mode: 'write', ...opts,
       }, {
         onSessionReady: (...args) => fixture.ready.push(args),
+        onModel: (...args) => fixture.models.push(args),
         onEvent: (e) => fixture.events.push(e),
         onDiffs: files => fixture.diffs.push(files),
         onDiffWarning: warning => fixture.warnings.push(warning),
@@ -735,4 +736,45 @@ test('OpenCode appends tail text, reassembles corrections, and flushes outstandi
   await flush();
   assert.equal(f.done[0].text, expected);
   assert.deepEqual(f.plans.at(-1), [{step:'read',status:'completed'}, {step:'verify',status:'in_progress'}]);
+});
+
+test('native model metadata comes from this OpenCode step, including agent overrides',async t=>{
+  const f=setup(t);
+  f.history.push({type:'assistant',id:'previous',model:{providerID:'provider',id:'old'}});
+  await f.start({resumeSessionId:sid});
+  const data={assistantMessageID:'new',model:{providerID:'lab',id:'team/actual',variant:'max'},agent:'orchestrator'};
+  f.emit('session.step.started',{...data,assistantMessageID:'previous'});
+  f.emit('session.step.started',data,{created:1});
+  f.emit('session.step.started',{...data,model:{id:'unknown'}});
+  assert.deepEqual(f.models,[]);
+  f.emit('session.step.started',data);
+  assert.deepEqual(f.models,[['lab/team/actual','max','orchestrator']]);
+  f.emit('session.execution.succeeded');
+  await flush();
+  assert.equal(f.models.length,1);
+});
+
+test('native model metadata recovers from a fresh assistant message after a missed step',async t=>{
+  const f=setup(t);
+  await f.start();
+  f.history.push({type:'assistant',id:'latest',time:{created:Date.now()},model:{providerID:'lab',id:'actual',variant:'high'},agent:'build'});
+  f.emit('session.execution.succeeded');
+  await flush();
+  assert.deepEqual(f.models,[['lab/actual','high','build']]);
+});
+
+test('compacted text segments preserve order, corrections and final native replacement',async t=>{
+  const f=setup(t);await f.start();
+  const emit=(id,ordinal,text)=>f.emit('session.text.ended',{assistantMessageID:id,ordinal,text});
+  emit('msg_a',1,'later');emit('msg_b',0,'b');emit('msg_a',0,'first');
+  assert.equal(f.texts.at(-1),'first\nlater\n\nb');
+  emit('msg_a',1,'corrected text');emit('msg_a',0,undefined);
+  f.emit('session.text.delta',{assistantMessageID:'msg_c',ordinal:0,delta:'new'});
+  f.emit('session.text.delta',{assistantMessageID:'msg_c',ordinal:0,delta:'er'});
+  emit('msg_b',0,'');emit('msg_c',0,undefined);
+  assert.equal(f.texts.at(-1),'first\ncorrected text\n\nnewer');
+  f.history.push({id:'msg_c',type:'assistant',time:{created:Date.now()},content:[{type:'text',text:'latest native answer'}]});
+  f.emit('session.execution.succeeded');await flush();
+  assert.equal(f.done[0].text,'first\ncorrected text\n\nlatest native answer');
+  assert.equal(f.bridge.sessionListeners.size,0);
 });

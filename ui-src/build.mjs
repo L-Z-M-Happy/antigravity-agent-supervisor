@@ -54,8 +54,11 @@ const html = `<!doctype html>
     </div>
 
     <div class="topbar-right">
-      <div class="exec-switch" id="exec-switch" data-active="codex" role="group" aria-label="选择执行器">
+      <div class="exec-switch" id="exec-switch" data-active="codex" role="group" aria-label="切换视图和手动派单执行器">
         <div class="exec-thumb" aria-hidden="true"></div>
+        <button type="button" class="exec-btn" data-exec="collab" id="btn-exec-collab" aria-pressed="false" hidden>
+          <span>协作</span><span class="exec-cnt" id="cnt-collab" hidden></span>
+        </button>
         <button type="button" class="exec-btn active" data-exec="codex" id="btn-exec-codex">
           <span class="dot" id="dot-codex"></span><span>Codex</span><span class="exec-cnt" id="cnt-codex" hidden></span>
         </button>
@@ -70,7 +73,7 @@ const html = `<!doctype html>
           <circle cx="8" cy="8" r="6"/><path d="M8 2v6h6"/>
         </svg>
       </button>
-      <button type="button" class="ghost-btn" id="btn-settings" title="设置 · 自动调度、资源监控与组件更新" aria-label="设置" aria-haspopup="dialog" aria-controls="modal-settings">
+      <button type="button" class="ghost-btn" id="btn-settings" title="设置 · 任务并发、资源监控与组件更新" aria-label="设置" aria-haspopup="dialog" aria-controls="modal-settings">
         <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="10" cy="10" r="2.8"/>
           <path d="M8.5 1.5h3l.5 2 1.2.5 1.8-1 2 2-1 1.8.5 1.2 2 .5v3l-2 .5-.5 1.2 1 1.8-2 2-1.8-1-1.2.5-.5 2h-3l-.5-2-1.2-.5L5 17l-2-2 1-1.8-.5-1.2-2-.5v-3l2-.5.5-1.2L3 5l2-2 1.8 1L8 3.5Z"/>
@@ -96,9 +99,14 @@ const html = `<!doctype html>
           <line x1="6" y1="2.5" x2="6" y2="13.5"/>
         </svg>
       </button>
-      <nav class="nav-tabs" role="tablist">
+      <nav class="nav-tabs" role="tablist" id="collab-tabs" aria-label="协作任务组" hidden>
+        <button type="button" class="nav-tab" data-tab="groups" id="tab-groups" role="tab" aria-selected="false">任务总览<span id="badge-groups" class="tab-count" hidden></span></button>
+        <button type="button" class="nav-tab" data-tab="changes" id="tab-changes" role="tab" aria-selected="false">代码审查</button>
+        <button type="button" class="nav-tab" data-tab="stats" id="tab-stats" role="tab" aria-selected="false">执行统计</button>
+      </nav>
+      <nav class="nav-tabs" role="tablist" id="personal-tabs" aria-label="执行器会话">
         <button type="button" class="nav-tab active" data-tab="tasks" id="tab-tasks" role="tab" aria-selected="true">
-          <span>进度</span><span class="tab-count" id="badge-tasks">0</span>
+          <span id="tab-tasks-label">进度</span><span class="tab-count" id="badge-tasks">0</span>
         </button>
         <button type="button" class="nav-tab" data-tab="diff" id="tab-diff" role="tab" aria-selected="false">
           <span>代码审查</span><span class="tab-count" id="badge-diff">0</span>
@@ -129,6 +137,15 @@ const html = `<!doctype html>
     <div class="turn-jump-popover" id="turn-jump-popover" hidden></div>
   </div>
 
+  <div id="member-bar" hidden>
+    <button type="button" id="btn-member-back" class="btn sm subtle">← 返回协作</button>
+    <button type="button" id="btn-member-switch" aria-controls="member-menu" aria-expanded="false">
+      <span id="member-label"></span><span id="member-pos"></span>
+      <svg class="chev" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
+    </button>
+    <div id="member-menu" class="task-picker-menu" aria-label="切换本组成员" hidden></div>
+  </div>
+
   <div class="panel-error-bar" id="panel-error-bar" role="alert" hidden>
     <span class="panel-error-ico" aria-hidden="true">!</span>
     <span class="panel-error-text" id="panel-error-text"></span>
@@ -155,19 +172,6 @@ const html = `<!doctype html>
 
     <div class="composer-card" id="composer-card">
       <div class="dispatch-defaults" id="dispatch-defaults" hidden>
-        <label for="default-executor" id="default-executor-caption">默认执行器</label>
-        <div class="executor-picker" id="executor-picker">
-          <button type="button" class="inline-trigger" id="default-executor" aria-haspopup="menu" aria-expanded="false"
-            aria-controls="default-executor-menu" aria-labelledby="default-executor-caption default-executor-label">
-            <span class="inline-trigger-label" id="default-executor-label"></span>
-            <svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
-          </button>
-          <div class="task-picker-menu" id="default-executor-menu" role="menu" aria-labelledby="default-executor-caption" hidden>
-            <button type="button" class="task-picker-opt" role="menuitemradio" tabindex="-1" value="ask">派单时询问</button>
-            <button type="button" class="task-picker-opt" role="menuitemradio" tabindex="-1" value="codex">Codex</button>
-            <button type="button" class="task-picker-opt" role="menuitemradio" tabindex="-1" value="opencode">OpenCode</button>
-          </div>
-        </div>
         <button type="button" class="btn sm subtle" id="defaults-cancel" hidden>取消</button>
         <button type="button" class="btn sm primary" id="defaults-save" disabled>保存全局默认</button>
       </div>
@@ -263,7 +267,20 @@ const html = `<!doctype html>
         </svg>组件更新<i id="settings-update-dot" aria-hidden="true" hidden></i>
       </button>
     </div>
-    <div id="automation-policy"></div>
+    <section class="limit-section" aria-labelledby="concurrency-label">
+      <div class="limit-row">
+        <label id="concurrency-label" for="automation-maxConcurrent">最大并发数</label>
+        <div class="limit-stepper">
+          <button type="button" aria-label="减少并发数" id="concurrency-minus">−</button>
+          <div class="limit-value">
+            <input type="number" min="0" max="8" step="1" required id="automation-maxConcurrent" aria-describedby="concurrency-hint">
+            <span aria-hidden="true">自动</span>
+          </div>
+          <button type="button" aria-label="增加并发数" id="concurrency-plus">＋</button>
+        </div>
+      </div>
+      <p id="concurrency-hint">1–8，协作任务超限排队，单派超限提示重试。设为 0 跟随资源模式，节能 2、均衡 3、性能 6。</p>
+    </section>
   </div>
   <div class="modal-foot">
     <span id="settings-feedback" role="status"></span>
@@ -350,6 +367,15 @@ const html = `<!doctype html>
       </div>
       <p id="resource-policy"></p>
     </section>
+    <section class="limit-section" id="resource-reserve" aria-labelledby="reserve-label">
+      <div class="limit-row">
+        <label for="automation-minFreeMiB" id="reserve-label">预留内存（MiB）</label>
+        <input type="number" class="search-input" min="0" max="65536" step="1" required id="automation-minFreeMiB" aria-describedby="reserve-hint">
+        <button type="button" class="btn sm subtle" id="reserve-save" disabled>应用</button>
+      </div>
+      <p id="reserve-hint">可用内存不足时暂停启动排队任务。设为 0 可关闭。</p>
+      <div id="reserve-feedback" role="status"></div>
+    </section>
     <div id="resource-feedback" class="sess-feedback" role="status" hidden></div>
   </div>
   <div class="modal-foot">
@@ -366,6 +392,7 @@ const html = `<!doctype html>
   </div>
   <div class="modal-body" id="modal-sessions-body"></div>
   <div class="modal-foot">
+    <button type="button" class="btn subtle" id="session-batches" hidden>协作记录</button>
     <button type="button" class="btn subtle" id="modal-sessions-refresh">刷新列表</button>
     <button type="button" class="btn primary" id="modal-sessions-ok">完成</button>
   </div>

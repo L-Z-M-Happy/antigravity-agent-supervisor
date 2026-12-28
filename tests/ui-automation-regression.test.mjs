@@ -1,80 +1,66 @@
 import { panelTest } from './panel-harness.mjs';
 
-panelTest('disabling automation retains tightened grants through re-enabling and isolates invalid limits', async ({
+panelTest('memory and concurrency save independently with a shared revision and no duplicate sends', async ({
   $,click,check,get,state,show,wait,flush,intercept,input,
 })=>{
-  state.automationPolicy={enabled:true,confirmEach:false,allowModel:true,allowEffort:true,allowAgent:true,
-    allowWorkspace:true,allowPermission:true,models:{codex:['cx','cx2'],opencode:[]},agents:['plan','build'],
-    maxPermission:'workspace-auto',maxConcurrent:3,minFreeMiB:512,revision:2};
-  state.codexModels=['cx','cx2'].map(id=>({id,displayName:id,efforts:['high']}));
+  state.automationPolicy={maxConcurrent:2,minFreeMiB:512,revision:12};
   show();await flush();
+  let finish;
   intercept((name,args,ok)=>{
     if(name!=='automation_settings')return false;
-    state.automationPolicy={...args.policy,revision:args.policy.revision+1};
-    ok({policy:state.automationPolicy});return true;
+    finish=()=>{
+      state.automationPolicy={...args.policy,revision:args.policy.revision+1};
+      ok({policy:state.automationPolicy});finish=null;
+    };
+    return true;
   });
-  click('#btn-settings');
-  click('#catalog-codex summary');click('#catalog-agents summary');
-  await wait(()=>$('#catalog-codex [value="cx2"]') && $('#catalog-agents [value="build"]'),'grant lists');
-  click('#catalog-codex [value="cx2"]');click('#catalog-agents [value="build"]');
-  click('[name="automation-permission"][value="read-only"]');click('#automation-confirmEach');
-  click('#automation-allowWorkspace');input('#automation-maxConcurrent','2');
-  click('#automation-enabled');click('#settings-save');
-  await wait(()=>!$('#modal-settings').open,'disable');await flush();
-  const tightened=p=>p.models.codex.join()==='cx' && p.agents.join()==='plan' && p.confirmEach &&
-    !p.allowWorkspace && p.maxPermission==='read-only' && p.maxConcurrent===2;
+  click('#btn-settings');input('#automation-maxConcurrent','5');
+  click('#btn-resources');
+  input('#automation-minFreeMiB','65537');click('#reserve-save');
+  check(!get('automation_settings').length && $('#reserve-feedback').innerText,'invalid memory accepted');
+  input('#automation-minFreeMiB','0');click('#reserve-save');
+  await wait(()=>finish,'memory save');
+  $('#reserve-save').click();
+  check(get('automation_settings').length===1,'memory saved twice');
   const first=get('automation_settings')[0].policy;
-  check(!first.enabled && tightened(first),'disable discarded grant changes');
-  click('#btn-settings');click('#automation-enabled');
-  check($('#automation-confirmEach').checked && $('[name="automation-permission"][value="read-only"]').checked,
-    're-enabled with old permissions');
+  check(first.maxConcurrent===2 && first.minFreeMiB===0 && first.revision===12,'memory applied unsaved concurrency');
+  finish();
+  await wait(()=>$('#reserve-feedback').innerText.includes('已应用'),'memory receipt');
+  input('#automation-minFreeMiB','32');click('#resource-close');
+  click('#btn-resources');
+  check($('#automation-minFreeMiB').value==='0','unapplied memory edit leaked');
+  click('#resource-close');
+  check(!$('#settings-save').disabled && $('#automation-maxConcurrent').value==='5','concurrency draft lost');
   click('#settings-save');
-  await wait(()=>!$('#modal-settings').open,'enable');await flush();
+  await wait(()=>finish,'concurrency save');
   const second=get('automation_settings')[1].policy;
-  check(second.enabled && tightened(second),'re-enable restored broader grants');
-
-  click('#btn-settings');click('#automation-allowAgent');
-  input('#automation-maxConcurrent','9');input('#automation-minFreeMiB','768');
-  click('#automation-enabled');
-  check($('#settings-feedback').innerText.includes('并发数无效') && !$('#settings-save').disabled,
-    'hidden invalid input blocks disabling or disappears silently');
-  click('#settings-save');
-  await wait(()=>!$('#modal-settings').open,'safe disable');
-  const third=get('automation_settings')[2].policy;
-  check(!third.enabled && !third.allowAgent && third.minFreeMiB===768 && tightened(third),
-    'invalid concurrent limit changed other settings');
+  check(second.minFreeMiB===0 && second.maxConcurrent===5 && second.revision===13,'concurrency overwrote memory');
+  finish();
+  await wait(()=>!$('#modal-settings').open,'save receipt');
 });
 
-panelTest('switching to an empty executor survives refresh after disabling automation with history', async ({
-  $,click,check,get,state,task,show,wait,flush,intercept,
+panelTest('switching to an empty executor survives refresh with completed group history', async ({
+  $,click,check,get,state,task,show,wait,flush,
 })=>{
   const config={executor:'codex',model:'cx',role:'review',permission:'read-only',agent:'',effort:'high',
-    mode:'read-only',workspace:'auto',codexSandbox:'read-only',codexApproval:'never',policyRevision:2,settingsRevision:1};
-  state.automationPolicy={enabled:false,revision:3};
+    mode:'read-only',workspace:'auto',codexSandbox:'read-only',codexApproval:'never',schemaVersion:2,settingsRevision:1};
+  state.automationPolicy={maxConcurrent:3,minFreeMiB:512,revision:3};
   state.tasks=[{...task,mode:'read-only',automation:config,instanceId:'old-id'}];
   state.batches=[{batchId:'old',title:'Done',status:'completed',createdMs:1,totalTokens:0,revision:1,tasks:[]}];
   show();await flush();
-  intercept((name,args,ok)=>{
-    if(name!=='save_settings')return false;
-    state.settings={...state.settings,executor:args.executor,updatedMs:2};
-    ok({settings:state.settings});return true;
-  });
   click('#btn-exec-opencode');
   check($('#exec-switch').dataset.active==='opencode','did not activate immediately');
   await wait(()=>get('poll_state').some(r=>r.inspect_executor==='opencode'),'OpenCode catalog');await flush();
-  const saves=get('save_settings');
-  check($('#exec-switch').dataset.active==='opencode' && saves.length===1 && saves[0].scope==='chat' &&
-    saves[0].executor==='opencode' && saves[0].settings_revision===1,'switched back or changed defaults');
+  check($('#exec-switch').dataset.active==='opencode' && !get('save_settings').length,'switched back or changed defaults');
 });
 
-panelTest('empty executor previews never modify settings used by active groups or enabled automation', async ({
+panelTest('empty executor previews never modify settings with or without active groups', async ({
   $,click,check,get,state,show,wait,flush,
 })=>{
-  state.automationPolicy={enabled:false,revision:2};
+  state.automationPolicy={maxConcurrent:0,minFreeMiB:512,revision:2};
   state.batches=[{batchId:'live',title:'Live',status:'queued',createdMs:1,totalTokens:0,revision:2,tasks:[]}];
-  for (const enabled of [false,true]) {
-    state.automationPolicy.enabled=enabled;
-    if(enabled)state.batches=[];
+  for (const ongoing of [true,false]) {
+    if(!ongoing)state.batches=[];
     show();await flush();
     for(const cli of ['opencode','codex']){
       const before=get('poll_state').length;
@@ -86,11 +72,34 @@ panelTest('empty executor previews never modify settings used by active groups o
   }
 });
 
+panelTest('resource edits permit continuing a collaboration task while single overrides keep composer controls',async({
+  $,click,check,input,state,task,show,flush,get,wait,
+})=>{
+  const config={executor:'codex',model:'cx',role:'review',permission:'read-only',agent:'',effort:'high',
+    mode:'read-only',workspace:'auto',codexSandbox:'read-only',codexApproval:'never',schemaVersion:2,settingsRevision:1};
+  state.automationPolicy={maxConcurrent:1,minFreeMiB:512,revision:1};
+  state.tasks=[{...task,mode:'read-only',automation:config,instanceId:'group'}];
+  show();await flush();
+  check($('#btn-pick-model').disabled,'group config not pinned');
+  input('#composer-input','continue');
+  state.automationPolicy={maxConcurrent:5,minFreeMiB:0,revision:22};
+  show();await flush();
+  click('#composer-send');await wait(()=>get('continue_task').length,'continue after changing resources');
+  const sent=get('continue_task')[0];
+  check(sent.expected_instance_id==='group' && !('model' in sent),'changed task target');
+  state.tasks=[{...task,dispatchId:'single',instanceId:'single-id',nativeSessionId:'single-session',
+    automation:{...config,single:true}}];
+  state.focusDispatchId='single';
+  show();await flush();
+  check(!$('#btn-pick-model').disabled && $('#composer-policy').hidden &&
+    !$('.hero-meta-line').innerText.includes('协作任务'),'single dispatch received group restrictions');
+});
+
 panelTest('missing workspace allows scoped stop and dismiss, even after a stale confirmation',async({
   $,click,check,get,state,show,wait,flush,intercept,
 })=>{
-  const batch={batchId:'live',title:'Live',status:'awaiting',createdMs:1,totalTokens:0,revision:3,tasks:[]};
-  state.batches=[batch];show();await flush();
+  const batch={batchId:'live',title:'Live',status:'queued',createdMs:1,totalTokens:0,revision:3,tasks:[]};
+  state.batches=[batch];state.batch=batch;show();await flush();delete state.batch;
   let latest={...batch,status:'running',revision:4};
   intercept((name,args,ok,fail)=>{
     if(name==='poll_state'){fail('工作目录不存在');return true;}
@@ -144,7 +153,7 @@ panelTest('a delayed stopping-group status cannot overwrite another conversation
   $,click,check,state,show,send,wait,flush,intercept,
 })=>{
   const original={batchId:'job',title:'Original A',status:'stopping',createdMs:1,totalTokens:0,revision:4,tasks:[]};
-  state.batches=[original];show();await flush();
+  state.batches=[original];state.batch=original;show();await flush();delete state.batch;
   let respond;
   intercept((name,args,ok)=>{
     if(name!=='batch_control' || args.action!=='status')return false;
@@ -153,9 +162,54 @@ panelTest('a delayed stopping-group status cannot overwrite another conversation
   click('[data-batch-action=status]');await wait(()=>respond,'pending status request');
   check($('[data-batch-action=status]').disabled,'concurrent status request enabled');
   state.conversationId=state.settings.conversationId='B';
-  state.batches=[{...original,title:'Replacement B'}];
+  state.batches=[{...original,title:'Replacement B'}];state.batch=state.batches[0];
   send({method:'ui/notifications/host-context-changed',params:{conversationId:'B',cwd:state.activeCwd}});
   show();await flush();respond();await flush();
   check($('.batch-card').innerText.includes('Replacement B') && $('.batch-card .badge').innerText==='停止中' &&
     !$('.batch-card').innerText.includes('Original A'),'stale receipt crossed scope');
+});
+
+panelTest('host group opens in the overview, rejects older polls and returns from the member to its own group',async({
+  $,click,check,state,task,show,flush,wait,intercept,send,
+})=>{
+  const member={...task,batchId:'old',instanceId:'m1',dispatchId:'member',executor:'opencode',nativeSessionId:'old-session'};
+  const config={executor:'opencode',model:'demo/oc',effort:'high',role:'plan',permission:'read-only',mode:'read-only',
+    agent:'plan',workspace:'auto',schemaVersion:2,settingsRevision:1};
+  const old={batchId:'old',status:'completed',revision:3,title:'old plan',createdMs:1,totalTokens:0,
+    tasks:[{id:'first',config,dispatchId:'member',instanceId:'m1',status:'completed',dependsOn:[],prompt:'',result:'done'}]};
+  const recent={batchId:'new',status:'awaiting',revision:8,title:'new plan',createdMs:5,totalTokens:0,
+    tasks:[{id:'second',config,dispatchId:'other',status:'awaiting',dependsOn:[],prompt:'inspect'}]};
+  state.tasks=[task,member];
+  state.batches=[old];
+  show();await flush();
+  check($('#tab-tasks-label').innerText==='进度','history permanently occupied progress');
+  click('#tab-native');
+  let release;
+  intercept((name,args,ok)=>{
+    if(name!=='poll_state' || release)return false;
+    release=()=>ok({...state,batches:[old],batch:undefined});
+    return true;
+  });
+  click('#btn-refresh');
+  await wait(()=>release,'prior poll');
+  state.batches=[recent,old];state.batch=recent;
+  show();await flush();
+  check($('#exec-switch').dataset.active==='collab' && $('#tab-groups').classList.contains('active') &&
+    $('.batch-card[data-batch-id="new"]')?.open,'missing host launch');
+  delete state.batch;
+  release();await flush();
+  check($('.batch-card[data-batch-id="new"]')?.open,'stale response hid the confirmation');
+  click('.batch-history summary');
+  await wait(()=>$('.batch-card[data-batch-id="old"]'),'old group');
+  click('.batch-card[data-batch-id="old"] summary');
+  await wait(()=>$('.batch-card[data-batch-id="old"] [data-batch-action="view"]'),'member');
+  click('.batch-card[data-batch-id="old"] [data-batch-action="view"]');
+  await flush();
+  check($('#exec-switch').dataset.active==='opencode' && !$('#member-bar').hidden &&
+    $('#batch-groups').hidden && $('#btn-member-back').offsetWidth,'did not activate selected member');
+  click('#btn-member-back');
+  await wait(()=>!$('#batch-groups').hidden && $('.batch-card[data-batch-id="old"]')?.open,'member group not restored');
+  send({method:'ui/notifications/host-context-changed',params:{conversationId:'B',cwd:state.activeCwd}});
+  await flush();
+  check($('#batch-groups').hidden && !$('#batch-groups').textContent.includes('old plan'),'group leaked while switching chats');
 });

@@ -28,7 +28,7 @@ async function wait(predicate,label) {
 function fixture(t) {
   const data=mkdtempSync(join(temp,'case-'));
   const scope={conversationId:'A',cwd:data};
-  const policy={enabled:true,confirmEach:false,maxConcurrent:2,minFreeMiB:0,revision:11};
+  const policy={confirmEach:false,maxConcurrent:2,minFreeMiB:0,revision:11};
   const launched=[],stopped=[],finished=[],connections=[];
   const connect=(overrides={})=>{
     const store=new SupervisorStore(data);
@@ -62,11 +62,18 @@ function fixture(t) {
       finished:(s,g)=>finished.push(g),
       ...overrides,
     });
+    // These scheduling tests approve via the same transition as the panel.
+    const submit=manager.submit.bind(manager);
+    manager.submit=(bound,request)=>{
+      const b=submit(bound,request);
+      return b.status==='awaiting' && !policy.confirmEach
+        ? manager.control(bound,b.batchId,'approve',b.revision) : b;
+    };
     const input=(batchId,n=2)=>{
       const config={executor:'codex',model:'demo',effort:'high',permission:'read-only',workspace:'auto',
         agent:'',role:'review',mode:'read-only',codexSandbox:'read-only',codexApproval:'never',
-        policyRevision:policy.revision,settingsRevision:store.getChatSettings(scope.conversationId).updatedMs};
-      return {batchId,title:'Review',requestFingerprint:'fingerprint-'+batchId,requireConfirmation:false,
+        schemaVersion:2,settingsRevision:store.getChatSettings(scope.conversationId).updatedMs};
+      return {batchId,title:'Review',requestFingerprint:'fingerprint-'+batchId,
         tasks:Array.from({length:n},(_,i)=>({id:''+i,dispatchId:batchId+'-'+i,prompt:'secret prompt '+i,config,dependsOn:[],notifyParent:true}))};
     };
     const finish=(did,status='completed',tokens=10)=>{
@@ -163,7 +170,7 @@ test('cycles, missing references, overlarge requests and stale settings are reje
   assert.deepEqual(manager.list(scope),[]);
   policy.confirmEach=true;
   manager.submit(scope,input('stale'));
-  policy.revision++;
+  store.saveChatSettings('A',{codexSandbox:'read-only'});
   assert.throws(()=>action('stale','approve'),/授权/);
   manager.submit(scope,input('changed'));
   store.saveChatSettings('A',{workspaceMode:'worktree'});
@@ -216,7 +223,7 @@ test('memory guard, confirmation-time capacity, and revocation are rechecked ins
   a.store.createDispatch(a.row('manual'));
   assert.throws(confirm,/并发/);
   a.finish('manual');
-  policy.revision++;
+  a.store.saveChatSettings('A',{codexSandbox:'read-only'});
   assert.throws(confirm,/授权/);
   await wait(()=>a.group('held').status==='stopping','revocation');
   a.manager.wake();
@@ -252,7 +259,7 @@ test('revoked waiting plans expire, release update blocks, and dismiss drops his
   manager.submit(scope,input('awaiting'));
   assert.ok(store.batchRows.isBusy());
   assert.throws(()=>action('awaiting','dismiss'),/停止/);
-  policy.enabled=false;
+  store.saveChatSettings('A',{codexSandbox:'read-only'});
   manager.wake();
   await wait(()=>group('awaiting').status==='aborted','invalidated');
   assert.ok(group('awaiting').tasks.every(t=>!t.prompt));
@@ -260,7 +267,6 @@ test('revoked waiting plans expire, release update blocks, and dismiss drops his
   action('awaiting','dismiss');
   assert.equal(manager.list(scope).length,0);
   assert.equal(launched.length,0);
-  policy.enabled=true;
   manager.submit(scope,input('expired'));
   const g=store.batchRows.get('expired');
   g.createdMs-=3600000;store.batchRows.save(g);
@@ -325,7 +331,7 @@ test('revocation withdraws queued work and preserves independently running tasks
   policy.maxConcurrent=1;
   a.manager.submit(scope,a.input('revoked'));
   await wait(()=>a.group('revoked').tasks[0].status==='running','first running');
-  policy.enabled=false;
+  a.store.saveChatSettings('A',{codexSandbox:'read-only'});
   a.manager.wake();
   await wait(()=>a.group('revoked').tasks[1].status==='aborted','queue withdrawn');
   assert.equal(a.store.batchRows.booked(),1);
@@ -355,4 +361,21 @@ test('the window that confirmed a directory receives stop intents issued by the 
   owner.manager.wake();
   await wait(()=>!owner.store.batchRows.isBusy(),'group released');
   assert.equal(stopped[0],id);
+});
+
+test('a tighter resource limit during a slow start requeues the reservation without losing the task',async t=>{
+  const {scope,policy,connect,launched}=fixture(t);
+  let first=true;
+  const a=connect({launch:async(...args)=>{
+    if(first){first=false;policy.minFreeMiB=Number.MAX_SAFE_INTEGER;}
+    return a.launch(...args);
+  }});
+  a.manager.submit(scope,a.input('delayed',1));
+  await wait(()=>a.group('delayed').message?.includes('内存'),'requeued');
+  assert.equal(a.group('delayed').tasks[0].status,'queued');
+  assert.equal(a.store.batchRows.booked(),0);
+  policy.minFreeMiB=0;a.manager.wake();
+  await wait(()=>launched.length===1,'one launch after recovery');
+  a.finish('delayed-0');
+  await wait(()=>a.group('delayed').status==='completed','complete');
 });

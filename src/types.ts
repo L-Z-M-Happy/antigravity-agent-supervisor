@@ -249,7 +249,7 @@ export interface ModelDescriptor {
 }
 
 export interface OpenCodeCapabilities {
-  agents: Array<{ id: string; name: string; mode?: string; description?: string }>;
+  agents: Array<{ id: string; name: string; mode?: string; description?: string; model?: string; variant?: string }>;
   commands: Array<{ name: string; description?: string }>;
   skills: Array<{ id: string; name: string; description?: string }>;
   mcps: Array<{ name: string; status?: string }>;
@@ -303,7 +303,26 @@ export interface GlobalDefaults {
   opencodeAgent: string;
 }
 
-export interface DispatchRecord {
+export interface ReviewTarget {
+  memberId: string;
+  dispatchId: string;
+  instanceId: string;
+  version: string;
+  turn: number;
+}
+
+export interface TurnMetadata {
+  batchMemberId?: string;
+  effectiveSandbox?: CodexSandbox;
+  effectiveApproval?: CodexApproval;
+  reviewTarget?: ReviewTarget;
+  reviewStale?: boolean;
+  resultStale?: boolean;
+  memberQueued?: boolean;
+  outputVersion?: string;
+}
+
+export interface DispatchRecord extends TurnMetadata {
   automation?: ResolvedAutomation;
   batchId?: string;
   /** A durable native revert is staged or still awaiting verification. */
@@ -329,6 +348,8 @@ export interface DispatchRecord {
   workspaceKind: WorkspaceKind;
   /** Bound at creation. Never derive a missing binding from a path during resume. */
   worktreeIdentity?: string;
+  /** Preserve the original directory binding after one-off model overrides expire. */
+  sourceIdentity?: string;
   workspaceModeRequested: WorkspaceMode | '';
   baseCommit: string;
   model: string;

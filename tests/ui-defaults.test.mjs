@@ -20,8 +20,9 @@ panelTest('a bound model picker saves only its own model, policy and reasoning l
     ['opencode', {opencode_policy:'custom', opencode_model:'demo/oc', opencode_variant:'max'}],
     ['codex', {codex_policy:'custom', codex_model:'demo-cx', codex_effort:'high'}],
   ]) {
-    state.settings.executor = executor;
     show(); await flush();
+    click('#btn-exec-'+executor);
+    await flush();
     click('#btn-pick-model');
     check($('[data-save-as-global]').textContent.includes('默认模型'), 'scope unclear');
     const index = get('save_settings').length;

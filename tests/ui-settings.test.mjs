@@ -146,8 +146,7 @@ panelTest('native permission edits preserve OpenCode focus and drafts, with or w
   const frame=document.querySelector('iframe');
   frame.width=360;
   frame.height=520;
-  state.settings.executor='opencode';
-  show(); await flush();
+  click('#btn-exec-opencode'); await flush();
   const text='One\nTwo\nThree\nFour\nFive\nSix';
   input('#composer-input',text);
   click('#tab-native');
@@ -200,7 +199,7 @@ panelTest('before the first dispatch the dock edits defaults, with separate conf
   state.codexModels=[{id:'test-cx',displayName:'Test Codex',efforts:['low','high']}];
   send({method:'ui/notifications/host-context-changed',params:{conversationId:null,cwd:state.activeCwd}});
   show();await flush();
-  check(!$('#composer-dock').hidden && !$('#dispatch-defaults').hidden,'missing initial settings');
+  check(!$('#composer-dock').hidden && $('#dispatch-defaults').hidden && !$('#default-executor'),'initial settings clutter');
   check($('.composer-input-row').hidden && $('#composer-input').disabled && $('#composer-file').disabled &&
     $('#composer-send').disabled && $('#composer-attach').disabled && $('#btn-composer-mode').hidden,'messaging enabled');
   const file=new DataTransfer();
@@ -213,7 +212,7 @@ panelTest('before the first dispatch the dock edits defaults, with separate conf
   $('#effort-track').dispatchEvent(new KeyboardEvent('keydown',{key:'End'}));
   click('#btn-exec-extra');
   click('#btn-workspace');
-  for(const sel of ['#default-executor','#defaults-cancel','#defaults-save','#btn-pick-model','#effort-track','#btn-exec-extra','#btn-codex-perm']) {
+  for(const sel of ['#defaults-cancel','#defaults-save','#btn-pick-model','#effort-track','#btn-exec-extra','#btn-codex-perm']) {
     const r=$(sel).getBoundingClientRect();
     check(r.width && r.left>=0 && r.right<=321 && r.bottom<=480,'clipped '+sel);
   }
@@ -265,12 +264,10 @@ panelTest('previewing OpenCode leaves ask intact, and only explicit saves affect
   click('#btn-exec-opencode');
   await wait(()=>get('poll_state').some(a=>a.inspect_executor==='opencode' && a.conversation_id==='_global'),'preview requested');
   await flush();
-  check($('#default-executor').value==='ask' && $('#defaults-save').disabled && $('#btn-codex-perm').hidden,'preview changed defaults');
+  check(!$('#default-executor') && $('#dispatch-defaults').hidden && $('#defaults-save').disabled && $('#btn-codex-perm').hidden,'preview changed defaults');
   click('#btn-exec-extra');click('[data-pick-agent="plan"]');
   click('#defaults-cancel');
   check($('#exec-extra-label').textContent.includes('build') && !get('save_settings').length,'cancel persisted');
-  click('#default-executor');
-  click('#default-executor-menu [value="opencode"]');
   click('#btn-pick-model');click('[data-pick-model="provider/test"]');
   click('#btn-exec-extra');click('[data-pick-agent="plan"]');
   $('#effort-track').dispatchEvent(new KeyboardEvent('keydown',{key:'End'}));
@@ -279,7 +276,7 @@ panelTest('previewing OpenCode leaves ask intact, and only explicit saves affect
   intercept((name,args,ok)=>{
     if(name!=='save_settings')return false;
     Object.assign(state.settings,{opencodeModel:args.opencode_model,opencodePolicy:args.opencode_policy,
-      opencodeAgent:args.opencode_agent,opencodeVariant:args.opencode_variant,executor:args.executor,updatedMs:2});
+      opencodeAgent:args.opencode_agent,opencodeVariant:args.opencode_variant,updatedMs:2});
     ok({settings:state.settings,globalDefaults:state.globalDefaults});
     return true;
   });
@@ -287,7 +284,7 @@ panelTest('previewing OpenCode leaves ask intact, and only explicit saves affect
   await wait(()=>get('save_settings').length,'explicit save');
   await flush();
   const [a]=get('save_settings');
-  check(a.scope==='global' && a.executor==='opencode' && a.opencode_model==='provider/test' &&
+  check(a.scope==='global' && !('executor' in a) && a.opencode_model==='provider/test' &&
     a.opencode_agent==='plan' && a.opencode_variant==='max' && !('codex_sandbox' in a),'OpenCode settings not saved');
   click('#btn-workspace');click('#btn-exec-codex');click('#btn-exec-extra');
   state.conversationId='B';
@@ -299,51 +296,27 @@ panelTest('previewing OpenCode leaves ask intact, and only explicit saves affect
   check($('#exec-extra-label').textContent.includes('标准') && get('save_settings').length===1,'unsaved defaults leaked into chat');
 });
 
-panelTest('the default executor menu opens upward, keeps keyboard focus and never saves on dismissal', async ({
-  $,click,check,state,show,send,flush,get,
+panelTest('the executor tabs select a manual destination without changing conversation defaults', async ({
+  $,click,check,state,show,wait,input,flush,get,
 })=>{
   const frame=document.querySelector('iframe');
   frame.width=320;
   frame.height=480;
-  state.conversationId=state.settings.conversationId='_global';
-  state.settings.executor='ask';
-  send({method:'ui/notifications/host-context-changed',params:{conversationId:null,cwd:state.activeCwd}});
+  state.settings.executor='opencode'; // Legacy preference is not a routing instruction.
   show();await flush();
-  const trigger=$('#default-executor'), menu=$('#default-executor-menu');
-  const focus=()=>trigger.ownerDocument.activeElement;
-  const key=key=>focus().dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
-  click('#btn-workspace');
-  click('#default-executor');
-  check(trigger.getAttribute('aria-expanded')==='true' && !menu.hidden && focus().value==='ask','wrong opening focus');
-  check(menu.querySelectorAll('[aria-checked="true"]').length===1 && focus().getAttribute('aria-checked')==='true','wrong checkmark');
-  const box=menu.getBoundingClientRect();
-  check(box.width>0 && box.left>=0 && box.right<=frame.clientWidth && box.top>=0 &&
-    box.bottom<=trigger.getBoundingClientRect().top,'menu clipped or covering bottom controls');
-  check($('#defaults-save').getBoundingClientRect().top<trigger.getBoundingClientRect().bottom,'narrow toolbar wrapped');
-  key('ArrowUp');
-  check(focus().value==='opencode' && trigger.value==='ask','navigation changed the selected executor');
-  show();await flush();
-  check(focus().value==='opencode' && !menu.hidden,'poll interrupted navigation');
-  key('Escape');
-  check(menu.hidden && focus()===trigger && trigger.value==='ask','escape did not restore focus');
-  key('ArrowDown'); key('End');
-  focus().click();
-  check(menu.hidden && focus()===trigger && $('#default-executor-label').textContent==='OpenCode' &&
-    $('#exec-switch').dataset.active==='opencode','selecting a default did not preview it');
-  click('#default-executor');
-  click('#btn-pick-model');
-  check(menu.hidden && !$('#composer-popover').hidden,'model and default menus overlap');
-  click('#default-executor');
-  check(!menu.hidden && $('#composer-popover').hidden,'old model menu still open');
-  click('#pane-inner');
-  check(menu.hidden && trigger.getAttribute('aria-expanded')==='false','outside click did not dismiss');
-  click('#defaults-cancel');
-  check(trigger.value==='ask' && $('#defaults-save').disabled && !get('save_settings').length,'cancel wrote defaults');
-  click('#default-executor');
-  state.conversationId=state.settings.conversationId='B';
-  send({method:'ui/notifications/host-context-changed',params:{conversationId:'B',cwd:state.activeCwd}});
-  show();await flush();
-  check(menu.hidden && $('#dispatch-defaults').hidden && !get('save_settings').length,'menu survived binding');
+  check(!$('#default-executor') && !$('#executor-picker') && !$('#default-executor-menu'),'retired controls still present');
+  check($('#btn-exec-codex').getAttribute('aria-pressed')==='true','stale default executor used');
+  input('#composer-input','park Codex draft');
+  click('#btn-exec-opencode');await flush();
+  check(!$('#composer-input').value && $('#exec-switch').dataset.active==='opencode','draft crossed to another CLI');
+  click('#btn-exec-codex');await flush();
+  check($('#composer-input').value==='park Codex draft','Codex draft lost');
+  click('#btn-exec-opencode');await flush();
+  input('#composer-input','manual');
+  click('#composer-send');
+  await wait(()=>get('open_supervisor').length,'manual dispatch');
+  check(get('open_supervisor')[0].executor==='opencode' && !get('set_executor').length &&
+    !get('save_settings').length,'executor preference persisted or wrong destination');
 });
 
 panelTest('a second panel changing the selected model invalidates stale effort choices before saving',async ({

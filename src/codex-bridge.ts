@@ -52,6 +52,8 @@ export interface ActiveCodexTurn {
 
 export interface CodexTurnCallbacks {
   onSessionReady: (threadId: string, turnId: string) => void;
+  onPermissions?: (sandbox?:CodexSandbox,approval?:CodexApproval) => void;
+  onModel?: (model: string, effort?: string) => void;
   onEvent: (event: TimelineEvent) => void;
   onPlanUpdate?: (steps: PlanStep[], explanation?: string) => void;
   onDiffs: (diffs: DiffFile[]) => void;
@@ -75,7 +77,7 @@ export interface CodexTurnOptions {
   sandbox?: CodexSandbox;
   approval?: CodexApproval;
   permissionProfile?: PermissionProfile;
-  assertBeforePrompt?: () => void;
+  assertBeforePrompt?: () => void | false | Promise<void | false>;
   inheritedPermissions?: Pick<ChatSettings, 'codexSandbox' | 'codexApproval'>;
   permissionCwd?: string;
   resumeSessionId?: string;
@@ -236,7 +238,11 @@ interface ThreadAck {
   };
 }
 
-function verifyAutomatedThread(opts: CodexTurnOptions, response: ThreadAck): void {
+function verifyAutomatedThread(
+  opts: CodexTurnOptions,
+  response: ThreadAck,
+  defaults?: ReturnType<typeof permissionDefaults>,
+): void {
   if (specialCodexMode(opts.effort || response.reasoningEffort || '')) {
     throw new Error('Codex 自动调度不能启用 ultra 或 persistent，请改用普通推理档。');
   }
@@ -245,15 +251,20 @@ function verifyAutomatedThread(opts: CodexTurnOptions, response: ThreadAck): voi
   }
   const sandbox = response.sandbox;
   const readOnly = opts.permissionProfile === 'read-only';
-  const auto = opts.permissionProfile === 'workspace-auto';
-  const validApproval = readOnly || auto
-    ? opts.approval === 'never'
-    : opts.permissionProfile === 'workspace-safe' && (opts.approval === 'on-request' || opts.approval === 'untrusted');
-  if (!validApproval || response.approvalPolicy !== opts.approval || response.approvalsReviewer !== 'user' ||
-      opts.mode !== (readOnly ? 'read-only' : 'write') || opts.sandbox !== (readOnly ? 'read-only' : 'workspace-write') ||
-      sandbox?.networkAccess !== false || (readOnly ? sandbox.type !== 'readOnly' :
-        sandbox.type !== 'workspaceWrite' || !Array.isArray(sandbox.writableRoots) || sandbox.writableRoots.length ||
-        !sandbox.excludeSlashTmp || !sandbox.excludeTmpdirEnvVar)) {
+  const expectedSandbox = opts.sandbox === 'inherit' ? defaults?.defaultSandbox : opts.sandbox;
+  const expectedApproval = opts.approval === 'inherit' ? defaults?.defaultApproval : opts.approval;
+  // A missing CLI value is resolved at thread creation. Do not treat an
+  // unrequested full-access or no-approval acknowledgement as a safe default.
+  const validApproval = expectedApproval ? response.approvalPolicy === expectedApproval
+    : response.approvalPolicy === 'on-request' || response.approvalPolicy === 'untrusted';
+  const validSandbox = readOnly
+    ? sandbox?.type === 'readOnly' && sandbox.networkAccess === false
+    : expectedSandbox === 'danger-full-access'
+      ? sandbox?.type === 'dangerFullAccess'
+      : (!expectedSandbox || expectedSandbox === 'workspace-write') && sandbox?.type === 'workspaceWrite' &&
+        sandbox.networkAccess === false && Array.isArray(sandbox.writableRoots) && sandbox.writableRoots.length === 0 &&
+        sandbox.excludeSlashTmp === true && sandbox.excludeTmpdirEnvVar === true;
+  if (!validApproval || !validSandbox || response.approvalsReviewer !== 'user') {
     throw new Error('Codex 未确认自动任务的沙盒或审批策略，已阻止发送。');
   }
   if (!opts.model || response.model !== opts.model || !response.cwd ||
@@ -1758,10 +1769,15 @@ export class CodexBridge {
         }
         send({ method: 'initialized' });
 
-        // Check before supplying thread overrides. The thread response only
-        // confirms our overrides and cannot tell us what defaults they replaced.
+        // An old automation profile must never silently inherit broader access.
         const source = opts.inheritedPermissions;
-        if (opts.permissionProfile && opts.mode === 'write' && source &&
+        if (opts.permissionProfile && (opts.permissionProfile !== (readOnly ? 'read-only' : 'native') ||
+            (readOnly ? opts.mode !== 'read-only' || opts.sandbox !== 'read-only' || opts.approval !== 'never'
+              : !source || source.codexSandbox !== opts.sandbox || source.codexApproval !== opts.approval))) {
+          throw new Error('Codex 权限与侧栏设置不符，请核对后重新派单。');
+        }
+        let defaults: ReturnType<typeof permissionDefaults> | undefined;
+        if (opts.permissionProfile === 'native' && source &&
             (source.codexSandbox === 'inherit' || source.codexApproval === 'inherit')) {
           // The original project and its isolated worktree can load different policies.
           for (const cwd of new Set([opts.permissionCwd || opts.workdir, opts.workdir])) {
@@ -1770,9 +1786,15 @@ export class CodexBridge {
               finish('aborted');
               return;
             }
-            assertCodexWriteDefaults(source, permissionDefaults(config), {
+            const current = permissionDefaults(config);
+            assertCodexWriteDefaults(source, current, {
               mode: opts.mode, codexSandbox: opts.sandbox ?? 'inherit', codexApproval: opts.approval ?? 'inherit',
             });
+            if (defaults && ((source.codexSandbox === 'inherit' && defaults.defaultSandbox !== current.defaultSandbox) ||
+                (source.codexApproval === 'inherit' && defaults.defaultApproval !== current.defaultApproval))) {
+              throw new Error('Codex 工作树和原项目的默认权限不一致，请在侧栏明确选择沙盒与审批策略。');
+            }
+            defaults = current;
           }
         }
 
@@ -1802,11 +1824,16 @@ export class CodexBridge {
         if (!threadRes.thread?.id || (threadId && threadRes.thread.id !== threadId)) {
           throw new Error('Codex 未返回匹配的原生会话 ID。');
         }
-        if (opts.permissionProfile) verifyAutomatedThread(opts, threadRes);
+        if (opts.permissionProfile) verifyAutomatedThread(opts, threadRes, defaults);
         if (readOnly && ((threadRes.sandbox && threadRes.sandbox.type !== 'readOnly') ||
             (threadRes.approvalPolicy != null && threadRes.approvalPolicy !== 'never'))) {
           throw new Error('Codex 返回的权限与只读保护不符，已阻止启动。');
         }
+        const observed = threadRes.sandbox?.type;
+        const approval = threadRes.approvalPolicy;
+        callbacks.onPermissions?.(observed==='readOnly'?'read-only':observed==='workspaceWrite'?'workspace-write':
+          observed==='dangerFullAccess'?'danger-full-access':undefined,
+          approval==='never'||approval==='on-request'||approval==='untrusted'?approval:undefined);
         threadId = threadRes.thread.id;
 
         const turnParams: Record<string, unknown> = {
@@ -1817,11 +1844,13 @@ export class CodexBridge {
         if (opts.effort) turnParams.effort = opts.effort;
         if (approvalPolicy) turnParams.approvalPolicy = approvalPolicy;
         if (readOnly) turnParams.sandboxPolicy = { type: 'readOnly', networkAccess: false };
-        else if (opts.permissionProfile) turnParams.sandboxPolicy = {
-          type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true,
-        };
         if (effectiveServiceTier) turnParams.serviceTier = effectiveServiceTier;
-        opts.assertBeforePrompt?.();
+        const permit=opts.assertBeforePrompt?.();
+        if ((permit instanceof Promise ? await permit : permit) === false ||
+            interrupted || finished || this.processes.closing) {
+          finish('aborted');
+          return;
+        }
         earlyMessages = [];
         const turnRes = (await call('turn/start', turnParams)) as { turn: { id: string } };
         if (interrupted || finished || this.processes.closing) {
@@ -1830,6 +1859,9 @@ export class CodexBridge {
         }
         if (!turnRes.turn?.id) throw new Error('Codex 未返回轮次 ID。');
         turnId = turnRes.turn.id;
+        // Explicit turn overrides take precedence over the resumed thread's defaults.
+        const actualModel = opts.model || threadRes.model;
+        if (actualModel) callbacks.onModel?.(actualModel, opts.effort || threadRes.reasoningEffort || undefined);
         callbacks.onSessionReady(threadId, turnId);
         const buffered = earlyMessages;
         earlyMessages = null;

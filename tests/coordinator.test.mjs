@@ -239,7 +239,7 @@ test('an external dispatch without an explicit CLI keeps the original directory 
   const panel = { ...scope, cwd: other, fromUi: true, expectedInstanceId: store.getDispatch('no-name').instanceId };
   const started = await c.confirmPendingDispatch('no-name', 'opencode', panel);
   assert.equal(started.executor, 'opencode');
-  assert.equal(store.getChatSettings(scope.conversationId).executor, 'opencode');
+  assert.equal(store.getChatSettings(scope.conversationId).executor, 'codex');
   done('no-name');
 });
 
@@ -253,7 +253,8 @@ test('first host dispatch uses confirmed defaults and respects an explicit execu
       opencodePolicy: 'custom', opencodeModel: 'provider/demo-oc', opencodeVariant: 'max', opencodeAgent: 'plan',
     },
   });
-  await submit('first', { executor: undefined });
+  assert.equal((await submit('unspecified', {executor:undefined})).status,'pending');
+  await submit('first', { executor:'codex' });
   const cx = turns.get('first').opts;
   assert.deepEqual([cx.model, cx.effort, cx.sandbox, cx.approval], ['demo-cx', 'high', 'read-only', 'never']);
   done('first');
@@ -339,8 +340,8 @@ test('refresh follows a visible executor or a scoped focus without changing disp
     for (const [args, name] of [
       [view, executor],
       [{ ...view, inspectExecutor: preferred }, preferred],
-      [{ ...view, conversationId: 'other-chat' }, preferred],
-      [{ ...view, cwd: other }, preferred],
+      [{ ...view, conversationId: 'other-chat' }, 'codex'],
+      [{ ...view, cwd: other }, 'codex'],
     ]) {
       const snap = await c.buildSnapshot({ ...args, refreshCapabilities: true });
       assert.deepEqual(calls.splice(0), [{ name, force: true }]);
@@ -1193,13 +1194,17 @@ function automationFixture(t, {confirmEach = true, count = 1, write = false, max
     status:{available:true, defaultModel:'demo', ...defaults}, models:[{id:'demo',efforts:['high']}], fetchedAtMs:1,
   });
   c.codex.readPermissionDefaults = async () => ({...defaults});
-  c.automation.savePolicy({...c.automation.policy(),enabled:true,confirmEach,allowModel:true,allowPermission:true,
-    maxPermission:'workspace-safe',models:{codex:['demo'],opencode:[]},maxConcurrent,minFreeMiB:0});
-  const start = (batchId='review',target=scope) => c.automation.submit(target,{
+  c.automation.savePolicy({...c.automation.policy(),maxConcurrent,minFreeMiB:0});
+  const start = async (batchId='review',target=scope) => {
+    const group=await c.automation.submit(target,{
     batchId,title:'review',notifyParent,tasks:Array.from({length:count},(_,i)=>({
       id:String(i),executor:'codex',prompt:'test',mode:write?'write':'read-only',dependsOn:[],options:{model:'demo'},
-    })),
-  });
+      })),
+    });
+    assert.equal(group.status,'awaiting');
+    if (!confirmEach) await c.automation.control(target,batchId,'approve',group.revision);
+    return group;
+  };
   const wait = async predicate => {
     for (let i=0;i<250;i++) {
       if (predicate()) return;
@@ -1289,12 +1294,15 @@ test('first manual dispatch in ask mode does not change the revision or cancel q
   const b=await start();
   const [a,z]=b.tasks.map(task=>task.dispatchId);
   await wait(()=>turns.has(a));
-  await submit('manual',{fromUi:true,executor:'opencode',mode:'read-only'});
+  await assert.rejects(submit('manual',{fromUi:true,executor:'opencode',mode:'read-only'}),/并发上限/);
   assert.deepEqual(store.getChatSettings(scope.conversationId),before);
-  done('manual');done(a);
+  assert.equal(store.getDispatch('manual'),null);
+  done(a);
   await wait(()=>turns.has(z));
   done(z);
   await wait(()=>c.automation.batches.get(scope,b.batchId).status==='completed');
+  await submit('manual',{fromUi:true,executor:'opencode',mode:'read-only'});
+  done('manual');
   assert.deepEqual(store.getChatSettings(scope.conversationId),before);
 });
 
@@ -1308,22 +1316,24 @@ test('Codex inherited limits are checked at approval, after queuing, directory c
   defaults.defaultSandbox='workspace-write';
   await submit('slot',{fromUi:true,mode:'read-only'});
   await approve(first);
-  defaults.defaultApproval='untrusted';
+  defaults.defaultSandbox='read-only';
   done('slot');
   await wait(()=>c.automation.batches.get(scope,'changed').status==='failed');
   assert.ok(!turns.has(first.tasks[0].dispatchId));
-  defaults.defaultApproval='on-request';
+  defaults.defaultSandbox='workspace-write';
   const panel={...scope,cwd:other};
   const outside=await start('external',panel);
-  await c.automation.control(panel,'external','approve',outside.revision);
   const id=outside.tasks[0].dispatchId;
-  await wait(()=>store.getDispatch(id)?.status==='pending');
+  assert.ok(outside.needsDirectoryGrant);
+  await assert.rejects(c.automation.control(panel,'external','approve',outside.revision),/目录/);
   defaults.codexConfigVerified=false;
-  await assert.rejects(c.confirmPendingDispatch(id,'codex',{...panel,fromUi:true},true),/核实/);
-  assert.equal(store.getDispatch(id).status,'pending');
-  assert.ok(!turns.has(id));
+  const approveOutside=()=>c.automation.control(panel,'external','approve',outside.revision,{authorizeDirectory:true});
+  await assert.rejects(approveOutside(),/核实/);
+  assert.equal(store.getDispatch(id),null);
   defaults.codexConfigVerified=true;
-  await c.confirmPendingDispatch(id,'codex',{...panel,fromUi:true});
+  await approveOutside();
+  await wait(()=>turns.has(id));
+  assert.equal(c.isDirAuthorized(other,scope.conversationId,true),false);
   done(id);
   defaults.defaultSandbox='read-only';
   await assert.rejects(c.continueDispatch({...panel,fromUi:true,parentDispatchId:id,dispatchId:'unsafe',reply:'more'}),/核实|收紧/);
@@ -1370,8 +1380,9 @@ test('a stop for the whole group stays silent even when one member has already f
 });
 
 test('withdrawing authorization while awaiting group approval does not notify',async t=>{
-  const {c,turns,current,store,wait,wakes}=await notifyingGroup(t,{confirmEach:true});
-  c.automation.savePolicy({...c.automation.policy(),enabled:false});
+  const {c,scope,turns,current,store,wait,wakes}=await notifyingGroup(t,{confirmEach:true});
+  store.saveChatSettings(scope.conversationId,{codexSandbox:'read-only'});
+  c.automation.batches.wake();
   await wait(()=>current().status==='aborted');
   assert.equal(turns.size,0);
   assert.deepEqual(store.listPendingNotifications(),[]);
@@ -1463,7 +1474,7 @@ for (const result of ['completed','failed','completed-before-withdrawal','stoppe
     await wait(()=>current().tasks[0].status==='running' && current().tasks[1].status==='queued');
     // A CLI result and a policy edit can arrive before the same scheduler pass.
     if (result==='completed-before-withdrawal') done(first,'kept result');
-    c.automation.savePolicy({...c.automation.policy(),minFreeMiB:100});
+    store.saveChatSettings(scope.conversationId,{codexSandbox:'read-only'}); c.automation.batches.wake();
     await wait(()=>current().tasks[1].status==='aborted');
     if (result!=='completed-before-withdrawal') {
       assert.equal(current().tasks[0].status,'running');
@@ -1496,7 +1507,7 @@ test('revoking a fully queued group before any member starts stays silent',async
   const group=await start();
   const current=()=>c.automation.batches.get(scope,group.batchId);
   await wait(()=>current().message?.includes('并发'));
-  c.automation.savePolicy({...c.automation.policy(),minFreeMiB:100});
+  store.saveChatSettings(scope.conversationId,{codexSandbox:'read-only'}); c.automation.batches.wake();
   await wait(()=>current().status==='aborted');
   done('busy');
   assert.deepEqual([...turns.keys()],['busy']);
@@ -1604,4 +1615,528 @@ test('worktree is checked again after an asynchronous Codex permission read',asy
   await assert.rejects(follow(id,'swap-during-read'),/Worktree/);
   assert.equal(turns.size,1);
   assert.equal(store.getDispatch('swap-during-read'),null);
+});
+
+test('native model metadata streams and persists per turn without pinning CLI defaults',async t=>{
+  const {c,scope,store,turns,done,submit,follow}=fixture(t);
+  const before=store.getChatSettings(scope.conversationId);
+  await submit('native',{executor:'opencode'});
+  const start=c.getTaskStream('native',0,scope);
+  const report=turns.get('native').cb.onModel;
+  assert.equal(start.model,'');
+  report('provider/team/actual','max','orchestrator');
+  const live=c.getTaskStream('native',start.revision,scope,start.versions);
+  assert.deepEqual([live.model,live.effort,live.opencodeAgent],['provider/team/actual','max','orchestrator']);
+  report('provider/team/actual','max','orchestrator');
+  assert.equal(c.getTaskStream('native',live.revision,scope,live.versions).changed,false);
+  done('native');
+  assert.equal(store.getDispatch('native').model,'provider/team/actual');
+  const saved=store.getChatSettings(scope.conversationId);
+  assert.equal(saved.opencodePolicy,before.opencodePolicy);
+  assert.equal(saved.opencodeAgent,before.opencodeAgent);
+  assert.equal(saved.opencodeModel,before.opencodeModel);
+  await follow('native','next-native');
+  const next=turns.get('next-native');
+  assert.equal(next.opts.model,undefined);
+  assert.equal(next.opts.agent,undefined);
+  next.cb.onModel('provider/next','high','build');
+  done('next-native');
+  assert.equal(store.getDispatch('next-native').model,'provider/next');
+  assert.equal(store.getDispatch('native').model,'provider/team/actual');
+});
+
+test('one-off model overrides survive directory confirmation and later turns retain the source identity',async t=>{
+  const {c,scope,other,store,turns,done}=automationFixture(t);
+  const panel={...scope,cwd:other,fromUi:true};
+  const config=await c.automation.single(panel,{id:'main',executor:'codex',mode:'write',
+    prompt:'test',options:{model:'demo',effort:'max'},dependsOn:[]});
+  const settings=store.getChatSettings(scope.conversationId);
+  const request={...scope,cwd:other,prompt:'test',strictWorkspace:true,executor:'codex',mode:'write',
+    dispatchId:'one-off',automation:config};
+  assert.equal((await c.submitDispatch(request)).status,'pending');
+  assert.equal(store.batchRows.isBusy(),false);
+  await c.confirmPendingDispatch('one-off','codex',panel);
+  assert.equal(turns.get('one-off').opts.model,'demo');
+  assert.equal(turns.get('one-off').opts.effort,'high');
+  done('one-off');
+  assert.deepEqual(store.getChatSettings(scope.conversationId),settings);
+  const next=dispatchId=>c.continueDispatch({...panel,parentDispatchId:'one-off',dispatchId,reply:'again'});
+  await next('second');
+  assert.equal(turns.get('second').opts.model,undefined);
+  done('second');
+  fs.renameSync(other,other+'-prior');fs.mkdirSync(other);
+  await assert.rejects(next('third'),/项目目录/);
+  assert.equal(turns.size,2);
+});
+
+for(const action of ['stop','stop_member']) test('cross-window '+action+' blocks an in-flight handshake before native prompt',async t=>{
+  const {store,scope,start,c,turns,wait}=automationFixture(t,{confirmEach:false});
+  const b=await start();
+  const did=b.tasks[0].dispatchId;
+  await wait(()=>turns.has(did));
+  const {opts}=turns.get(did);
+  assert.notEqual(opts.assertBeforePrompt(),false);
+  const second=new SupervisorStore(store.dataDir);
+  const remote=new SupervisorCoordinator(second);
+  t.after(()=>{remote.closeReviews();second.close()});
+  const current=c.automation.batches.get(scope,b.batchId);
+  await remote.automation.control(scope,b.batchId,action,current.revision,{taskId:b.tasks[0].id});
+  assert.equal(opts.assertBeforePrompt(),false);
+  turns.get(did).cb.onDone('aborted','','');
+  await wait(()=>c.automation.batches.get(scope,b.batchId).status==='aborted');
+});
+
+test('group limits and dynamic resource changes preserve accepted work, no extra operations after stopping a prerequisite',async t=>{
+  const {store,scope,c,turns,wait,start,done}=automationFixture(t,{maxConcurrent:3,count:3});
+  const b=await start();
+  const current=()=>c.automation.batches.get(scope,b.batchId);
+  await c.automation.control(scope,b.batchId,'approve',b.revision,{maxConcurrent:1});
+  await wait(()=>current().tasks[0].status==='running');
+  const [first,second,third]=b.tasks.map(t=>t.dispatchId);
+  c.automation.savePolicy({...c.automation.policy(),maxConcurrent:2,minFreeMiB:1});
+  await wait(()=>current().message?.includes('本组并发'));
+  assert.equal(turns.size,1);
+  await c.automation.control(scope,b.batchId,'stop_member',current().revision,{taskId:'1'});
+  done(first);
+  await wait(()=>turns.has(third));
+  assert.equal(store.getDispatch(second),null);
+  done(third);
+  await wait(()=>current().status==='aborted');
+  assert.deepEqual(current().tasks.map(t=>t.status),['completed','aborted','completed']);
+});
+
+test('multiple writers in a non-Git workspace serialize without initializing Git or changing the workspace policy',async t=>{
+  const {c,scope,other,store,turns,wait,start,done}=automationFixture(t,{maxConcurrent:3,count:2,write:true});
+  const target={...scope,cwd:other};
+  const b=await start('serial',target);
+  assert.equal(b.serializeWrites,true);
+  assert.equal(turns.size,0);
+  assert.ok(!fs.existsSync(path.join(other,'.git')));
+  await c.automation.control(target,b.batchId,'approve',b.revision,{authorizeDirectory:true});
+  const [a,z]=b.tasks.map(t=>t.dispatchId);
+  const current=()=>c.automation.batches.get(target,b.batchId);
+  await wait(()=>current().tasks[0].status==='running');
+  assert.equal(turns.size,1);
+  done(a);await wait(()=>turns.has(z));done(z);
+  await wait(()=>current().status==='completed');
+  assert.equal(store.getChatSettings(scope.conversationId).workspaceMode,'auto');
+  assert.equal(c.isDirAuthorized(other,scope.conversationId,true),false);
+  assert.ok(!fs.existsSync(path.join(other,'.git')));
+});
+
+async function reviewFixture(t,workspaceMode='worktree', options={}) {
+  const f=fixture(t);
+  const {c,scope,save,turns,store}=f;
+  save({workspaceMode});
+  c.automation.savePolicy({...c.automation.policy(),maxConcurrent:3,minFreeMiB:0});
+  c.codex.inspect=async()=>({status:{available:true,defaultModel:'cx'},models:[{id:'cx',efforts:['high']}]});
+  c.opencode.inspect=async()=>({status:{available:true,defaultModel:'local/oc',defaultAgent:'build'},
+    models:[{id:'local/oc',efforts:['high']}],capabilities:{agents:[{id:'build',mode:'primary'}]}});
+  const state=()=>c.automation.batches.get(scope,'handoff');
+  const wait=async fn=>{
+    for(let i=0;i<350;i++){if(fn())return;await new Promise(r=>setTimeout(r,15));}
+    throw Error('Timeout '+JSON.stringify(state()));
+  };
+  const w=id=>({id,executor:'opencode',prompt:'write code',mode:'write',options:{agent:'build'},dependsOn:[]});
+  const b=await c.automation.submit(scope,{batchId:'handoff',title:'review',notifyParent:true,
+    tasks:[w('write'),...(options.pair?[w('two')]:[]),{id:'review',executor:'codex',prompt:'review changed code',
+    mode:'read-only',options:{role:'review'},dependsOn:options.pair?['write','two']:['write'],reviewOf:options.reviewOf},
+    ...(options.gate?[{id:'gate',executor:'codex',prompt:'gate',mode:'read-only',options:{role:'plan'},dependsOn:[]}]:[]),
+    ...(options.downstream?[{id:'report',executor:'codex',prompt:'report',mode:'read-only',options:{role:'plan'},dependsOn:['review',...(options.gate?['gate']:[])]}]:[]),
+    ...(options.final?[{id:'final',executor:'codex',prompt:'final',mode:'read-only',options:{role:'plan'},dependsOn:['report']}]:[])]});
+  const first=b.tasks[0].dispatchId,review=b.tasks.find(t=>t.id==='review').dispatchId;
+  const act=(action,opts)=>c.automation.control(scope,b.batchId,action,state().revision,opts);
+  const start=async()=>{
+    await act('approve');await wait(()=>turns.has(first));return turns.get(first).opts.workdir;
+  };
+  const begin=async()=>{
+    const dir=await start();
+    f.write('main.txt','version one',dir);f.write('new-source.ts','new contents',dir);
+    turns.get(first).cb.onUsage(null,{total:15});
+    f.done(first,'written summary');
+    await wait(()=>turns.has(review));
+    return dir;
+  };
+  const followWriter=(dispatchId='follow',attachments)=>c.continueDispatch({...scope,fromUi:true,
+    parentDispatchId:first,dispatchId,reply:'continue implementation',attachments,notifyParent:false});
+  return {...f,state,wait,b,first,review,act,start,begin,followWriter};
+}
+
+for(const mode of ['auto','worktree'])test('handoff: '+mode+' review receives exact files, baseline and a read lock',async t=>{
+  const {begin,act,b,first,review,state,c,scope,wait,store,cwd,turns,done,read,followWriter}=await reviewFixture(t,mode);
+  assert.equal(b.tasks[1].reviewOf,'write');
+  const dir=await begin();
+  const opts=turns.get(review).opts;
+  assert.equal(opts.mode,'read-only');assert.equal(opts.workdir,dir);
+  assert.equal(read('new-source.ts',dir),'new contents');
+  assert.match(opts.prompt,/new-source.ts/);assert.match(opts.prompt,/written summary/);
+  assert.doesNotMatch(opts.prompt,/new contents/);
+  if(mode==='worktree'){
+    assert.notEqual(dir,cwd);
+    assert.equal(read('main.txt'),'base\n');
+    assert.throws(()=>c.applyWorktreeChanges(first,'preview_discard',scope),/运行中/);
+  }else assert.equal(dir,cwd);
+  const author=store.getDispatch(first);
+  assert.equal(store.getDispatch(review).reviewTarget.instanceId,author.instanceId);
+  assert.equal(store.getDispatch(review).reviewTarget.version,author.outputVersion);
+  const pending=await followWriter('follow',[{name:'note.txt',data:Buffer.from('verified').toString('base64')}]);
+  assert.equal(pending.status,'pending');
+  assert.ok(!turns.has('follow'));assert.equal(state().tasks[0].status,'queued');
+  await assert.rejects(c.confirmPendingDispatch('follow','opencode',{...scope,fromUi:true}),/排队/);
+  await assert.rejects(followWriter('double'),/排队/);
+  assert.equal(read('main.txt',dir),'version one');
+  done(review,'review one');
+  await wait(()=>turns.has('follow'));
+  assert.equal(turns.get('follow').opts.resumeSessionId,author.nativeSessionId);
+  assert.equal(turns.get('follow').opts.attachments.length,1);
+  assert.equal(store.getDispatch('follow').batchMemberId,'write');
+  assert.equal(state().tasks[0].turnCount,2);
+  assert.ok(state().tasks[1].reviewStale);
+  assert.equal(state().status,'running');
+  assert.equal(store.listPendingNotifications().length,0);
+  fs.writeFileSync(path.join(dir,'main.txt'),'version two');
+  turns.get('follow').cb.onUsage(null,{total:24});
+  done('follow','updated summary');
+  await wait(()=>state().status==='completed');
+  assert.equal(state().totalTokens,39);
+  assert.equal(store.listPendingNotifications().length,1);
+  assert.ok(!store.listPendingNotifications()[0].message.includes('review one'));
+  await act('rereview',{taskId:'review'});
+  const next=state().tasks[1].dispatchId;
+  assert.notEqual(next,review);
+  await wait(()=>turns.has(next));
+  assert.equal(turns.get(next).opts.workdir,dir);
+  assert.equal(store.getDispatch(next).reviewTarget.turn,2);
+  assert.equal(read('main.txt',dir),'version two');
+  done(next,'review two');
+  await wait(()=>state().status==='completed');
+  assert.ok(!state().tasks[1].reviewStale);
+  assert.equal(store.listPendingNotifications().length,1);
+  assert.match(store.listPendingNotifications()[0].message,/review two/);
+});
+
+test('handoff: stopping the group cancels a queued follow-up and no member restarts',async t=>{
+  const {begin,review,state,act,wait,store,turns,followWriter}=await reviewFixture(t);
+  await begin();
+  await followWriter();
+  await act('stop');
+  turns.get(review).cb.onDone('aborted','','cancelled');
+  await wait(()=>state().status==='aborted');
+  assert.equal(store.getDispatch('follow').status,'aborted');
+  assert.equal(turns.size,2);
+  assert.equal(store.batchRows.booked(),0);
+  assert.deepEqual(store.listPendingNotifications(),[]);
+});
+
+test('handoff: changes outside the supervisor during review invalidate the verdict',async t=>{
+  const {begin,review,state,wait,store,done,write,c,scope}=await reviewFixture(t);
+  const dir=await begin();
+  write('main.txt','external update',dir);
+  done(review,'old verdict');
+  await wait(()=>state().status==='completed');
+  assert.equal(state().tasks[1].reviewStale,true);
+  assert.equal(store.getDispatch(review).reviewStale,true);
+  await assert.rejects(c.continueDispatch({...scope,fromUi:true,parentDispatchId:review,dispatchId:'bad',reply:'more'}),/过期|版本/);
+});
+
+test('handoff: two writers require selecting a code source rather than reviewing the unchanged main checkout',async t=>{
+  const f=await reviewFixture(t,'auto',{pair:true});
+  await assert.rejects(f.act('approve'),/审查对象/);
+  assert.equal(f.turns.size,0);
+  const g=await reviewFixture(t,'auto',{pair:true,reviewOf:'two'});
+  const firstDir=await g.start();
+  const second=g.b.tasks[1].dispatchId;
+  await g.wait(()=>g.turns.has(second));
+  const secondDir=g.turns.get(second).opts.workdir;
+  assert.notEqual(firstDir,secondDir);
+  g.write('main.txt','first',firstDir);
+  g.write('main.txt','second',secondDir);
+  g.done(g.first);g.done(second);
+  await g.wait(()=>g.turns.has(g.review));
+  assert.equal(g.turns.get(g.review).opts.workdir,secondDir);
+  g.done(g.review);await g.wait(()=>g.state().status==='completed');
+});
+
+test('handoff: a completed member resumes as a new group turn, dismissal keeps later chat independent',async t=>{
+  const {begin,state,wait,act,done,review,store,followWriter}=await reviewFixture(t);
+  await begin();done(review);await wait(()=>state().status==='completed');
+  assert.equal(store.listPendingNotifications().length,1);
+  await followWriter();assert.equal(state().status,'running');
+  assert.equal(store.listPendingNotifications().length,0);
+  done('follow');await wait(()=>state().status==='completed');
+  await act('dismiss');
+  await followWriter('detached');assert.equal(store.getDispatch('detached').batchId,undefined);
+  done('detached');assert.ok(!store.batchRows.isBusy());
+});
+
+test('handoff: stale reviews hold transitive dependencies until a deliberate re-review',async t=>{
+  const {begin,review,state,act,wait,done,turns,write}=await reviewFixture(t,'worktree',{downstream:true});
+  const dir=await begin();
+  write('main.txt','updated by editor',dir);
+  done(review,'outdated');
+  await wait(()=>state().status==='failed');
+  assert.equal(state().tasks[2].status,'blocked');
+  assert.equal(turns.size,2);
+  await assert.rejects(act('retry'),/重新审查/);
+  await act('rereview',{taskId:'review'});
+  const again=state().tasks[1].dispatchId;
+  await wait(()=>turns.has(again));
+  assert.equal(turns.size,3);
+  done(again,'corrected review');
+  const report=state().tasks[2].dispatchId;
+  await wait(()=>turns.has(report));
+  assert.match(turns.get(report).opts.prompt,/corrected review/);
+  assert.doesNotMatch(turns.get(report).opts.prompt,/outdated/);
+  done(report);await wait(()=>state().status==='completed');
+});
+
+test('handoff: scope checks fence review forks, independent writes and early cancellation',async t=>{
+  const {begin,scope,c,review,wait,state,done,turns,submit,followWriter,act}=await reviewFixture(t,'auto');
+  await begin();
+  await assert.rejects(c.forkSession(review,scope),/不可分叉/);
+  await assert.rejects(submit('incompatible',{mode:'write'}),/审查/);
+  await followWriter();
+  await act('stop_member',{taskId:'write'});
+  await wait(()=>state().tasks[0].status==='completed');
+  done(review,'reviewed first');
+  await wait(()=>state().status==='completed');
+  assert.equal(turns.size,2);
+  assert.equal(state().tasks[0].turnCount,1);
+  assert.equal(state().totalTokens,15);
+  assert.equal(c.store.getDispatchStatus('follow'),'aborted');
+  assert.equal(c.store.getDispatch('follow').nativeSessionId,'');
+  assert.equal(c.store.canAutoContinue(state().tasks[0].dispatchId),false);
+  await c.continueDispatch({...scope,parentDispatchId:review,dispatchId:'ask',reply:'more'});
+  done('ask');await wait(()=>state().status==='completed');
+  await followWriter('later');assert.ok(turns.has('later'));done('later');
+  await wait(()=>state().status==='completed');
+});
+
+test('handoff: a waiting writer does not monopolize the next free slot',async t=>{
+  const {begin,scope,c,review,wait,state,done,turns,followWriter}=await reviewFixture(t);
+  await begin();await wait(()=>state().tasks[1].status==='running');
+  await followWriter();
+  const group=await c.automation.submit(scope,{batchId:'other',title:'other',notifyParent:false,
+    tasks:[{id:'independent',executor:'codex',prompt:'other',mode:'read-only',options:{role:'review'},dependsOn:[]}]});
+  await c.automation.control(scope,group.batchId,'approve',group.revision);
+  await wait(()=>turns.has(group.tasks[0].dispatchId));
+  assert.ok(!turns.has('follow'));
+  done(group.tasks[0].dispatchId);done(review);
+  await wait(()=>turns.has('follow'));done('follow');
+  await wait(()=>state().status==='completed');
+});
+
+test('handoff: stale marking is atomic with a second window resuming before the scheduler sync',async t=>{
+  const {c,scope,first,begin,review,wait,state,done,store,write}=await reviewFixture(t);
+  const dir=await begin();await wait(()=>state().tasks[1].status==='running');
+  const wake=c.automation.batches.wake.bind(c.automation.batches);
+  c.automation.batches.wake=()=>{};
+  done(review,'obsolete approval');
+  await wait(()=>store.getDispatchStatus(review)==='completed');
+  const db=new SupervisorStore(store.dataDir);
+  const remote=new SupervisorCoordinator(db);
+  remote.setWorkspaceRoots([scope.cwd]);
+  t.after(()=>{remote.closeReviews();db.close()});
+  let finish;
+  remote.opencode.startTurn=(_,cb)=>{finish=cb.onDone;return {interrupt:async()=>{}}};
+  remote.opencode.refreshUsageAfterTurn=()=>{};
+  await remote.continueDispatch({...scope,fromUi:true,parentDispatchId:first,dispatchId:'more',reply:'again'});
+  assert.equal(store.getDispatch(review).reviewStale,true);
+  write('main.txt','V2',dir);
+  c.automation.batches.wake=wake;wake();
+  finish('completed','new version');
+  await wait(()=>state().status==='completed');
+  assert.ok(state().tasks[1].reviewStale);
+  assert.ok(store.listPendingNotifications().every(n=>!n.message.includes('obsolete approval')));
+});
+
+test('handoff: review after completion can expire on an external edit without mutating the accepted snapshot',async t=>{
+  const {c,scope,begin,review,state,done,store,wait,write}=await reviewFixture(t);
+  const dir=await begin();done(review,'earlier receipt');
+  await wait(()=>state().status==='completed');
+  assert.equal(store.listPendingNotifications().length,1);
+  const snapshot=await c.buildSnapshot({...scope,overview:true});
+  assert.ok(snapshot.tasks.every(t=>t.summaryOnly));
+  const target=store.getDispatch(review).reviewTarget;
+  assert.equal(target.turn,1);
+  await wait(()=>!c.reviews.checking);
+  write('manual-change.txt','manual',dir);
+  c.reviews.lastCheck.clear();
+  await c.buildSnapshot({...scope,overview:true});
+  await wait(()=>state().tasks[1].reviewStale);
+  assert.equal(store.listPendingNotifications().length,0);
+  assert.equal(store.getDispatch(review).reviewStale,true);
+  assert.deepEqual(store.getDispatch(review).reviewTarget,target);
+});
+
+test('handoff: confirmed Codex permissions survive summary, history and streaming updates',async t=>{
+  const {scope,c,store,turns,submit,done}=fixture(t);
+  await submit('permission');
+  const initial=c.getTaskStream('permission',0,scope);
+  turns.get('permission').cb.onPermissions('workspace-write','on-request');
+  const stream=c.getTaskStream('permission',initial.revision,scope,initial.versions);
+  assert.equal(stream.effectiveSandbox,'workspace-write');
+  assert.equal(stream.effectiveApproval,'on-request');
+  done('permission');
+  assert.equal(store.getDispatch('permission').effectiveSandbox,'workspace-write');
+  assert.equal(store.listDispatches({...scope,summary:true})[0].effectiveApproval,'on-request');
+  assert.equal(store.getChatSettings(scope.conversationId).codexSandbox,'inherit');
+});
+
+test('handoff: closing a workspace blocks queued MCP prompts and a late native handshake',async t=>{
+  for (const queued of [true,false]) {
+    const f=await reviewFixture(t,'auto');await f.begin();
+    if(!queued){f.done(f.review);await f.wait(()=>f.state().status==='completed');}
+    const receipt=await f.follow(f.first,'more');
+    f.c.setWorkspaceRoots([]);
+    if(queued){
+      assert.equal(receipt.status,'pending');f.done(f.review);
+      await f.wait(()=>f.store.getDispatchStatus('more')==='failed');
+      assert.match(f.store.getDispatch('more').error,/授权已失效/);
+      assert.ok(!f.turns.has('more'));
+      f.c.setWorkspaceRoots([f.cwd]);f.c.automation.batches.wake();
+      await f.wait(()=>f.state().status==='failed');
+      assert.ok(!f.turns.has('more'));
+    }else{
+      assert.throws(()=>f.turns.get('more').opts.assertBeforePrompt(),/工作区/);
+      f.turns.get('more').cb.onDone('failed','','workspace closed');
+      await f.wait(()=>f.state().status==='failed');
+    }
+  }
+});
+
+test('handoff: the first queued reviewer gets the previous turn before a later writer',async t=>{
+  const f=await reviewFixture(t);await f.begin();f.done(f.review);await f.wait(()=>f.state().status==='completed');
+  f.c.automation.savePolicy({...f.c.automation.policy(),maxConcurrent:1});
+  await f.submit('other',{mode:'read-only'});
+  assert.equal((await f.follow(f.review,'reader')).status,'pending');
+  assert.equal((await f.followWriter()).status,'pending');
+  f.done('other');await f.wait(()=>f.turns.has('reader'));
+  assert.ok(!f.turns.has('follow'));
+  assert.notEqual(await f.turns.get('reader').opts.assertBeforePrompt(),false);
+  f.done('reader');await f.wait(()=>f.turns.has('follow'));
+  assert.ok(f.state().tasks[1].reviewStale);f.done('follow');
+  await f.wait(()=>f.state().status==='completed');
+});
+
+test('partial cancellation preserves other member chat, whole-group cancellation fences it',async t=>{
+  for(const stop of [true,false]){
+    const f=await notifyingGroup(t);f.done(f.a);
+    await f.wait(()=>f.current().tasks[0].status==='completed');
+    if(stop)await f.control('stop');
+    f.turns.get(f.b).cb.onDone('aborted','','cancelled');
+    await f.wait(()=>f.current().status==='aborted');
+    assert.equal(f.current().stopped,stop);
+    if(stop)await assert.rejects(f.follow(f.a,'follow'),/停止/);
+    else{
+      await f.follow(f.a,'follow');f.done('follow');
+      await f.wait(()=>f.current().status==='aborted');
+    }
+  }
+});
+
+test('direct, single override, pending confirmation and chat share the group capacity budget',async t=>{
+  const f=automationFixture(t,{confirmEach:false});
+  await f.submit('prev',{mode:'read-only'});f.done('prev');
+  const pending=await f.submit('pick',{executor:'',mode:'read-only'});
+  assert.equal(pending.status,'pending');
+  const group=await f.start();await f.wait(()=>f.turns.has(group.tasks[0].dispatchId));
+  const automation=await f.c.automation.single(f.scope,{executor:'codex',mode:'read-only',options:{}});
+  await assert.rejects(f.submit('override',{automation,mode:'read-only'}),/并发上限/);
+  await assert.rejects(f.submit('plain',{mode:'read-only'}),/并发上限/);
+  await assert.rejects(f.follow('prev','resumed'),/并发上限/);
+  await assert.rejects(f.c.confirmPendingDispatch('pick','codex',{...f.scope,fromUi:true}),/并发上限/);
+  assert.equal(f.store.getDispatchStatus('pick'),'pending');
+  assert.equal(f.store.listRunningDispatches().length,1);
+  f.done(group.tasks[0].dispatchId);
+  await f.c.confirmPendingDispatch('pick','codex',{...f.scope,fromUi:true});f.done('pick');
+});
+
+test('handoff: downstream admission verifies the directory even without panel polling',async t=>{
+  const f=await reviewFixture(t,'worktree',{downstream:true,gate:true});
+  const dir=await f.begin();
+  f.done(f.review,'obsolete verdict');await f.wait(()=>f.state().tasks[1].status==='completed');
+  f.write('main.txt','edited while waiting',dir);
+  const gate=f.b.tasks[2].dispatchId;await f.wait(()=>f.turns.has(gate));f.done(gate);
+  await f.wait(()=>f.state().status==='failed');
+  assert.equal(f.state().tasks[3].status,'blocked');
+  assert.equal(f.state().tasks[1].reviewStale,true);
+  assert.ok(!f.turns.has(f.b.tasks[3].dispatchId));
+  assert.ok(f.store.listPendingNotifications().every(n=>!n.message.includes('obsolete verdict')));
+  await f.act('rereview',{taskId:'review'});
+  const fresh=f.state().tasks[1].dispatchId;await f.wait(()=>f.turns.has(fresh));f.done(fresh,'fresh review');
+  const report=f.state().tasks[3].dispatchId;await f.wait(()=>f.turns.has(report));
+  assert.match(f.turns.get(report).opts.prompt,/fresh review/);f.done(report);
+  await f.wait(()=>f.state().status==='completed');
+});
+
+test('handoff: versions are checked again at prompt and completion, and stale summaries stay out of the outbox',async t=>{
+  for(const during of [false,true]){
+    const f=await reviewFixture(t,'worktree',{downstream:true});
+    const dir=await f.begin();f.done(f.review,'accepted first');
+    const report=f.b.tasks[2].dispatchId;await f.wait(()=>f.turns.has(report));
+    const check=f.turns.get(report).opts.assertBeforePrompt;
+    if(during)assert.notEqual(await check(),false);
+    f.write('main.txt','new code',dir);
+    if(!during)await assert.rejects(async()=>await check(),/变化|核验/);
+    f.done(report,'outdated downstream');
+    await f.wait(()=>f.state().status==='completed');
+    assert.equal(f.state().tasks[1].reviewStale,true);
+    assert.equal(f.state().tasks[2].resultStale,true);
+    assert.ok(f.store.listPendingNotifications().every(n=>!n.message.includes('outdated downstream')));
+  }
+});
+
+test('handoff: rereview excludes all stale descendants until explicit follow-up gets fresh evidence',async t=>{
+  const f=await reviewFixture(t,'worktree',{downstream:true,final:true});const dir=await f.begin();
+  f.done(f.review,'old review');const [report,final]=f.b.tasks.slice(2).map(t=>t.dispatchId);
+  await f.wait(()=>f.turns.has(report));f.done(report,'PASS version one');
+  await f.wait(()=>f.turns.has(final));f.done(final,'ACCEPT version one');await f.wait(()=>f.state().status==='completed');
+  await f.follow(f.first,'rewrite');f.write('main.txt','version two',dir);f.done('rewrite');
+  await f.wait(()=>f.state().status==='completed');
+  await f.act('rereview',{taskId:'review'});
+  const next=f.state().tasks[1].dispatchId;await f.wait(()=>f.turns.has(next));f.done(next,'FAIL version two');
+  await f.wait(()=>f.state().status==='completed');
+  const summary=f.c.automation.summarize(f.scope,f.state());
+  for(const row of summary.tasks.slice(2)){
+    assert.equal(row.resultStale,true);assert.equal(row.result,undefined);
+    assert.ok(f.store.getDispatch(row.dispatchId).resultStale);
+  }
+  const [notice]=f.store.listPendingNotifications();
+  assert.match(notice.message,/FAIL version two/);assert.doesNotMatch(notice.message,/PASS version one|ACCEPT version one/);
+  await assert.rejects(f.follow(final,'too-early'),/前置/);
+  await f.follow(report,'report-two');
+  assert.match(f.turns.get('report-two').opts.prompt,/FAIL version two/);
+  f.done('report-two','new report');await f.wait(()=>f.state().status==='completed');
+  assert.ok(!f.state().tasks[2].resultStale);assert.ok(f.state().tasks[3].resultStale);
+  await f.follow(final,'final-two');assert.match(f.turns.get('final-two').opts.prompt,/new report/);
+  f.done('final-two');await f.wait(()=>f.state().status==='completed');
+  assert.ok(f.state().tasks.every(t=>!t.reviewStale&&!t.resultStale));
+});
+
+test('handoff: in-place review runs after its chosen writer without leaking extra dependency summaries',async t=>{
+  const f=await reviewFixture(t,'in-place',{pair:true,reviewOf:'write'});
+  const other=f.b.tasks[1].dispatchId;
+  assert.deepEqual(f.b.tasks[0].serialAfter,['two']);
+  assert.deepEqual(f.b.tasks[0].dependsOn,[]);
+  await f.act('approve');await f.wait(()=>f.turns.has(other));assert.ok(!f.turns.has(f.first));
+  f.write('pkg/file.txt','second writer');f.done(other,'private peer');
+  await f.wait(()=>f.turns.has(f.first));assert.doesNotMatch(f.turns.get(f.first).opts.prompt,/private peer/);
+  f.write('main.txt','first writer');f.done(f.first);
+  await f.wait(()=>f.turns.has(f.review));assert.equal(f.turns.get(f.review).opts.workdir,f.cwd);
+  assert.equal(f.read('pkg/file.txt'),'second writer');f.done(f.review);
+  await f.wait(()=>f.state().status==='completed');
+  assert.ok(!f.state().tasks[2].reviewStale);
+});
+
+test('resource reserve also applies to direct requests without parking a hidden job',async t=>{
+  const f=fixture(t);
+  const policy=f.c.automation.policy();
+  const available=t.mock.method(process,'availableMemory',()=>1024*1024);
+  await assert.rejects(f.submit('limited',{mode:'read-only'}),/可用内存/);
+  assert.equal(f.store.getDispatch('limited'),null);
+  assert.equal(f.turns.size,0);
+  available.mock.restore();
+  f.c.automation.savePolicy({...policy,minFreeMiB:0});
+  await f.submit('limited',{mode:'read-only'});f.done('limited');
 });

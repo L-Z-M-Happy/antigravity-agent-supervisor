@@ -5,7 +5,8 @@ import {
 } from './mcp-app-client.js';
 import { closeWorktreeDialog, reviewWorktree } from './worktree.js';
 import { wireResourceMonitor } from './resource-monitor.js';
-import { taskPolicyLabel, wireAutomationPanel } from './automation-panel.js';
+import type { BatchTaskView, BatchView } from '../src/automation-types.js';
+import { taskAccess, taskPolicyLabel, wireAutomationPanel } from './automation-panel.js';
 import { relatedSettings } from '../src/settings.js';
 import { wireUpdates } from './updates.js';
 import type { UpdateSnapshot } from '../src/update-types.js';
@@ -75,8 +76,8 @@ function langForFilePath(filePath: string): string | null {
   return EXT_LANG_MAP[ext] || null;
 }
 
-type ActiveTab = 'tasks' | 'diff' | 'native';
-type PopoverKind = 'none' | 'model' | 'agent' | 'permission' | 'executor';
+type ActiveTab = 'tasks' | 'diff' | 'native' | 'groups' | 'changes' | 'stats';
+type PopoverKind = 'none' | 'model' | 'agent' | 'permission';
 type ComposerMode = 'auto' | 'new-write' | 'new-readonly';
 
 const MAX_ATTACHMENT_COUNT = 20;
@@ -98,8 +99,13 @@ let hostContextId = '';
 let awaitingExplicitBinding = false;
 let scopeEpoch = 0;
 let automationPanel: ReturnType<typeof wireAutomationPanel>;
-// Host focus is a view choice, not a change to the user's saved executor.
+let batchReceiptVersion = 0;
+// Executor selection is local to this panel. A send identifies its CLI explicitly.
 let focusedExecutor: Executor | null = null;
+let pendingMember: {groupId:string;created:number;id:string;instance:string;dispatchId:string;executor:Executor} | undefined;
+const memberScroll = new Map<string, number>();
+let pendingScroll: string | undefined;
+let summaryMarkup='';
 interface ComposerDraft {
   target: {
     key: string; scope: string; exec: Executor; id?: string; instanceId?: string; session?: string;
@@ -156,7 +162,6 @@ let pendingEffort: Partial<GlobalDefaults> | undefined;
 // While unbound, state.settings is the editable view. Never use it as the
 // revision or write payload for a global save, including permission changes.
 let defaultsDraft: Pick<SettingsJob, 'base' | 'patch'> | null = null;
-let confirmedDefaultsRevision: number | null = null;
 // Keep each conversation's write independent, even when another save is retrying.
 const settingsQueue = new Map<string, SettingsJob>();
 const failedSettings = new Set<string>();
@@ -235,10 +240,6 @@ let sliderIndex = 0;
 let sliderDragging = false;
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector<T>(sel)!;
-const executorTrigger = $<HTMLButtonElement>('#default-executor');
-const executorMenu = $('#default-executor-menu');
-const executorOptions = Array.from(executorMenu.querySelectorAll('button'));
-
 function esc(str: unknown): string {
   return String(str ?? '')
     .replace(/&/g, '&amp;')
@@ -395,17 +396,8 @@ function fmtResetCountdown(resetsAtMs: number | null, nowMs: number): string {
 
 function activeExecutor(): Executor {
   if (focusedExecutor) return focusedExecutor;
-  const s = state?.settings;
-  if (s?.executor === 'codex' || s?.executor === 'opencode') return s.executor;
-  if (state?.executors.codex.available) return 'codex';
-  return 'opencode';
-}
-
-function previewExecutorOnly(): boolean {
-  // Browsing a live group must not invalidate settings pinned to queued members.
-  return !!state && (state.automationPolicy?.enabled ||
-    state.batches?.some(b => ['awaiting','queued','running','stopping'].includes(b.status)) ||
-    state.tasks.some(t => t.automation && !TERMINAL_STATUSES.has(t.status)));
+  if (state?.executors.opencode.available && !state.executors.codex.available) return 'opencode';
+  return 'codex';
 }
 
 function directoryExecutor(task: DispatchRecord): Executor | undefined {
@@ -461,6 +453,7 @@ function groupedVisibleTasks(exec: Executor = activeExecutor()): Array<{ task: D
 }
 
 function getSelectedTask(exec: Executor = activeExecutor()): DispatchRecord | null {
+  if (inOverview()) return null;
   const list = allVisibleTasks(exec);
   if (!list.length) return null;
   const curId = selectedByExecutor[exec];
@@ -706,6 +699,14 @@ function currentModelId(exec: Executor): string {
     ? st.codexPolicy === 'custom' && st.codexModel
     : st.opencodePolicy === 'custom' && st.opencodeModel;
   return custom || state.executors[exec].defaultModel || '';
+}
+
+// Composer settings can be changed while a turn is running. Never substitute
+// them for the model reported by that turn.
+function taskModelLabel(task: DispatchRecord): string {
+  if (!task.model) return task.status === 'running' ? '模型确认中' : task.status === 'pending' ? '待确认' : '模型未记录';
+  return task.executor === 'opencode' && !groupConfiguration(task)
+    ? task.model.slice(task.model.indexOf('/') + 1) : task.model;
 }
 
 function currentModelEfforts(exec: Executor): string[] {
@@ -994,6 +995,13 @@ interface StreamPayload {
   planSteps?: DispatchRecord['planSteps'];
   planExplanation?: string;
   nativeSessionId?: string;
+  effectiveSandbox?: CodexSandbox;
+  effectiveApproval?: CodexApproval;
+  reviewStale?: boolean;
+  memberQueued?: boolean;
+  model?: string;
+  effort?: string;
+  opencodeAgent?: string;
   finalMessage?: string;
   diffs?: DiffFile[];
   diffWarning?: string;
@@ -1047,6 +1055,13 @@ function applyStreamDelta(task: DispatchRecord, d: StreamPayload): boolean {
   if (Array.isArray(d.planSteps)) task.planSteps = d.planSteps;
   if (typeof d.planExplanation === 'string') task.planExplanation = d.planExplanation;
   if (typeof d.nativeSessionId === 'string' && d.nativeSessionId) task.nativeSessionId = d.nativeSessionId;
+  if (d.effectiveSandbox !== undefined) task.effectiveSandbox = d.effectiveSandbox;
+  if (d.effectiveApproval !== undefined) task.effectiveApproval = d.effectiveApproval;
+  if (d.reviewStale !== undefined) task.reviewStale = d.reviewStale;
+  if (d.memberQueued !== undefined) task.memberQueued = d.memberQueued;
+  if (typeof d.model === 'string') task.model = d.model;
+  if (typeof d.effort === 'string') task.effort = d.effort;
+  if (typeof d.opencodeAgent === 'string') task.opencodeAgent = d.opencodeAgent;
   if (d.prompt !== undefined) task.prompt = d.prompt;
   if (typeof d.finalMessage === 'string') task.finalMessage = d.finalMessage;
   if (d.diffWarning !== undefined) task.diffWarning = d.diffWarning;
@@ -1152,7 +1167,6 @@ async function drainSettingsQueue(): Promise<void> {
             state.settings = { ...defaults, conversationId: state.conversationId, ...pendingEffort };
           }
           if (current && !failedSettings.has(job.cid)) clearActionError();
-          if (current && job.cid === '_global' && defaults) confirmedDefaultsRevision = defaults.updatedMs;
           refreshDefaultsDraft();
           renderAll(false);
         }
@@ -1172,7 +1186,6 @@ async function drainSettingsQueue(): Promise<void> {
           showActionError(`配置保存失败：${message}。请重新选择并保存设置。`, 0);
           if (state.conversationId === '_global') {
             if (state.globalDefaults.updatedMs === job.base.updatedMs) state.globalDefaults = job.base;
-            confirmedDefaultsRevision = null;
             refreshDefaultsDraft();
             renderAll();
           }
@@ -1288,7 +1301,7 @@ function applySettingsOptimistic(
   settingsEditVersion++;
   if (scope === 'chat') {
     state.settings = { ...state.settings, ...patch };
-    if (editingDraft && currentDraft && patch.executor === undefined) currentDraft.target.policy = draftPolicy();
+    if (editingDraft && currentDraft) currentDraft.target.policy = draftPolicy();
   } else {
     state.globalDefaults = { ...state.globalDefaults, ...(patch as Partial<GlobalDefaults>) };
     if (targetCid === '_global') {
@@ -1296,16 +1309,10 @@ function applySettingsOptimistic(
     }
   }
 
-  // Paint affected UI synchronously (0ms!)
-  if (patch.executor !== undefined && scope === 'chat') {
-    focusedExecutor = null;
-    renderAll();
-  } else {
-    renderHeaderAndBar();
-    renderComposerControls();
-    if (openPopover !== 'none') renderPopover();
-    if (activeTab === 'native') renderNativeTab($('#pane-inner'));
-  }
+  renderHeaderAndBar();
+  renderComposerControls();
+  if (openPopover !== 'none') renderPopover();
+  if (activeTab === 'native') renderNativeTab($('#pane-inner'));
 
   if (settingsSaveTimer !== null) clearTimeout(settingsSaveTimer);
   settingsSaveTimer = window.setTimeout(() => {
@@ -1361,6 +1368,236 @@ function applyTheme(theme: 'light' | 'dark'): void {
 }
 
 // ── Header, Tabs & Effort Slider Rendering ───────────────────────────────────
+// Collaboration is a peer of the two personal views. It never establishes
+// a destination for chat, attachments or per-turn destructive actions.
+function inOverview(): boolean {
+  return activeTab === 'groups' || activeTab === 'changes' || activeTab === 'stats';
+}
+
+function needsAttention(group: BatchView): boolean {
+  return ['awaiting','queued','running','stopping'].includes(group.status) ||
+    (!group.stopped && (group.status!=='aborted'||group.stopped===false) && group.tasks.some(t => t.reviewStale || t.resultStale));
+}
+
+function memberOf(task: DispatchRecord | null) {
+  if (!task?.instanceId || !task.batchId) return;
+  const group = state?.batches?.find(g => g.batchId === task.batchId);
+  if (!group) return;
+  const index = group.tasks.findIndex(t => t.config.executor === task.executor &&
+    (t.instanceId === task.instanceId && t.dispatchId === task.dispatchId ||
+      task.batchMemberId && t.id === task.batchMemberId && task.createdMs >= group.createdMs));
+  if (index < 0) return;
+  return { group, index, member:group.tasks[index] };
+}
+
+function recordFor(item: BatchTaskView, group: BatchView): DispatchRecord | undefined {
+  return item.instanceId ? state?.tasks.find(t => t.dispatchId === item.dispatchId &&
+    t.instanceId === item.instanceId && t.executor === item.config.executor && t.batchId === group.batchId &&
+    (!t.batchMemberId || t.batchMemberId === item.id)) : undefined;
+}
+const memberNumber = (n: number) => String(n+1).padStart(2,'0');
+function accessTag(item: DispatchRecord | BatchTaskView, actual?: DispatchRecord) {
+  const access = taskAccess(item, actual);
+  return `<span class="batch-access ${access.tone}" title="${esc(access.detail)}">${esc(access.label)}</span>`;
+}
+
+function sourceOfReview(task: DispatchRecord) {
+  const target = task.reviewTarget;
+  if (!target || task.reviewStale) return;
+  const current = memberOf(task);
+  if (current?.member.reviewStale) return;
+  return current?.group.tasks.find(item => item.id===target.memberId &&
+    item.dispatchId===target.dispatchId && item.instanceId===target.instanceId);
+}
+
+function reviewOrigin(task: DispatchRecord) {
+  const target = task.reviewTarget;
+  if (!target) return '';
+  const name = memberOf(task)?.group.tasks.find(item=>item.id===target.memberId)?.title || target.memberId;
+  const button=sourceOfReview(task)
+    ? `<button type="button" class="btn sm subtle" data-review-source="${esc(target.instanceId)}">查看该轮 Diff</button>` : '';
+  return `<div class="review-origin"><span>审查对象 · ${esc(name)} · 第 ${esc(target.turn)} 轮</span>${button}</div>`;
+}
+
+function memberStatus(item: BatchTaskView, actual?:DispatchRecord) {
+  if (item.stopping) return '停止中';
+  if (item.reviewStale) return '需复审';
+  if (item.resultStale && item.status==='completed') return '待更新';
+  if (actual?.memberQueued) return '排队中';
+  if (actual && state?.pendingQuestions.some(q => q.dispatchId === actual.dispatchId && q.status === 'open')) return '待答复';
+  return {awaiting:'待确认',queued:'排队中',starting:'启动中',pending:'待确认',running:'运行中',
+    completed:'已完成',failed:'失败',aborted:'已停止',blocked:'依赖受阻'}[item.status];
+}
+
+function closeMemberMenu() {
+  $('#member-menu').hidden=true;
+  const menu=$('#member-menu');
+  if(menu.childNodes.length)menu.replaceChildren();
+  delete menu.dataset.signature;
+  delete menu.dataset.batch;
+  $('#btn-member-switch').setAttribute('aria-expanded','false');
+}
+
+function renderMemberMenu(): void {
+  const current=memberOf(getSelectedTask());
+  const menu=$('#member-menu');
+  $('#member-bar').hidden=!current;
+  if(!current) {
+    closeMemberMenu();
+    return;
+  }
+  const {group,member,index}=current;
+  $('#member-label').textContent=memberNumber(index)+' '+(member.title || member.id);
+  $('#member-pos').textContent=(index+1)+' / '+group.tasks.length;
+  $('#btn-member-switch').title=group.title+' · 切换本组成员';
+  if(menu.hidden)return;
+  const markup=group.tasks.map((item,i)=>{
+    const record=recordFor(item,group);
+    const canOpen=!!item.instanceId && !['awaiting','blocked'].includes(item.status);
+    const model=record?.model || item.config.model || '等待模型回报';
+    return `<button type="button" class="task-picker-opt${index===i?' active':''}" data-member-index="${i}" ${canOpen?'':'disabled'}
+      aria-current="${index===i}" title="${esc(canOpen?model:'成员尚未启动，可返回协作查看详情')}">
+      <span class="task-picker-opt-body">
+        <span class="task-picker-opt-title">${memberNumber(i)}　${esc(item.title||item.id)}</span>
+        <span class="task-picker-opt-meta">${item.config.executor==='codex'?'Codex':'OpenCode'} · ${esc(model)} · ${memberStatus(item,record)}</span>
+      </span>${accessTag(item,record)}</button>`;
+  }).join('');
+  if(menu.dataset.batch===group.batchId && menu.dataset.signature===markup)return;
+  menu.dataset.batch=group.batchId;
+  menu.dataset.signature=markup;
+  const scroll=menu.scrollTop;
+  menu.innerHTML=markup;
+  menu.scrollTop=scroll;
+  menu.querySelectorAll<HTMLButtonElement>('[data-member-index]').forEach((button,i)=>{
+    button.onclick=()=>{
+      if(menu.hidden || !button.isConnected)return;
+      closeMemberMenu();
+      void enterMember(group.tasks[i]);
+    };
+  });
+}
+
+function rememberMemberScroll() {
+  const task=getSelectedTask();
+  if(activeTab!=='tasks' || !task?.instanceId || !task.batchId)return;
+  const key=task.instanceId;
+  if(pendingScroll===key && task.summaryOnly)return;
+  memberScroll.delete(key);
+  memberScroll.set(key,$('#pane-main').scrollTop);
+  if(memberScroll.size>64)memberScroll.delete(memberScroll.keys().next().value!);
+}
+
+function prepareViewSwitch() {
+  // A late history fetch for the outgoing member must not take focus back.
+  batchReceiptVersion++;
+  pendingMember=undefined;
+  closeMemberMenu();
+  closePopover();
+  closeTaskPicker();
+  closeTurnJump();
+  rememberMemberScroll();
+  pendingScroll=undefined;
+  if(!inOverview()){
+    persistDebouncedEffort();
+    if(state?.conversationId!=='_global')parkDraft();
+  }
+  ++diffRequestVersion;
+  workspaceDiff=null;
+  diffFilter='';
+}
+
+function enterOverview(groupId?:string) {
+  if(!state?.batches?.length)return;
+  prepareViewSwitch();
+  setActiveTab('groups');
+  renderAll();
+  if(groupId)automationPanel.focusGroup(groupId);
+  else $('#pane-main').scrollTop=0;
+}
+
+async function enterMember(item:BatchTaskView, tab:'tasks'|'diff'='tasks') {
+  const group=state?.batches?.find(g=>g.tasks.some(t=>t.dispatchId===item.dispatchId && t.instanceId===item.instanceId));
+  if(!state || !group || !item.instanceId)return;
+  const target={ groupId:group.batchId, created:group.createdMs, id:item.id, dispatchId:item.dispatchId,
+    instance:item.instanceId, executor:item.config.executor };
+  pendingMember=target;
+  // Ask for one pinned result. Loading all earlier history to find a member
+  // would force unrelated prompts and patches into the panel.
+  if(!recordFor(item,group)){
+    state.fingerprint='';
+    await pollNow(false);
+  }
+  if(pendingMember!==target || panelClosed || !state)return;
+  pendingMember=undefined;
+  const current=state.batches?.find(g=>g.batchId===target.groupId && g.createdMs===target.created)
+    ?.tasks.find(t=>t.id===target.id && t.instanceId===target.instance &&
+      t.dispatchId===target.dispatchId && t.config.executor===target.executor);
+  const task=current && recordFor(current,group);
+  if(!task?.executor) {
+    showActionError('成员已变化或记录已清理，请刷新后选择当前轮次。');
+    return;
+  }
+  prepareViewSwitch();
+  if(searchQuery){
+    searchQuery='';
+    $<HTMLInputElement>('#side-search').value='';
+    historyLimit=HISTORY_PAGE_SIZE;
+    historyLoading=false;
+    state.fingerprint='';
+  }
+  focusedExecutor=task.executor;
+  setSelectedId(task.dispatchId,task.executor);
+  ocCommandTarget='';
+  setActiveTab(tab);
+  renderAll();
+  const position=tab==='tasks'?memberScroll.get(target.instance) || 0:0;
+  $('#pane-main').scrollTop=position;
+  if(task.summaryOnly && position)pendingScroll=target.instance;
+  if(tab==='tasks')$('#btn-member-switch').focus({preventScroll:true});
+  void pollNow(false);
+}
+
+// Group views render lightweight summaries only. Patches and native history
+// are fetched on demand after the user enters the exact member.
+function renderCollaborationSummary(container:HTMLElement) {
+  if(!state)return;
+  const stats=activeTab==='stats';
+  // Bound the index to members in the visible slice, not the full history.
+  const linked=new Set(state.batches.flatMap(group=>group.tasks.map(t=>t.instanceId)));
+  const found=new Map<string,DispatchRecord>();
+  for(const t of state.tasks) if(t.instanceId && linked.has(t.instanceId))found.set(t.instanceId,t);
+  const markup=state.batches.map(group=>{
+    const rows=group.tasks.map((item,i)=>{
+      const hit=item.instanceId && found.get(item.instanceId);
+      const record=hit && hit.batchId===group.batchId && hit.dispatchId===item.dispatchId &&
+        hit.executor===item.config.executor ? hit : undefined;
+      const count=taskDiffCount(record || null);
+      const when=record?.startedMs && record.endedMs ? ' · 本轮 '+fmtDuration(Math.max(0,record.endedMs-record.startedMs)) : '';
+      const workspace=record?.workspaceKind || item.workspaceKind;
+      const origin=workspace==='worktree'?'独立工作树':workspace==='discarded'?'工作树已清理':workspace?'原地目录':'尚未启动';
+      const tag=stats ? (item.instanceId?item.turnCount || 1:0)+' 轮 · '+(item.tokens ?? 0).toLocaleString()+' tokens'+when :
+        item.reviewOf?'审查 '+(group.tasks.find(t=>t.id===item.reviewOf)?.title || item.reviewOf)+' · '+(item.reviewStale?'需要复审':item.reviewTurn?'第 '+item.reviewTurn+' 轮':'等待交接'):
+        origin+(record?' · '+count+' 个文件改动':'');
+      return `<div class="collab-row"><div><strong>${memberNumber(i)}　${esc(item.title||item.id)}</strong>${accessTag(item,record)}
+        <small>${item.config.executor==='codex'?'Codex':'OpenCode'} · ${memberStatus(item,record)} · ${esc(record?.model || item.config.model || '模型未回报')}</small>
+        <small>${esc(tag)}</small></div>
+        ${item.instanceId ? `<button type="button" class="btn sm subtle" data-collab-task="${esc(item.instanceId)}">${stats || item.reviewOf?'进入对话':'查看 Diff'}</button>`:''}</div>`;
+    }).join('');
+    return `<section class="card collab-section"><h3>${esc(group.title)}</h3>
+      <div class="collab-summary">${group.tasks.filter(t=>t.status==='completed' && !t.reviewStale && !t.resultStale).length} / ${group.tasks.length} 完成 · ${group.totalTokens.toLocaleString()} tokens</div>${rows}</section>`;
+  }).join('');
+  if(summaryMarkup===markup)return;
+  summaryMarkup=markup;
+  container.innerHTML=markup;
+  container.querySelectorAll<HTMLButtonElement>('[data-collab-task]').forEach(button=>{
+    button.onclick=()=>{
+      if(!button.isConnected || !inOverview())return;
+      const item=state?.batches.flatMap(b=>b.tasks).find(t=>t.instanceId===button.dataset.collabTask);
+      if(item)void enterMember(item,stats || item.reviewOf?'tasks':'diff');
+    };
+  });
+}
+
 function renderHeaderAndBar(): void {
   if (!state) return;
   const exec = activeExecutor();
@@ -1373,9 +1610,41 @@ function renderHeaderAndBar(): void {
   const oc = state.executors.opencode;
   $('#dot-codex').className = `dot ${cx.available ? 'ok' : 'off'}`;
   $('#dot-opencode').className = `dot ${oc.available ? 'ok' : 'off'}`;
-  $('#exec-switch').dataset.active = exec;
-  $('#btn-exec-codex').classList.toggle('active', exec === 'codex');
-  $('#btn-exec-opencode').classList.toggle('active', exec === 'opencode');
+  const task = getSelectedTask(exec);
+  const overview = inOverview();
+  const batches = state.batches || [];
+  const active = batches.filter(needsAttention);
+  const member = memberOf(task);
+  const showGroups = overview || !!member || active.length>0;
+  const total = (active.length ? active : member ? [member.group] : batches).reduce((n,g)=>n+g.tasks.length,0);
+  $('#exec-switch').dataset.active = overview ? 'collab' : exec;
+  $('#exec-switch').classList.toggle('with-groups',showGroups);
+  $('#btn-exec-collab').hidden=!showGroups;
+  $('#cnt-collab').hidden=!total;
+  $('#cnt-collab').textContent=String(total);
+  for (const name of ['codex','opencode','collab']) {
+    const selected = overview ? name==='collab' : name===exec;
+    const button=$('#btn-exec-'+name);
+    button.setAttribute('aria-pressed',String(selected));
+    button.classList.toggle('active',selected);
+  }
+  $('#personal-tabs').hidden=overview;
+  $('#collab-tabs').hidden=!overview;
+  $('#task-sidebar').hidden=$('#btn-sidebar-toggle').hidden=$('#btn-workspace').hidden=overview;
+  $('#btn-quota').hidden=overview;
+  $('#session-batches').hidden=!batches.length || overview;
+  const awaiting=active.filter(g=>g.status==='awaiting').length;
+  const stale=active.filter(g=>g.tasks.some(t=>t.reviewStale)).length;
+  const badge=$('#badge-groups');
+  const outdated=active.filter(g=>g.tasks.some(t=>t.resultStale)).length;
+  badge.hidden=!awaiting && !stale && !outdated;
+  badge.textContent=awaiting?awaiting+' 待确认':stale?stale+' 需复审':outdated+' 待更新';
+  renderMemberMenu();
+  if(overview) {
+    renderCurrentConversation();
+    renderTurnJumpButtonAndPopover();
+    return;
+  }
 
   // Compact quiet Quota pill (shows active executor's primary/secondary cleanly)
   const qBtn = $('#btn-quota');
@@ -1421,14 +1690,12 @@ function renderHeaderAndBar(): void {
     if (ocCount > 0) ocCntEl.textContent = String(ocCount);
   }
 
-  const grouped = groupedVisibleTasks(exec);
+  const pendingCnt = state.tasks.filter(t => t.status === 'pending' && !t.memberQueued).length;
   const runningCnt = state.tasks.filter(t => t.executor === exec && t.status === 'running').length;
-  const pendingCnt = state.tasks.filter(t => t.status === 'pending').length;
-  const waitingGroups = state.batches?.filter(b=>b.status==='awaiting').length;
-  $('#badge-tasks').textContent = runningCnt ? `${runningCnt} 运行` : pendingCnt ? `${pendingCnt} 待确认`
-    : waitingGroups ? `${waitingGroups} 组待确认` : String(grouped.length);
-
-  const task = getSelectedTask(exec);
+  $('#tab-tasks-label').textContent = '进度';
+  $('#tab-tasks').title = '查看任务进度';
+  $('#badge-tasks').textContent = runningCnt ? `${runningCnt} 运行` :
+    pendingCnt ? `${pendingCnt} 待确认` : String(exec==='codex' ? cxCount : ocCount);
   const diffs = task ? task.diffs || [] : workspaceDiff?.dispatchId ? [] : workspaceDiff?.files || [];
   const diffCount = task ? taskDiffCount(task) : diffs.length;
   if (diffCount > 0) {
@@ -1504,8 +1771,12 @@ function isResumableTask(task: DispatchRecord | null | undefined): boolean {
   );
 }
 
+function groupConfiguration(task: DispatchRecord | null) {
+  return task?.automation?.single ? undefined : task?.automation;
+}
+
 function automaticTurn(task = getSelectedTask()) {
-  return composerMode === 'auto' && isResumableTask(task) ? task?.automation : undefined;
+  return composerMode === 'auto' && (task?.memberQueued || isResumableTask(task)) ? groupConfiguration(task) : undefined;
 }
 
 function hasReadOnlyMode(task: DispatchRecord | null): boolean {
@@ -1558,7 +1829,7 @@ function draftPolicy(): string {
 // Bind on the first edit, before a search, poll or host focus change can move the target.
 // A new edit gets its own identity. A late acknowledgement can only consume its own draft.
 function recordDraft(): void {
-  if (!state || state.conversationId === '_global') return;
+  if (!state || inOverview() || state.conversationId === '_global') return;
   const text = $<HTMLTextAreaElement>('#composer-input').value;
   if (!text && !composerAttachments.length) {
     currentDraft = null;
@@ -1744,6 +2015,7 @@ function renderParkedDrafts(): void {
 }
 
 function selectTask(id: string): void {
+  pendingMember=undefined;
   if (id !== getSelectedTask()?.dispatchId || currentDraft && id !== currentDraft.target.id) parkDraft();
   setSelectedId(id);
   if (activeExecutor() === 'opencode') ocCommandTarget = '';
@@ -1757,6 +2029,17 @@ function draftTargetMatches(d: ComposerDraft, task: DispatchRecord | null): bool
 
 function composerBlock(task: DispatchRecord | null): string {
   if (!state) return '';
+  if (inOverview()) return '请进入具体成员会话后再发送。';
+  const member=memberOf(task);
+  if (composerMode === 'auto' && task) {
+    if (task.memberQueued) return '本轮正在排队，请等待启动或撤销本轮。';
+    if (member?.group.stopped || (member?.group.status==='aborted' && member.group.stopped!==false)) return '此组已停止。请核对已有改动，切换到新会话后再派单。';
+    if (task.reviewTarget && !member) return '此审查的任务组已移除，请新建审查。';
+    if (task.reviewStale || member?.member.reviewStale) return member ? '审查对象已变化，请返回协作安排复审。' : '审查已过期，请重新发起审查。';
+    if (member?.group.status==='stopping' || member?.member.stopping) return '正在停止，已暂停发送。';
+    if (member && member.member.instanceId!==task.instanceId) return '正在查看成员历史，请切换到最新一轮再发送。';
+    if (member && !isResumableTask(task)) return '此成员没有可用的会话，请返回协作核对状态。';
+  }
   if (currentDraft) {
     if (!draftTargetMatches(currentDraft, task)) {
       return '原草稿属于「' + currentDraft.target.title + '」。发送已暂停，请返回原任务或另建只读审查。';
@@ -1771,10 +2054,8 @@ function composerBlock(task: DispatchRecord | null): string {
   if (composerMode === 'auto' && task && taskStopping(task)) return '正在停止，已暂停发送。';
   const auto = automaticTurn(task);
   if (auto) {
-    if (!state.automationPolicy?.enabled) return '自动调度已关闭，请切换到新会话。';
-    if (auto.policyRevision !== state.automationPolicy.revision || auto.settingsRevision !== state.settings.updatedMs) {
-      return '自动调度授权或会话设置已变化，请重新派单或切换到新会话。';
-    }
+    if (auto.schemaVersion !== 2) return '旧任务缺少本轮配置，请切换到新会话。';
+    if (auto.settingsRevision !== state.settings.updatedMs) return '会话设置已变化，请核对后重新派单或切换到新会话。';
     return '';
   }
   if (composerMode !== 'auto' || task?.status !== 'running') {
@@ -1791,23 +2072,16 @@ function composerBlock(task: DispatchRecord | null): string {
 }
 
 function renderComposerControls(): void {
-  if (!state) return;
+  if (!state || inOverview()) return;
   const unbound = state.conversationId === '_global';
-  $('#dispatch-defaults').hidden = !unbound;
+  $('#dispatch-defaults').hidden = !unbound || (!defaultsDraft && !settingsQueue.has('_global'));
   $('#btn-composer-mode').hidden = unbound;
   if (unbound) {
-    const selected = state.settings.executor;
-    executorTrigger.value = selected;
-    for (const option of executorOptions) {
-      option.setAttribute('aria-checked', String(option.value === selected));
-      if (option.value === selected) $('#default-executor-label').textContent = option.textContent;
-    }
     $('#defaults-cancel').hidden = !defaultsDraft;
     const save = $<HTMLButtonElement>('#defaults-save');
     const saving = settingsQueue.has('_global');
     save.disabled = saving || !defaultsDraft;
-    const confirmed = !defaultsDraft && confirmedDefaultsRevision === state.globalDefaults.updatedMs;
-    save.textContent = saving ? '保存中…' : confirmed ? '已保存全局默认' : '保存全局默认';
+    save.textContent = saving ? '保存中…' : '保存全局默认';
   } else if (!currentDraft) {
     const parked = drafts.get(draftKey(activeExecutor(), getSelectedTask()));
     if (parked) restoreDraft(parked);
@@ -1956,6 +2230,13 @@ function renderComposerControls(): void {
     sendLbl.textContent = '发送';
   }
 
+  const membership = memberOf(task);
+  if(membership && composerMode==='auto'){
+    const label=membership.member.title || membership.member.id;
+    input.placeholder=task?.memberQueued?'此轮仍在排队，等待执行…':
+      task?.reviewStale || membership.member.reviewStale?'返回协作查看最新代码并复审…':
+      `给「${label}」${task?.status==='running'?'补充要求':'继续追问'}…`;
+  }
   syncComposerActionButtons();
   $('#btn-pick-model').setAttribute('aria-expanded', String(openPopover === 'model'));
 }
@@ -1969,15 +2250,16 @@ function syncComposerActionButtons(): void {
   const task = getSelectedTask(exec);
   const stoppable = Boolean(task && (task.status === 'running' || task.status === 'pending'));
   const hasDraft = Boolean(input.value.trim() || composerAttachments.length);
-  const unbound = !state || state.conversationId === '_global';
+  const unbound = !state || inOverview() || state.conversationId === '_global';
   const busy = unbound || Boolean(currentDraft?.job);
+  const paused = composerMode==='auto' && !!(task?.memberQueued || task?.reviewStale || memberOf(task)?.member.reviewStale);
   renderParkedDrafts();
   const block = composerBlock(task);
-  input.readOnly = busy;
+  input.readOnly = busy || paused;
   input.disabled = unbound;
   $<HTMLInputElement>('#composer-file').disabled = unbound;
   sendBtn.disabled = busy || !!block;
-  $<HTMLButtonElement>('#composer-attach').disabled = busy;
+  $<HTMLButtonElement>('#composer-attach').disabled = busy || paused;
   $<HTMLButtonElement>('#btn-composer-mode').disabled = busy;
   $<HTMLButtonElement>('#btn-steer-delivery').disabled = busy;
   $('#composer-guard').hidden = !block;
@@ -1995,7 +2277,8 @@ function syncComposerActionButtons(): void {
     return;
   }
 
-  const isStopping = taskStopping(task);
+  const group = memberOf(task);
+  const isStopping = taskStopping(task) || group?.group.status === 'stopping' || !!group?.member.stopping;
   stopBtn.hidden = false;
   stopBtn.disabled = isStopping;
   stopBtn.dataset.stopId = task.dispatchId;
@@ -2094,7 +2377,7 @@ function renderComposerAttachments(): void {
 }
 
 function addComposerAttachments(files: File[]): void {
-  if (!state || state.conversationId === '_global' || currentDraft?.job || !files.length) return;
+  if (!state || inOverview() || state.conversationId === '_global' || currentDraft?.job || !files.length || $<HTMLButtonElement>('#composer-attach').disabled) return;
   const next = [...composerAttachments];
   let totalBytes = next.reduce((sum, f) => sum + (f.size || 0), 0);
   let retained = 0;
@@ -2189,7 +2472,6 @@ async function prepareAttachments(
 // ── Upward Floating Model / Agent Popover ────────────────────────────────────
 function togglePopover(kind: PopoverKind): void {
   const next: PopoverKind = openPopover === kind ? 'none' : kind;
-  if (openPopover === 'executor' || kind === 'executor') closePopover();
   if (next !== 'none') {
     closeTurnJump();
     closeTaskPicker();
@@ -2206,10 +2488,6 @@ function togglePopover(kind: PopoverKind): void {
 
 function closePopover(): void {
   if (openPopover === 'none') return;
-  if (openPopover === 'executor') {
-    executorMenu.hidden = true;
-    executorTrigger.setAttribute('aria-expanded', 'false');
-  }
   openPopover = 'none';
   globalPermissionDraft = null;
   const dialog = $<HTMLDialogElement>('#native-permissions');
@@ -2288,11 +2566,6 @@ function buildModelListHtml(): string {
 }
 
 function renderPopover(listOnly = false): void {
-  if (openPopover === 'executor') {
-    executorMenu.hidden = false;
-    executorTrigger.setAttribute('aria-expanded', 'true');
-    return;
-  }
   const dialog = $<HTMLDialogElement>('#native-permissions');
   const pop = dialog.open ? dialog : $('#composer-popover');
   if (!state || openPopover === 'none') {
@@ -2515,7 +2788,7 @@ function renderSidebarList(): void {
         </div>
         <div class="side-item-meta">
           ${t.external ? '<span>外部会话</span><span>·</span>' : turnCount > 1 ? `<span>${turnCount}轮</span><span>·</span>` : ''}
-          <span>${esc(t.model ? t.model.split('/').pop() : '默认')}</span>
+          <span title="${esc(t.model || '')}">${esc(taskModelLabel(t))}</span>
           ${taskDiffCount(t) ? `<span>· ${taskDiffCount(t)}文件</span>` : ''}
         </div>
       </button>`;
@@ -2561,7 +2834,7 @@ function renderContextMeter(task: DispatchRecord): string {
   const cacheHit = ctx && (ctx.cacheRead || 0) > 0 && used > 0 ? ` · 缓存 ${Math.round(((ctx.cacheRead || 0) / used) * 100)}%` : '';
   const compactCount = ctx?.compactions ? ` · 压缩×${ctx.compactions}` : '';
 
-  const canCompact = Boolean(task.workspaceKind !== 'discarded' && task.nativeSessionId && !task.external &&
+  const canCompact = Boolean(!task.memberQueued && task.workspaceKind !== 'discarded' && task.nativeSessionId && !task.external &&
     (task.executor === 'codex' || task.executor === 'opencode'));
   const isCompacting = task.compactingState === 'running';
   let compactBtn = '';
@@ -2581,7 +2854,7 @@ function renderContextMeter(task: DispatchRecord): string {
       <span>上下文 <strong>${used > 0 ? `${fmtTokens(used)}${limit > 0 ? ` / ${fmtTokens(limit)}` : ''}${pct != null ? ` (${pct}%)` : ''}` : '待上报'}</strong>${cacheHit}${compactCount}</span>
       <span style="display:inline-flex;gap:5px">
         ${compactBtn}
-        ${canCompact ? `<button type="button" class="btn sm subtle" data-fork="${esc(task.dispatchId)}" ${isCompacting || task.compactingState === 'queued' ? 'disabled title="请等待压缩结束再分叉"' : ''}>分叉</button>` : ''}
+        ${canCompact && !task.reviewTarget ? `<button type="button" class="btn sm subtle" data-fork="${esc(task.dispatchId)}" ${isCompacting || task.compactingState === 'queued' ? 'disabled title="请等待压缩结束再分叉"' : ''}>分叉</button>` : ''}
       </span>
     </div>
     ${pct != null ? `<div class="ctx-bar"><div class="ctx-bar-fill ${fillCls}" style="width:${Math.min(100, Math.max(2, pct))}%"></div></div>` : ''}
@@ -3297,9 +3570,9 @@ function renderActivityFold(task: DispatchRecord): string {
 const HOME_LOGO = '<svg class="home-logo" viewBox="0 0 128 128" aria-hidden="true"><use href="#agSupervisorMark" width="128" height="128"/></svg>';
 
 function renderTasksTab(container: HTMLElement): void {
-  if (!state) return;
+  if (!state || inOverview()) return;
   if (state.conversationId === '_global') {
-    container.innerHTML = `<div class="empty-state">${HOME_LOGO}<h4>等待绑定当前对话</h4><p>可先在下方设置派单默认值，仅对未单独设置的对话生效。</p><p>只想设置本次对话？在目标对话中说<br>「打开监管器，先不要派单」。</p></div>`;
+    container.innerHTML = `<div class="empty-state">${HOME_LOGO}<h4>等待绑定当前对话</h4><p>可先在下方设置模型与权限，仅对未单独设置的对话生效。</p><p>只想设置本次对话？在目标对话中说<br>「打开监管器，先不要派单」。</p></div>`;
     return;
   }
   const exec = activeExecutor();
@@ -3333,7 +3606,8 @@ function renderTasksTab(container: HTMLElement): void {
     : '';
   const pickerLabel = activeGroup ? activeGroup.task.title : `${exName} 暂无对话`;
 
-  const compactBar = grouped.length
+  const member = memberOf(task);
+  const compactBar = grouped.length && (!member || grouped.length>1)
     ? `<div class="compact-task-bar">
     <div class="task-picker" id="task-picker">
       <button type="button" class="task-picker-btn" id="btn-task-picker" aria-expanded="${String(taskPickerOpen)}">
@@ -3354,14 +3628,14 @@ function renderTasksTab(container: HTMLElement): void {
               : turnCount > 1
                 ? `<span class="task-picker-tag turns">${turnCount}轮</span>`
                 : '';
-            const modelShort = t.model ? t.model.split('/').pop() : 'CLI默认';
+            const modelShort = taskModelLabel(t);
             return `<button type="button" class="task-picker-opt ${isAct ? 'active' : ''}" data-pick-session="${esc(t.dispatchId)}">
               <span class="dot ${dotCls}"></span>
               <div class="task-picker-opt-body">
                 <div class="task-picker-opt-title">${esc(t.title)}</div>
                 <div class="task-picker-opt-meta">
                   ${tag}
-                  <span>${esc(modelShort)}</span>
+                  <span title="${esc(t.model || '')}">${esc(modelShort)}</span>
                   ${taskDiffCount(t) ? `<span>· ${taskDiffCount(t)}文件</span>` : ''}
                 </div>
               </div>
@@ -3377,7 +3651,7 @@ function renderTasksTab(container: HTMLElement): void {
 
   const available = state.executors;
   const pendingHtml = state.tasks
-    .filter((t) => t.status === 'pending')
+    .filter((t) => t.status === 'pending' && !t.memberQueued)
     .map((p) => {
       const outside = p.needsWorkspaceConfirmation;
       const cwd = p.sourceCwd || p.workdir;
@@ -3422,7 +3696,7 @@ function renderTasksTab(container: HTMLElement): void {
     }
   };
   const questionsHtml = (state.pendingQuestions || [])
-    .filter((q) => q.executor === exec)
+    .filter((q) => q.executor === exec && (!member || q.dispatchId===task?.dispatchId))
     .map(renderQuestionCard)
     .join('');
 
@@ -3431,7 +3705,7 @@ function renderTasksTab(container: HTMLElement): void {
     renderedTaskStatus = '';
     renderedQuestionSig = '';
     renderedHeroSig = '';
-    const empty = state.batches?.length ? historyPageButton() : `
+    const empty = `
       <div class="empty-state">
         ${HOME_LOGO}
         <h4>${exName} 暂无对话</h4>
@@ -3443,26 +3717,34 @@ function renderTasksTab(container: HTMLElement): void {
     return;
   }
 
-  const st = statusLabel(task.status);
+  const outdated=task.reviewStale || member?.member.reviewStale;
+  const resultStale=task.resultStale || member?.member.resultStale;
+  const stopping=taskStopping(task) || member?.member.stopping || member?.group.status==='stopping';
+  const st = stopping && (task.status==='running'||task.memberQueued) ? {text:'停止中',cls:'yellow'}
+    : task.memberQueued ? {text:'排队中',cls:'yellow'} : outdated && task.status==='completed'
+      ? {text:'审查过期',cls:'yellow'} : resultStale && task.status==='completed' ? {text:'待更新',cls:'yellow'} : statusLabel(task.status);
   const elapsed = task.startedMs ? (task.endedMs || nowMs) - task.startedMs : 0;
 
   const metaParts: string[] = [
     task.executor === 'opencode' ? `OpenCode${task.opencodeAgent ? ` (${task.opencodeAgent})` : ''}` : 'Codex',
-    task.model ? task.model.split('/').pop()! : 'CLI 默认',
+    taskModelLabel(task),
     task.effort || '默认思考',
-    task.workspaceKind === 'worktree' ? 'Worktree' : task.workspaceKind === 'discarded' ? 'Worktree 已清理' : '原地',
+    task.workspaceKind === 'worktree' ? task.reviewTarget?'审查工作树':'独立 Worktree' : task.workspaceKind === 'discarded' ? 'Worktree 已清理' : '原地',
   ];
-  if (task.automation) {
-    metaParts[0] = task.executor === 'opencode' ? 'OpenCode' : 'Codex';
-    metaParts[1] = task.automation.model;
-    metaParts.push('自动调度', taskPolicyLabel(task.automation));
+  const groupConfig = groupConfiguration(task);
+  if (groupConfig) {
+    metaParts[1] = task.model || groupConfig.model;
+    const approval=task.effectiveApproval || groupConfig.codexApproval;
+    if(task.executor==='codex' && task.mode!=='read-only' && approval!=='inherit') {
+      metaParts.push({never:'免审批','on-request':'按需审批',untrusted:'审批命令'}[approval]);
+    }
   } else if (task.executor === 'codex' && (task.codexSandbox !== 'inherit' || task.codexApproval !== 'inherit')) {
-    const taskPerm = describeCodexPermission(task.codexSandbox, task.codexApproval);
+    const taskPerm = describeCodexPermission(task.effectiveSandbox || task.codexSandbox, task.effectiveApproval || task.codexApproval);
     metaParts.push(taskPerm.label);
   }
 
   const diffTotal = taskDiffCount(task);
-  const isWorktreeActionable = task.workspaceKind === 'worktree' && task.status !== 'running';
+  const isWorktreeActionable = task.workspaceKind === 'worktree' && !task.reviewTarget && !task.memberQueued && task.status !== 'running';
   const worktreeBtns = isWorktreeActionable
     ? `<button type="button" class="btn sm subtle" data-wt-act="preview" data-wt-id="${esc(task.dispatchId)}">预览合回</button>
        <button type="button" class="btn sm danger" data-wt-act="preview_discard" data-wt-id="${esc(task.dispatchId)}">清理 Worktree</button>`
@@ -3474,28 +3756,36 @@ function renderTasksTab(container: HTMLElement): void {
   const heroHtml = `<section class="card">
     <div class="hero-head">
       <h2 class="hero-title">${esc(task.title)}</h2>
+      ${accessTag(task)}
       <span class="badge ${st.cls}">${task.status === 'running' ? '<span class="dot pulse"></span>' : ''}${st.text}</span>
     </div>
     <div class="hero-meta-line">
-      ${metaParts.map((m) => `<span>${esc(m)}</span>`).join('<span class="meta-sep">·</span>')}
+      ${metaParts.map((m,i) => i === 1
+        ? `<span class="task-model" title="${esc(task.model || (task.status === 'running' ? '等待执行器回报本轮模型' : m))}">${esc(m)}</span>`
+        : `<span>${esc(m)}</span>`).join('<span class="meta-sep">·</span>')}
       ${
         task.status === 'running' && task.startedMs
-          ? `<span class="meta-sep">·</span><span data-live-timer="${task.startedMs}">⏱ ${fmtDuration(elapsed)}</span>`
+          ? `<span class="meta-sep">·</span><span data-live-timer="${task.startedMs}">耗时 ${fmtDuration(elapsed)}</span>`
           : elapsed > 0
-            ? `<span class="meta-sep">·</span><span>⏱ ${fmtDuration(elapsed)}</span>`
+            ? `<span class="meta-sep">·</span><span>耗时 ${fmtDuration(elapsed)}</span>`
             : ''
       }
     </div>
+    ${reviewOrigin(task)}
+    ${resultStale && !outdated ? '<div class="diff-warning" role="alert">前置结果已更新，旧回复仅供参考。请在前置任务完成后追问本成员重新核对。</div>' : ''}
+    ${outdated ? '<div class="diff-warning" role="alert">代码已更新，本轮审查已过期。'+
+      (member && member.group.status!=='aborted'?'请返回协作安排复审。':'请重新发起审查。')+'</div>' : ''}
+    ${task.memberQueued ? `<div class="review-origin">${esc(member?.member.currentStep || member?.group.message || '等待审查结束或并发空位，启动后可继续追加消息。')}</div>` : ''}
     ${task.diffWarning ? `<div class="diff-warning" role="alert">${esc(task.diffWarning)}</div>` : ''}
     ${task.workspaceKind === 'discarded' ? '<div class="diff-warning">原工作树已清理，仅保留历史记录。请核对目录后新建会话。</div>' : ''}
-    <div id="live-progress-host">${renderTaskProgress(task, nowMs)}</div>
+    <div id="live-progress-host">${task.memberQueued?'':renderTaskProgress(task, nowMs)}</div>
     <div id="live-ctx-host" data-ctx-sig="${esc(contextMeterSig(task))}">${renderContextMeter(task)}</div>
     <div class="action-row">
       ${diffTotal > 0 ? `<button type="button" class="btn sm primary" data-jump-diff="1">查看 Diff (${diffTotal})</button>` : ''}
       ${worktreeBtns}
       ${task.status === 'running' ? `<button type="button" class="btn sm danger" data-cancel-task="${esc(task.dispatchId)}" ${taskStopping(task) ? 'disabled' : ''}>${taskStopping(task) ? '停止中…' : '中止'}</button>` : ''}
       ${
-        task.status !== 'running'
+        task.status !== 'running' && !task.memberQueued
           ? `<button type="button" class="btn sm ${confirmingDelete ? 'danger' : 'subtle'}" data-delete-task="${esc(task.dispatchId)}" ${checkingDelete || deleting ? 'disabled' : ''} title="仅删除本会话所有轮次的监管器记录及附件副本，保留原生会话和工作树">${deleting ? '删除中…' : checkingDelete ? '正在核对…' : confirmingDelete ? '确认删除整段 ' + singleDeletePreview!.turnCount + ' 轮记录及草稿附件？' : '删除记录'}</button>`
           : ''
       }
@@ -3630,7 +3920,7 @@ function computeTaskHeroSig(exec: Executor, task: DispatchRecord): string {
     .map((t) => [t.dispatchId, t.instanceId, t.revision, t.needsWorkspaceConfirmation, t.requestedExecutor, t.sourceCwd].join(':'))
     .join(',');
   const groupSig = groupedVisibleTasks(exec)
-    .map((g) => `${g.task.dispatchId}:${g.turnCount}:${g.task.status}`)
+    .map((g) => `${g.task.dispatchId}:${g.turnCount}:${g.task.status}:${g.task.model}`)
     .join(',');
   return [
     pendingIds,
@@ -3642,10 +3932,12 @@ function computeTaskHeroSig(exec: Executor, task: DispatchRecord): string {
     task.summaryOnly ? 'sum' : 'full',
     task.title || '',
     task.model || '',
-    task.effort || '', task.automation && JSON.stringify(task.automation),
+    task.effort || '', task.opencodeAgent || '', task.automation && JSON.stringify(task.automation),
     task.workdir || '',
     task.endedMs || 0,
     task.mode,
+    task.memberQueued, task.reviewStale, task.resultStale, task.effectiveSandbox, task.effectiveApproval,
+    task.reviewTarget?.instanceId, task.reviewTarget?.version, memberOf(task)?.group.revision,
     task.prompt.length,
     (task.attachmentNames || []).join(','),
     taskDiffCount(task),
@@ -4009,11 +4301,13 @@ function renderDiffTab(container: HTMLElement, cardsOnly = false): void {
       class="btn sm ${armed ? 'danger-solid' : 'danger'}" ${busy ? 'disabled' : ''}>${armed ? confirm : label}</button>`;
   };
   const wtApply =
-    task?.workspaceKind === 'worktree' && task.status !== 'running'
+    task?.workspaceKind === 'worktree' && !task.reviewTarget && !task.memberQueued && task.status !== 'running'
       ? `<button type="button" class="btn sm primary" data-wt-act="preview" data-wt-id="${esc(task.dispatchId)}">预览合回</button>`
       : '';
 
   const toolbar = `<div class="card">
+    ${task?.reviewTarget ? reviewOrigin(task) : ''}
+    ${task && (task.reviewStale || memberOf(task)?.member.reviewStale) ? '<div class="diff-warning">代码已更新，审查结论已过期。</div>' : ''}
     <div class="diff-toolbar">
       <strong>${workspace || !task ? '当前工作区' : task.status === 'running' ? '本轮变更' : '本轮结束快照'}</strong>
       ${task && task.workspaceKind !== 'plain' && task.workspaceKind !== 'discarded' ? `<button type="button" class="btn sm subtle" id="btn-diff-scope">${workspace ? '查看本轮变更' : '查看当前工作区'}</button>` : ''}
@@ -4127,7 +4421,7 @@ function renderNativeTab(container: HTMLElement): void {
   const isOcSession = task?.executor === 'opencode' && task.workspaceKind !== 'discarded' && task.nativeSessionId;
   const commandTarget = commandKey(task);
   const targetChanged = isOcSession && commandTargetChanged(task);
-  const hasOcSession = isOcSession && !task.automation && !targetChanged && !isOcSessionBusy(task);
+  const hasOcSession = isOcSession && !groupConfiguration(task) && !targetChanged && !isOcSessionBusy(task);
   const commandArgs = ocCommandDrafts.get(commandTarget) || '';
   const st7 = state.opencodeStats7d;
 
@@ -4229,7 +4523,7 @@ function renderNativeTab(container: HTMLElement): void {
     ${toolTableHtml}
 
     <section class="card">
-      <div style="font-size:12px;font-weight:700;margin-bottom:7px">OpenCode 原生斜杠命令${task?.automation && isOcSession ? '（自动任务请另建手动会话）' : hasOcSession || targetChanged ? '' : isOcSession ? '（请等待当前轮次结束）' : '（选中 OpenCode 会话可用）'}</div>
+      <div style="font-size:12px;font-weight:700;margin-bottom:7px">OpenCode 原生斜杠命令${groupConfiguration(task) && isOcSession ? '（协作任务请另建手动会话）' : hasOcSession || targetChanged ? '' : isOcSession ? '（请等待当前轮次结束）' : '（选中 OpenCode 会话可用）'}</div>
       ${isOcSession ? `<div class="sess-note sess-path">${esc(task.title)} · ${task.mode === 'read-only' ? '只读' : '可写'}<br>${esc(task.workdir)}</div>` : ''}
       ${targetChanged ? '<div class="diff-warning">命令目标已变化。请返回原任务，或核对上方目录后切换。 <button type="button" class="btn sm subtle" data-use-command-target>切换到此任务</button></div>' : ''}
       <input type="text" class="search-input" id="oc-cmd-args" style="margin-bottom:8px" placeholder="可选命令参数（如目标文件或说明）…" value="${esc(commandArgs)}" ${hasOcSession ? '' : 'disabled'} />
@@ -4411,7 +4705,7 @@ function renderSessionsModal(): void {
     <div class="sess-actions">
       ${global
         ? clearBtn('all_dispatches', '清除所有派单对话')
-        : clearBtn('exec', '清空当前 ' + (exec === 'codex' ? 'Codex' : 'OpenCode') + ' 会话') +
+        : (inOverview() ? '' : clearBtn('exec', '清空当前 ' + (exec === 'codex' ? 'Codex' : 'OpenCode') + ' 会话')) +
           clearBtn('all', '清空当前全部会话')}
     </div>
     ${sessionFeedback ? `<div role="status" class="sess-feedback ${sessionFeedback.tone}">${esc(sessionFeedback.text)}</div>` : ''}
@@ -4441,10 +4735,35 @@ function renderSessionsModal(): void {
 }
 
 // ── Full Paint & State Sync ──────────────────────────────────────────────────
+function setActiveTab(tab: ActiveTab): void {
+  activeTab = tab;
+  document.querySelectorAll<HTMLButtonElement>('.nav-tab').forEach(button => {
+    const active = button.dataset.tab === tab;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-selected', String(active));
+  });
+}
+
 function renderAll(allowInPlace = false): void {
   if (!state) return;
-  automationPanel.update(activeTab === 'tasks');
+  if(inOverview() && !state.batches?.length)setActiveTab('tasks');
+  const overview=inOverview();
+  const inner=$('#pane-inner');
+  $('#composer-dock').hidden=overview;
+  inner.hidden=activeTab==='groups';
+  automationPanel.update(activeTab === 'groups');
   renderHeaderAndBar();
+  if(overview){
+    stopStreamLoop();
+    $('#side-list').replaceChildren();
+    renderedTaskId = renderedTaskStatus = renderedQuestionSig = renderedHeroSig = '';
+    if(activeTab==='groups'){
+      if(inner.childNodes.length)inner.replaceChildren();
+      summaryMarkup='';
+    }else renderCollaborationSummary(inner);
+    return;
+  }
+  summaryMarkup='';
   renderSidebarList();
   renderComposerControls();
   if (openPopover !== 'none') renderPopover(true);
@@ -4471,7 +4790,6 @@ function renderAll(allowInPlace = false): void {
   }
 
   const scroller = $('#pane-main');
-  const inner = $('#pane-inner');
   const prevScroll = scroller.scrollTop;
 
   if (activeTab === 'tasks') renderTasksTab(inner);
@@ -4480,7 +4798,10 @@ function renderAll(allowInPlace = false): void {
     renderDiffTab(inner, filterActive);
   } else renderNativeTab(inner);
 
-  scroller.scrollTop = prevScroll;
+  if (pendingScroll && activeTab==='tasks' && task?.instanceId===pendingScroll && !task.summaryOnly) {
+    scroller.scrollTop=memberScroll.get(pendingScroll) || 0;
+    pendingScroll=undefined;
+  } else scroller.scrollTop = prevScroll;
   syncStreamLoop();
 }
 
@@ -4492,6 +4813,17 @@ function switchPanelScope(cid: string, cwd: string, suspend = false): void {
     parkDraft(true);
   }
   scopeEpoch++;
+  pendingMember=undefined;
+  pendingScroll=undefined;
+  summaryMarkup='';
+  memberScroll.clear();
+  closeMemberMenu();
+  $('#member-label').textContent=$('#member-pos').textContent=$('#cnt-collab').textContent='';
+  $('#btn-member-switch').title='';
+  $('#member-bar').hidden=$('#btn-exec-collab').hidden=$('#collab-tabs').hidden=true;
+  $('#exec-switch').classList.remove('with-groups');
+  $('#personal-tabs').hidden=$('#pane-inner').hidden=false;
+  if(inOverview())setActiveTab('tasks');
   automationPanel.reset();
   if (pollTimer) clearTimeout(pollTimer);
   pollTimer = null;
@@ -4501,7 +4833,6 @@ function switchPanelScope(cid: string, cwd: string, suspend = false): void {
   pinnedCwd = cwd;
   state = null;
   defaultsDraft = null;
-  confirmedDefaultsRevision = null;
   sliderDragging = false;
   $('#effort-slider-wrap').classList.remove('dragging');
   focusedExecutor = null;
@@ -4536,6 +4867,8 @@ function switchPanelScope(cid: string, cwd: string, suspend = false): void {
   }
   $('#btn-turn-jump').hidden = $('#running-pulse').hidden = true;
   $('#spectrum-bar').classList.remove('is-running');
+  $('#tab-tasks-label').textContent = '进度';
+  $('#tab-tasks').title = '查看任务进度';
   $('#badge-tasks').textContent = $('#badge-diff').textContent = '0';
   delete $('#badge-diff').dataset.sig;
   $('#conv-bind-label').textContent = '正在绑定对话…';
@@ -4543,7 +4876,7 @@ function switchPanelScope(cid: string, cwd: string, suspend = false): void {
   $('#pane-inner').innerHTML = '<div class="empty-state">正在加载当前对话…</div>';
 }
 
-function applySnapshot(incoming: SupervisorSnapshot, applyFocus = false): void {
+function applySnapshot(incoming: SupervisorSnapshot & {batch?: {batchId:string};receipt?: unknown}, applyFocus = false): void {
   if (awaitingExplicitBinding || !incoming?.conversationId) return;
   const cid = incoming.conversationId;
   // A result can populate a previously unbound panel, never move it to another
@@ -4564,6 +4897,9 @@ function applySnapshot(incoming: SupervisorSnapshot, applyFocus = false): void {
     return;
   }
   const firstSnapshot = !state;
+  const previousTask=getSelectedTask();
+  const previousMember=memberOf(previousTask);
+  const previousGroups=state?.batches;
   const preserveSettings = state && (hasPendingChatSettingsSave() || effortSaveTimer !== null) ? state.settings : null;
   const preserveDefaults = state && settingsQueue.has('_global') ? state.globalDefaults : null;
   if (state?.automationPolicy && incoming.automationPolicy &&
@@ -4634,29 +4970,59 @@ function applySnapshot(incoming: SupervisorSnapshot, applyFocus = false): void {
     state.settings = preserveSettings;
   }
   refreshDefaultsDraft();
-  if (cid !== '_global' && focusedExecutor && !previewExecutorOnly() && !state.tasks.some(t =>
-      t.executor === focusedExecutor || directoryExecutor(t) === focusedExecutor) && !state.query) {
-    focusedExecutor = null;
-  }
-  if (incoming.focusDispatchId) {
+  const proposal=applyFocus && incoming.batch?.batchId;
+  const implicitGroup=!incoming.receipt && !currentDraft && !previousTask && !inOverview() &&
+    (firstSnapshot || !previousGroups?.length) && state.batches?.find(needsAttention);
+  const openingGroup=proposal || (implicitGroup && implicitGroup.batchId);
+  if (openingGroup) {
+    // A batch receipt never retargets the composer at the server's fallback.
+    prepareViewSwitch();
+    setActiveTab('groups');
+  } else if (incoming.focusDispatchId && (!inOverview() || (applyFocus && !!incoming.receipt))) {
+    if(applyFocus && incoming.receipt) {
+      pendingMember=undefined;
+      if(inOverview())setActiveTab('tasks');
+    }
     const focused = state.tasks.find((t) => t.dispatchId === incoming.focusDispatchId);
     const requested = focused && directoryExecutor(focused);
     const previous = prevTasksById?.get(incoming.focusDispatchId);
     if (focused && requested && (applyFocus || firstSnapshot) && !currentDraft &&
         (!previous || !sameTaskInstance(previous, focused) || directoryExecutor(previous) !== requested)) {
       // Preview the requested CLI without treating a pending grant as a conversation.
-      focusedExecutor = requested === state.settings.executor ? null : requested;
+      focusedExecutor = requested;
     } else if (focused && (focused.executor === 'codex' || focused.executor === 'opencode')) {
       // Only let host-initiated open_supervisor (applyFocus=true) override an active selection;
       // periodic poll_state only fills an empty selection so it never hijacks a newly clicked/submitted task.
-      if (applyFocus || firstSnapshot) focusedExecutor = focused.executor === state.settings.executor ? null : focused.executor;
+      if (applyFocus || firstSnapshot) focusedExecutor = focused.executor;
       if (applyFocus || !getSelectedId(focused.executor)) {
         setSelectedId(focused.dispatchId, focused.executor);
       }
     }
   }
+  // A new turn may replace the same member, but never route a draft to
+  // another task, a recycled dispatch ID or a replacement batch.
+  if (!searchQuery && !openingGroup && !incoming.receipt && previousTask && previousMember && !inOverview() &&
+      previousTask.dispatchId===getSelectedId() && previousMember.member.instanceId===previousTask.instanceId) {
+    const group=state.batches?.find(g=>g.batchId===previousMember.group.batchId && g.createdMs===previousMember.group.createdMs);
+    const latest=group?.tasks.find(t=>t.id===previousMember.member.id);
+    if(group && latest && latest.instanceId!==previousTask.instanceId && latest.instanceId) {
+      const rec=recordFor(latest,group);
+      if(rec && (rec.parentDispatchId===previousTask.dispatchId ||
+          previousTask.parentDispatchId===rec.dispatchId && state.tasks.some(t=>t.instanceId===previousTask.instanceId && t.status==='aborted')) &&
+          rec.executor===previousTask.executor &&
+          !currentDraft && !pendingMember && rec.executor) {
+        setSelectedId(rec.dispatchId,rec.executor);
+      }else if(!state.tasks.some(t=>sameTaskInstance(t,previousTask))){
+        prepareViewSwitch();
+        setActiveTab('groups');
+      }
+    } else if(!state.tasks.some(t=>sameTaskInstance(t,previousTask)) && !pendingMember){
+      prepareViewSwitch();
+      if(state.batches?.length)setActiveTab('groups');
+    }
+  }
   reconcileSentDrafts();
-  if (firstSnapshot) {
+  if (firstSnapshot && !inOverview()) {
     const scope = draftScope();
     const draft = drafts.get(lastDraft.get(scope) || '');
     lastDraft.delete(scope);
@@ -4664,12 +5030,13 @@ function applySnapshot(incoming: SupervisorSnapshot, applyFocus = false): void {
     // if any, will be restored by renderComposerControls.
     if (draft && !('receipt' in incoming)) {
       const target = draft.target;
-      focusedExecutor = target.exec === state.settings.executor ? null : target.exec;
+      focusedExecutor = target.exec;
       setSelectedId(target.id || '', target.exec);
       restoreDraft(draft);
     }
   }
   renderAll(true);
+  if (openingGroup) automationPanel.focusGroup(openingGroup);
   if ($<HTMLDialogElement>('#modal-quota')?.open) {
     $('#modal-quota-body').innerHTML = renderQuotaDetailsHtml(
       state.codexQuota,
@@ -4805,21 +5172,27 @@ async function pollNow(forceCapabilities = false): Promise<{ ok: boolean; error?
   if (forceCapabilities) $('#btn-refresh').classList.add('spinning');
   const epoch = scopeEpoch;
   const savedVersion = savedSettingsVersion;
+  const groupsAtRequest = batchReceiptVersion;
   const reqCid = pinnedConversationId || '';
   const reqCwd = pinnedCwd || '';
   const reqQuery = searchQuery;
   const reqLimit = historyLimit;
   let result: { ok: boolean; error?: string } = { ok: true };
   try {
+    const selected=getSelectedTask();
+    const pinnedMember = pendingMember?.dispatchId ||
+      (!reqQuery && selected?.batchId && selected.instanceId ? selected.dispatchId : undefined);
+    const focus=pinnedMember || (inOverview()?'':getSelectedId());
     const res = await callTool<SupervisorSnapshot>('poll_state', {
       conversation_id: reqCid,
       history_scope: 'current',
       query: reqQuery,
       history_limit: reqLimit,
       cwd: reqCwd,
-      focus_dispatch_id: getSelectedId(),
-      focus_revision: state?.tasks.find(t => t.dispatchId === getSelectedId() && !t.summaryOnly)?.revision || undefined,
-      last_fingerprint: forceCapabilities ? '' : state?.fingerprint || '',
+      focus_dispatch_id: focus,
+      ...(pinnedMember?{member_focus:true}:inOverview()?{overview:true}:{}),
+      focus_revision: state?.tasks.find(t => t.dispatchId === focus && !t.summaryOnly)?.revision || undefined,
+      last_fingerprint: forceCapabilities || pendingMember ? '' : state?.fingerprint || '',
       refresh_capabilities: forceCapabilities,
       inspect_executor: state ? activeExecutor() : undefined,
     });
@@ -4829,6 +5202,11 @@ async function pollNow(forceCapabilities = false): Promise<{ ok: boolean; error?
       (!reqCid && Boolean(pinnedConversationId) && Boolean(res.data?.conversationId) && res.data!.conversationId !== pinnedConversationId);
     if (staleContext) {
       result = { ok: true };
+    } else if (groupsAtRequest !== batchReceiptVersion) {
+      // A new host proposal or confirmed group edit supersedes an older
+      // snapshot. Discard it and coalesce a fresh read with queued polling.
+      pollQueued = true;
+      if (state) state.fingerprint = '';
     } else if (res.ok && res.data) {
       if (state && savedVersion !== savedSettingsVersion) {
         // This poll started before a confirmed save. Keep its task updates only.
@@ -4964,22 +5342,25 @@ function wireEvents() {
   automationPanel = wireAutomationPanel({
     current: () => state,
     call: callTool,
+    copy: copyText,
+    sendMessage: async (text:string) => {
+      if (!app.getHostCapabilities()?.message || !state || panelClosed || awaitingExplicitBinding ||
+          document.hidden || !pinnedConversationId || pinnedConversationId==='_global' ||
+          pinnedConversationId!==state.conversationId || (hostContextId && hostContextId!==pinnedConversationId)) return false;
+      try {
+        const result = await app.request<{isError?:boolean}>({
+          method:'ui/message', params:{role:'user', content:[{type:'text',text}]},
+        });
+        return !!result && !result.isError;
+      } catch { return false; }
+    },
     beforeOpen: () => { closePopover(); closeTurnJump(); closeTaskPicker(); },
-    repaint: () => renderAll(true),
+    repaint: () => { batchReceiptVersion++; renderAll(true); },
     refresh: async () => {
       if (state) state.fingerprint = '';
       return (await pollNow(false)).ok;
     },
-    view: item => {
-      const task = state?.tasks.find(t => t.dispatchId === item.dispatchId &&
-        t.instanceId === item.instanceId && t.executor === item.config.executor);
-      if (!task?.executor) { showActionError('任务已变化，请刷新后重试。'); return; }
-      if (getSelectedTask()?.dispatchId !== task.dispatchId) parkDraft();
-      focusedExecutor = task.executor;
-      selectTask(task.dispatchId);
-      renderAll(false);
-      $('.hero-title')?.scrollIntoView({block:'nearest'});
-    },
+    view: item => { void enterMember(item); },
   });
   const updates = wireUpdates(
     args => callTool<UpdateSnapshot>('manage_updates', args),
@@ -5003,58 +5384,6 @@ function wireEvents() {
     },
   );
 
-  // Browsing another CLI before binding must not override "ask" on dispatch.
-  const previewExecutor = (target: Executor) => {
-    closePopover();
-    focusedExecutor = target;
-    renderAll();
-    void pollNow(false);
-  };
-  executorTrigger.addEventListener('click', ev => {
-    ev.stopPropagation();
-    if (state?.conversationId !== '_global') return;
-    togglePopover('executor');
-    if (!executorMenu.hidden) executorMenu.querySelector<HTMLButtonElement>('[aria-checked="true"]')?.focus();
-  });
-  for (const option of executorOptions) {
-    option.addEventListener('click', () => {
-      if (state?.conversationId !== '_global' || openPopover !== 'executor') return;
-      const executor = option.value;
-      if (executor !== 'ask' && executor !== 'codex' && executor !== 'opencode') return;
-      closePopover();
-      executorTrigger.focus();
-      if (executor === state.settings.executor) return;
-      editDefaults({ executor });
-      if (executor !== 'ask') previewExecutor(executor);
-    });
-  }
-  $('#executor-picker').addEventListener('keydown', ev => {
-    if (state?.conversationId !== '_global') return;
-    if (ev.key === 'Escape' || ev.key === 'Tab') {
-      if (openPopover === 'executor') {
-        closePopover();
-        executorTrigger.focus();
-      }
-      return;
-    }
-    // Navigate without changing the draft. Native button activation confirms the choice.
-    const index = executorOptions.indexOf(document.activeElement as HTMLButtonElement);
-    const count = executorOptions.length;
-    let next: number;
-    switch (ev.key) {
-      case 'Home': next = 0; break;
-      case 'End': next = count - 1; break;
-      case 'ArrowDown': next = (index + 1) % count; break;
-      case 'ArrowUp': next = index <= 0 ? count - 1 : index - 1; break;
-      default: return;
-    }
-    ev.preventDefault();
-    if (openPopover !== 'executor') togglePopover('executor');
-    executorOptions[next].focus();
-  });
-  $('#executor-picker').addEventListener('focusout', ev => {
-    if (openPopover === 'executor' && !$('#executor-picker').contains(ev.relatedTarget as Node | null)) closePopover();
-  });
   $('#defaults-cancel').addEventListener('click', () => {
     if (state?.conversationId !== '_global') return;
     closePopover();
@@ -5071,25 +5400,31 @@ function wireEvents() {
     void flushSettingsSaves();
   });
 
-  // Instant 0ms Executor switch
+  $('#btn-exec-collab').onclick=()=>enterOverview(memberOf(getSelectedTask())?.group.batchId);
+  $('#btn-member-back').onclick=()=>enterOverview(memberOf(getSelectedTask())?.group.batchId);
+  $('#btn-member-switch').onclick=()=>{
+    if(!$('#member-menu').hidden){closeMemberMenu();return;}
+    closeTaskPicker();closeTurnJump();closePopover();
+    $('#member-menu').hidden=false;
+    $('#btn-member-switch').setAttribute('aria-expanded','true');
+    renderMemberMenu();
+    $('#member-menu button[aria-current=true]')?.focus({preventScroll:true});
+  };
+
+  // Browsing a different CLI must never mutate chat defaults or invalidate
+  // the revision held by a pending confirmation or queued group member.
   for (const id of ['#btn-exec-codex', '#btn-exec-opencode']) {
-    $(id).addEventListener('click', (ev) => {
+    $(id).addEventListener('click', ev => {
+      if (!state) return;
       const target = (ev.currentTarget as HTMLButtonElement).dataset.exec as Executor;
-      if (state?.conversationId === '_global') return previewExecutor(target);
-      closePopover();
-      if (target !== activeExecutor()) parkDraft();
-      if (previewExecutorOnly()) return previewExecutor(target);
-      applySettingsOptimistic({ executor: target }, 'chat', `已切换为 ${target === 'codex' ? 'Codex' : 'OpenCode'}`);
-      const targetEmpty =
-        state &&
-        ((target === 'codex' && state.codexModels.length === 0) ||
-          (target === 'opencode' && state.opencodeModels.length === 0));
-      if (targetEmpty) {
-        void flushSettingsSaves().then(() => {
-          if (state) state.fingerprint = '';
-          void pollNow(false);
-        });
-      }
+      const changing = target !== activeExecutor() || inOverview();
+      if(changing)prepareViewSwitch();
+      else {closePopover();closeTaskPicker();closeTurnJump();closeMemberMenu();pendingMember=undefined;}
+      if(inOverview())setActiveTab('tasks');
+      focusedExecutor = target;
+      renderAll();
+      if(changing && activeTab==='tasks')$('#pane-main').scrollTop=memberScroll.get(getSelectedTask()?.instanceId || '') || 0;
+      void pollNow(false);
     });
   }
 
@@ -5146,6 +5481,11 @@ function wireEvents() {
   };
   sessionsDialog.addEventListener('close', () => { if (!sessionsDialog.open) closeSessions(); });
   sessionsDialog.addEventListener('cancel', ev => { ev.preventDefault(); closeSessions(); });
+  $('#session-batches').onclick=()=>{
+    if(!state?.batches?.length || clearingSessions)return;
+    closeSessions();
+    enterOverview();
+  };
   $('#modal-sessions-close').addEventListener('click', closeSessions);
   $('#modal-sessions-ok').addEventListener('click', closeSessions);
   $('#modal-sessions-refresh').addEventListener('click', () => {
@@ -5235,19 +5575,23 @@ function wireEvents() {
   // Tabs (pure local 0ms switch!)
   document.querySelectorAll<HTMLButtonElement>('.nav-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
-      activeTab = (btn.dataset.tab as ActiveTab) || 'tasks';
-      document.querySelectorAll<HTMLButtonElement>('.nav-tab').forEach((b) => {
-        const on = b.dataset.tab === activeTab;
-        b.classList.toggle('active', on);
-        b.setAttribute('aria-selected', String(on));
-      });
+      if(btn.closest('[hidden]'))return;
+      pendingMember=undefined;
+      closeMemberMenu();
+      rememberMemberScroll();
+      setActiveTab((btn.dataset.tab as ActiveTab) || 'tasks');
       renderAll();
+      if(inOverview())$('#pane-main').scrollTop=0;
+      else if(activeTab==='tasks' && memberOf(getSelectedTask())) {
+        $('#pane-main').scrollTop=memberScroll.get(getSelectedTask()?.instanceId || '') || 0;
+      }
     });
   });
 
   // Sidebar search (non-blocking cached poll)
   let searchTimer: number | null = null;
   $('#side-search').addEventListener('input', (ev) => {
+    pendingMember=undefined;
     searchQuery = (ev.target as HTMLInputElement).value;
     historyLimit = HISTORY_PAGE_SIZE;
     historyLoading = false;
@@ -5310,6 +5654,7 @@ function wireEvents() {
   });
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') {
+      if(!$('#member-menu').hidden){closeMemberMenu();$('#btn-member-switch').focus();}
       closePopover();
       closeTurnJump();
       if (taskPickerOpen) {
@@ -5328,7 +5673,6 @@ function wireEvents() {
     if (
       openPopover !== 'none' &&
       !target.closest('#composer-popover') &&
-      !target.closest('#executor-picker') &&
       !target.closest('#native-permissions') &&
       !target.closest('#btn-pick-model') &&
       !target.closest('#btn-exec-extra') &&
@@ -5337,6 +5681,7 @@ function wireEvents() {
     ) {
       closePopover();
     }
+    if(!$('#member-menu').hidden && !target.closest('#member-bar'))closeMemberMenu();
     if (turnJumpOpen && !target.closest('#turn-jump-popover') && !target.closest('#btn-turn-jump')) {
       closeTurnJump();
     }
@@ -5391,7 +5736,8 @@ function wireEvents() {
         renderTurnJumpButtonAndPopover();
         renderTasksTabPreservingScroll();
       }
-      $('#pane-main').scrollTop = 0;
+      if (activeTab==='tasks') $('#pane-inner').scrollIntoView({block:'start'});
+      else $('#pane-main').scrollTop = 0;
       return;
     }
 
@@ -5809,6 +6155,8 @@ function wireEvents() {
     }
     const forkBtn = target.closest<HTMLButtonElement>('[data-fork]');
     if (forkBtn?.dataset.fork) {
+      const original=getSelectedTask();
+      if(!original || original.reviewTarget || original.memberQueued || original.dispatchId!==forkBtn.dataset.fork)return;
       const epoch = scopeEpoch;
       const exec = activeExecutor();
       forkBtn.disabled = true;
@@ -5864,7 +6212,7 @@ function wireEvents() {
     const wtBtn = target.closest<HTMLButtonElement>('[data-wt-act]');
     if (wtBtn?.dataset.wtAct && wtBtn.dataset.wtId) {
       const task = getSelectedTask();
-      if (!state || task?.workspaceKind !== 'worktree' || wtBtn.dataset.wtId !== task.dispatchId) return;
+      if (!state || task?.workspaceKind !== 'worktree' || task.reviewTarget || task.memberQueued || wtBtn.dataset.wtId !== task.dispatchId) return;
       const epoch = scopeEpoch;
       const binding = { dispatch_id: task.dispatchId, conversation_id: state.conversationId, cwd: state.activeCwd };
       await reviewWorktree(wtBtn.dataset.wtAct === 'preview_discard', task.workdir,
@@ -5879,6 +6227,15 @@ function wireEvents() {
           state.fingerprint = '';
           void pollNow(false);
         });
+      return;
+    }
+
+    const sourceButton=target.closest<HTMLButtonElement>('[data-review-source]');
+    if(sourceButton) {
+      const task=getSelectedTask();
+      const source=task && sourceOfReview(task);
+      if (source?.instanceId && source.instanceId===sourceButton.dataset.reviewSource) void enterMember(source,'diff');
+      else showActionError('审查对象已变化，请返回协作重新核对。');
       return;
     }
 
@@ -6146,6 +6503,7 @@ function wireEvents() {
     renderComposerControls();
   });
   compInput.addEventListener('input', () => {
+    pendingMember=undefined;
     recordDraft();
     compInput.style.height = '34px';
     compInput.style.height = `${Math.min(112, Math.max(34, compInput.scrollHeight))}px`;
@@ -6160,7 +6518,7 @@ function wireEvents() {
   let pickerTarget: string | undefined;
   const pickerBinding = () => {
     const task = getSelectedTask();
-    return state && !panelClosed ? JSON.stringify([scopeEpoch, draftKey(activeExecutor(), task),
+    return state && !inOverview() && !panelClosed ? JSON.stringify([scopeEpoch, draftKey(activeExecutor(), task),
       task?.nativeSessionId, task?.workdir, task?.mode, composerMode, draftPolicy()]) : '';
   };
   attachButton.addEventListener('click', () => {
@@ -6244,7 +6602,10 @@ function wireEvents() {
       return;
     }
     clearActionError();
-    if (status !== 'running') hit.status = status;
+    if (status !== 'running') {
+      hit.status = status;
+      if(status!=='pending')delete hit.memberQueued;
+    }
     renderAll(false);
     state.fingerprint = '';
     await pollNow(false);
@@ -6255,7 +6616,7 @@ function wireEvents() {
   });
 
   const submitComposer = async () => {
-    if (currentDraft?.job || panelClosed) return;
+    if (currentDraft?.job || panelClosed || inOverview()) return;
     const text = compInput.value.trim();
     if (!text && !composerAttachments.length) return;
     if (!state || awaitingExplicitBinding || state.conversationId === '_global' ||
@@ -6345,12 +6706,7 @@ function wireEvents() {
         const data = res.data as { childDispatchId?: string; receipt?: { dispatchId?: string } } | undefined;
         const next = data?.childDispatchId || data?.receipt?.dispatchId;
         if (next) setSelectedId(next, exec);
-        activeTab = 'tasks';
-        document.querySelectorAll<HTMLButtonElement>('.nav-tab').forEach(b => {
-          const on = b.dataset.tab === 'tasks';
-          b.classList.toggle('active', on);
-          b.setAttribute('aria-selected', String(on));
-        });
+        setActiveTab('tasks');
         clearActionError();
       }
       renderAll(false);
@@ -6399,7 +6755,7 @@ function wireEvents() {
     if (document.hidden) return;
     document.querySelectorAll<HTMLElement>('[data-live-timer]').forEach((el) => {
       const startMs = Number(el.dataset.liveTimer || 0);
-      if (startMs > 0) el.textContent = `⏱ ${fmtDuration(Date.now() - startMs)}`;
+      if (startMs > 0) el.textContent = (el.classList.contains('batch-duration')?'':'耗时 ') + fmtDuration(Date.now() - startMs);
     });
     if (activeTab === 'tasks' && state) {
       const curTask = getSelectedTask();
@@ -6411,6 +6767,9 @@ function wireEvents() {
 
   app.onteardown = () => {
     closePopover();
+    pendingMember=undefined;
+    memberScroll.clear();
+    closeMemberMenu();
     automationPanel.reset();
     updates.dispose();
     closeWorktreeDialog();

@@ -65,7 +65,7 @@ async function exercise(html, scenario, serverVersion) {
     const {id,method,params} = e.data;
     if (!method) { pong = id; return; }
     const result = value => send({id,result:value});
-    if (method === 'ui/initialize') result({protocolVersion:params.protocolVersion,hostCapabilities:{},hostContext:{}});
+    if (method === 'ui/initialize') result({protocolVersion:params.protocolVersion,hostCapabilities:{message:{}},hostContext:{}});
     if (method === 'ui/notifications/initialized') {
       send({method:'ui/notifications/tool-input',params:{arguments:{conversation_id:'A',cwd:task.workdir}}});
       show();
@@ -73,6 +73,10 @@ async function exercise(html, scenario, serverVersion) {
     if (method === 'com.google.antigravity/toggle-aux-pane') {
       calls.push({name:'openFile',...params});
       if (!onTool?.('openFile',params,result)) result({});
+    }
+    if (method === 'ui/message') {
+      calls.push({name:'ui/message',...params});
+      if (!onTool?.('ui/message',params,result)) result({});
     }
     if (method !== 'tools/call') return;
     const ok = data => result({structuredContent:data,content:[]});
