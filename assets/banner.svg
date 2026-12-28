@@ -135,7 +135,7 @@
 
         <rect x="436" y="0" width="136" height="32" rx="16" fill="#141418" stroke="#9B5CFF" stroke-opacity="0.35" stroke-width="1"/>
         <circle cx="452" cy="16" r="4" fill="#9B5CFF"/>
-        <text x="464" y="20.5" class="font-mono" font-size="12" font-weight="600" fill="#D8B4FE">Zero Polling</text>
+        <text x="464" y="20.5" class="font-mono" font-size="12" font-weight="600" fill="#D8B4FE">Task Alerts</text>
       </g>
     </g>
 
