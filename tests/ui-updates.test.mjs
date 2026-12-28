@@ -322,3 +322,94 @@ panelTest('GitHub API cooldown does not mask independently verified releases, an
   click('#updates-all');
   check(!$('#updates-targets').innerText.includes('OpenCode') && !get('install').length,'cached offline version entered batch');
 },390);
+
+panelTest('a stable tag under GitHub throttling stays visible and linkable, never installable with cached metadata',async ({
+  $,check,click,wait,get,rows,snap,links,open,
+})=>{
+  const retry=Date.now()+10*60_000;
+  snap.githubRetryAtMs=retry;
+  Object.assign(rows.supervisor,{manualVersion:'8.0.0',retryAtMs:retry,stale:true,
+    notes:'cached release 7.0.0',releaseUrl:'https://example.invalid/old'});
+  await wait(()=>get('status').length>0,'startup');
+  await open();
+  const card=$('[data-update-component="supervisor"]');
+  const link=card.querySelector('a');
+  const url='https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases/tag/v8.0.0';
+  check(card.innerText.includes(rows.supervisor.current+' → 8.0.0') && card.innerText.includes('手动下载'),'missing manual version');
+  check(card.innerText.includes('SHA256SUMS') && !card.innerText.includes('7.0.0') && card.querySelector('details').hidden,'cache mixed with unverified tag');
+  check($('#updates-limit').innerText.includes(new Date(retry).toLocaleTimeString('zh-CN',{hour12:false})),'no retry time');
+  check(link.href===url && link.offsetWidth>0 && link.rel.includes('noopener'),'unexpected manual link');
+  check(card.scrollWidth<=card.clientWidth+1,'narrow card overflow');
+  click('[data-update-component="supervisor"] a');
+  await wait(()=>links.length===1,'manual link');
+  check(links[0]===url && !get('install').length,'manual link attempted install or left official repository');
+  check(card.querySelector('button').disabled && card.querySelector('button').hidden,'supervisor update enabled');
+  check($('#updates-all').textContent.includes('(1)') && !$('[data-update="codex"]').disabled,'independent update blocked');
+  click('#updates-all');
+  check(!$('#updates-targets').innerText.includes('监管器'),'limited component selectable');
+  click('#updates-confirm');
+  await wait(()=>get('install').length===1,'independent update');
+  check(get('install')[0].components.join()==='codex','unverified release included in batch');
+});
+
+panelTest('a manual download never trusts malformed tags and reverts to ordinary release notes after recheck',async ({
+  $,check,click,wait,get,rows,snap,links,open,
+})=>{
+  snap.githubRetryAtMs=Date.now()+90_000;
+  const prefix='https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases/';
+  Object.assign(rows.supervisor,{latest:null,available:false,retryAtMs:snap.githubRetryAtMs,stale:true});
+  await wait(()=>get('status').length>0,'startup');
+  for(const value of [undefined,'8.0.0/../other','8.0.0-rc.1','0.0.1','8.0.0\n']){
+    rows.supervisor.manualVersion=value;
+    await open();
+    const link=$('[data-update-component="supervisor"] a');
+    check(link.href===prefix+'latest' && link.offsetWidth>0,'invalid or missing target escaped latest release');
+    check(!$('[data-update-component="supervisor"] .update-version').innerText.includes('→'),'invalid version displayed');
+    click('#updates-close');
+  }
+  Object.assign(rows.supervisor,{manualVersion:'8.0.0',retryAtMs:undefined,blocked:'该版本没有附带可核验的安装包。'});
+  snap.githubRetryAtMs=undefined;
+  await open();
+  check($('[data-update-component="supervisor"] a').href===prefix+'tag/v8.0.0','missing fallback for unavailable metadata');
+  check($('#updates-limit').hidden && $('[data-update="supervisor"]').disabled,'non-limit error misreported');
+  check(!$('#updates-list').innerText.includes('暂无法核验安装包') && $('#updates-list').innerText.includes('SHA256SUMS'),'duplicate manual guidance');
+  click('#updates-close');
+  Object.assign(rows.supervisor,{manualVersion:undefined,latest:'8.0.0',available:true,stale:false,blocked:undefined,
+    notes:'verified notes',releaseUrl:prefix+'tag/v8.0.0'});
+  await open();
+  check(!$('[data-update="supervisor"]').disabled,'verified update unavailable');
+  click('[data-update-component="supervisor"] summary');
+  check($('[data-update-component="supervisor"] details').innerText.includes('verified notes'),'notes not restored');
+  click('[data-update-component="supervisor"] details a');
+  await wait(()=>links.length===1,'verified link');
+  check(links[0]===prefix+'tag/v8.0.0' && !get('install').length,'download action became install');
+});
+
+panelTest('specific restoration advice, cleanup status and unsupported CLI migrations take precedence over generic prompts',async ({
+  $,check,click,wait,get,rows,open,
+})=>{
+  Object.assign(rows.opencode,{current:'1.2.3',manualOnly:true,blocked:'请手动迁移至 OpenCode 2.x。'});
+  Object.assign(rows.supervisor,{phase:'failed',recovery:true,stale:true,available:false,
+    message:'未能恢复旧版，请从备份目录恢复。',error:'通用错误'});
+  await wait(()=>get('status').length>0,'startup');
+  await open();
+  const card=component=>$('[data-update-component="'+component+'"]');
+  check(card('opencode').innerText.includes('需手动迁移') && !/无需更新|已是最新/.test(card('opencode').innerText),'legacy CLI status');
+  check(card('opencode').querySelector('button').hidden && $('#updates-all').innerText.includes('(1)'),'legacy CLI entered install');
+  check(card('supervisor').innerText.includes('从备份目录恢复') &&
+    !/请先检查更新|通用错误|上次查到/.test(card('supervisor').innerText),'specific restoration advice lost');
+  click('#updates-close');
+  Object.assign(rows.supervisor,{phase:'success',recovery:false,stale:false,available:false,error:undefined,
+    message:'已安装 7.0.0，请重新打开面板。旧文件未清理。'});
+  await open();
+  const text=card('supervisor').innerText;
+  check(text.includes('旧文件未清理') && text.split('请重新打开面板').length===2,'cleanup warning or success message lost');
+  check(text.includes(rows.supervisor.current+' → 7.0.0'),'success implies the old version is still current');
+  check(card('supervisor').querySelector('button').hidden && !get('install').length,'success still offers install');
+  click('#updates-close');
+  Object.assign(rows.codex,{available:false,current:rows.codex.latest});
+  Object.assign(rows.supervisor,{current:rows.supervisor.latest,phase:undefined,message:undefined});
+  click('#btn-updates');
+  await wait(()=>$('#updates-status').innerText.includes('需手动处理'),'manual migration missing from summary');
+  check($('#updates-all').disabled && !card('supervisor').innerText.includes('→'),'reloaded version or disabled controls incorrect');
+});

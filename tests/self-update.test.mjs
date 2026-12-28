@@ -15,7 +15,7 @@ after(() => fs.rmSync(temp,{recursive:true,force:true}));
 const modulePath = path.join(temp,'self-update.mjs');
 buildSync({entryPoints:[path.join(source,'src/self-update.ts')], bundle:true, platform:'node', target:'node22',
   format:'esm', outfile:modulePath});
-const { installSelfUpdate, selfUpdateBlock } = await import(pathToFileURL(modulePath));
+const { installSelfUpdate, selfUpdateBlock, SelfUpdateError } = await import(pathToFileURL(modulePath));
 const currentVersion = '0.0.1';
 const targetVersion = JSON.parse(fs.readFileSync(path.join(source,'package.json'),'utf8')).version;
 const digest = archive => createHash('sha256').update(archive).digest('hex');
@@ -31,6 +31,7 @@ for (const entry of runtime) {
 const sentinel = path.join(temp,'should-never-run');
 fs.writeFileSync(path.join(release,'install.sh'),'#!/bin/sh\ntouch "' + sentinel + '"\n',{mode:0o700});
 fs.writeFileSync(path.join(release,'extra.log'),'skip');
+fs.writeFileSync(path.join(release,'scripts/install-runtime.mjs'), 'throw Error("must not load from archive")');
 const git = (...args) => execFileSync('git',args,{cwd:release, env:{PATH:process.env.PATH,HOME:temp,GIT_CONFIG_NOSYSTEM:'1'},
   maxBuffer:16*1024*1024});
 git('init','-q');
@@ -79,11 +80,12 @@ function fixture(t) {
 }
 
 for(const type of ['Git archive','tar']) {
-  test(type+' self update installs exactly the runtime, preserves prior files and never runs archive code',async t=>{
+  test(type+' self update installs exactly the runtime, retains extras and never runs archive code',async t=>{
     const {root,dataDir,backups,install,progress,checkData}=fixture(t);
     assert.equal(selfUpdateBlock(root,dataDir,currentVersion),undefined);
     const bundle=type==='tar' ? execFileSync('tar',['--exclude=.git','-czf','-',prefix],{cwd:temp,maxBuffer:16*1024*1024}) : archive;
-    await install({archive:bundle});
+    const warning=await install({archive:bundle});
+    assert.match(warning,/额外文件.*previous/);
     assert.deepEqual(fs.readdirSync(root,{recursive:true}).filter(file=>fs.statSync(path.join(root,file)).isFile()).sort(),
       [...runtime].sort());
     for(const entry of runtime) assert.ok(fs.readFileSync(path.join(root,entry)).equals(fs.readFileSync(path.join(source,entry))));
@@ -92,6 +94,7 @@ for(const type of ['Git archive','tar']) {
     assert.ok(progress.length>=2);
     const old=path.join(backups,fs.readdirSync(backups)[0],'previous');
     assert.equal(fs.readFileSync(path.join(old,'custom.txt'),'utf8'),'preserve');
+    for(const entry of runtime)assert.equal(fs.existsSync(path.join(old,entry)),false,entry);
     await assert.rejects(install(),/版本已变化/);
     checkData();
   });
@@ -185,3 +188,83 @@ test('cancellation or a staging change cannot replace the installed plugin',asyn
   assert.deepEqual(fs.readdirSync(backups),[]);
   checkOld();
 });
+
+test('self-update prunes the prior runtime only after verification and leaves unrelated backups alone',async t=>{
+  const {install,root,backups,checkData}=fixture(t);
+  fs.unlinkSync(path.join(root,'custom.txt'));
+  const history=path.join(backups,'history','previous');
+  fs.mkdirSync(history,{recursive:true});
+  fs.writeFileSync(path.join(history,'plugin.json'),'unrelated');
+  assert.equal(await install(),undefined);
+  assert.deepEqual(fs.readdirSync(backups),['history']);
+  assert.equal(fs.readFileSync(path.join(history,'plugin.json'),'utf8'),'unrelated');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root,'plugin.json'))).version,targetVersion);
+  checkData();
+});
+
+test('self-update preserves user folders and does not unlink files through symlinks',async t=>{
+  const {install,root,backups,dataDir,checkData}=fixture(t);
+  const extra=path.join(root,'.opencode','settings');
+  fs.mkdirSync(path.dirname(extra));
+  fs.writeFileSync(extra,'user');
+  fs.writeFileSync(path.join(dataDir,'logo.svg'),'outside');
+  fs.symlinkSync(dataDir,path.join(root,'assets'),'dir');
+  assert.match(await install(),/额外文件/);
+  const previous=path.join(backups,fs.readdirSync(backups)[0],'previous');
+  assert.equal(fs.readFileSync(path.join(previous,'.opencode','settings'),'utf8'),'user');
+  assert.ok(fs.lstatSync(path.join(previous,'assets')).isSymbolicLink());
+  assert.equal(fs.readFileSync(path.join(dataDir,'logo.svg'),'utf8'),'outside');
+  assert.equal(fs.existsSync(path.join(previous,'dist/server.mjs')),false);
+  checkData();
+});
+
+for(const fault of ['backup','stage','corrupt','restore','concurrent','cleanup']){
+  test('self-update handles '+fault+' during the final switch',async t=>{
+    const {install,root,backups,checkOld,checkData}=fixture(t);
+    const rename=fs.renameSync,unlink=fs.unlinkSync;
+    t.mock.method(fs,'renameSync',(from,to)=>{
+      if(fault==='backup' && from===root)throw Error('synthetic first');
+      if((fault==='stage' && from.endsWith('/staged') || fault==='restore') && to===root)throw Error('synthetic second');
+      rename(from,to);
+      if(from.endsWith('/staged')){
+        if(fault==='corrupt')fs.writeFileSync(path.join(to,'plugin.json'),'bad');
+        if(fault==='concurrent'){
+          rename(to,to+'.moved');
+          fs.mkdirSync(to);
+          fs.writeFileSync(path.join(to,'foreign'),'concurrent');
+        }
+      }
+    });
+    if(fault==='cleanup'){
+      t.mock.method(fs,'unlinkSync',file=>{
+        if(file.includes('/previous/'))throw Error('synthetic cleanup');
+        return unlink(file);
+      });
+      const warning=await install();
+      assert.match(warning,/清理未完成.*previous/);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(root,'plugin.json'))).version,targetVersion);
+    }else{
+      await assert.rejects(install(),e=>{
+        assert.ok(e instanceof SelfUpdateError);
+        assert.doesNotMatch(e.message,/synthetic/);
+        assert.ok(!e.message.includes(temp));
+        if(fault==='restore'||fault==='concurrent'){
+          assert.match(e.message,/无法自动还原.*~\/.gemini\/config\/plugin-backups/);
+          assert.ok(e.message.includes(fs.readdirSync(backups)[0]+'/previous'));
+        }else assert.match(e.message,fault==='backup'?/无法暂存旧版/:/已还原旧版/);
+        return true;
+      });
+      if(fault==='concurrent')assert.deepEqual(fs.readdirSync(root),['foreign']);
+      else if(fault==='restore')assert.equal(fs.existsSync(root),false);
+      else{
+        checkOld();
+        assert.deepEqual(fs.readdirSync(backups),[]);
+        return;
+      }
+    }
+    const previous=path.join(backups,fs.readdirSync(backups)[0],'previous');
+    assert.equal(fs.readFileSync(path.join(previous,'dist/server.mjs'),'utf8'),'original');
+    assert.equal(fs.readFileSync(path.join(previous,'custom.txt'),'utf8'),'preserve');
+    checkData();
+  });
+}

@@ -13,8 +13,8 @@ import { OpenCodeBridge } from './opencode-bridge.js';
 import { birth } from './ownership.js';
 import { compareVersions, validVersion } from './update-version.js';
 import { latestRelease, downloadSupervisor, releaseUrl, ReleaseLimit, type UpdateRelease } from './update-releases.js';
-import { detectCliInstall, installCliUpdate } from './cli-update.js';
-import { installSelfUpdate, selfUpdateBlock } from './self-update.js';
+import { cliVersionBlock, detectCliInstall, installCliUpdate } from './cli-update.js';
+import { installSelfUpdate, selfUpdateBlock, SelfUpdateError } from './self-update.js';
 import { resolveExecutable } from './workspace.js';
 
 const ORDER: UpdateComponent[] = ['codex','opencode','supervisor'];
@@ -24,6 +24,7 @@ const MANUAL_INTERVAL = 15_000;
 type Settings = Pick<UpdateSnapshot,'autoCheck'|'prerelease'>;
 type Catalog = Partial<Record<UpdateComponent,{
   checkedMs?:number; attemptedMs?:number; release?:UpdateRelease; error?:string; retryAtMs?:number;
+  manualVersion?:string;
 }>>;
 type Local = { current:string|null; source:string; blocked?:string; file?:string; identity:string };
 type Locations = Record<UpdateComponent,Local>;
@@ -37,6 +38,8 @@ export type UpdateRequest = {
 };
 
 function describe(error:unknown): string {
+  // Constructed locally with a user-relative backup location, never raw I/O text.
+  if (error instanceof SelfUpdateError) return error.message;
   // Installer stdout, request URLs, paths and environment details never go to the panel.
   const text = error instanceof Error ? error.message : '';
   return /^[\u3400-\u9fffA-Za-z0-9，。、（）… ·！：.\-]{1,220}$/.test(text) &&
@@ -236,8 +239,12 @@ export class UpdateService {
       const changes:Catalog = {};
       const checkOne = async (id:UpdateComponent) => {
         const last = catalog[id];
+        let stableTag:string|undefined;
         try {
-          const release = await latestRelease(id,preview,this.abort.signal,this.sourceOptions(id==='supervisor' ? VERSION : null));
+          const release = await latestRelease(id,preview,this.abort.signal,{
+            ...this.sourceOptions(id==='supervisor' ? VERSION : null),
+            onStableTag:version=>{stableTag=version;},
+          });
           if (!release.notes && last?.release?.version===release.version) release.notes=last.release.notes;
           changes[id] = {release,checkedMs:Date.now()};
         } catch (err) {
@@ -245,6 +252,7 @@ export class UpdateService {
           // cannot generate an update confirmation or authorize installation.
           changes[id] = {
             release:last?.release,checkedMs:last?.release ? last.checkedMs : undefined,attemptedMs:Date.now(),
+            manualVersion:stableTag,
             ...(err instanceof ReleaseLimit ? {retryAtMs:err.retryAtMs} : {error:describe(err)}),
           };
         }
@@ -338,15 +346,30 @@ export class UpdateService {
       const needsApi = settings.prerelease || (component === 'supervisor' && newer);
       const retryAtMs = Math.max(row?.retryAtMs || 0, needsApi ? apiResume : 0) || undefined;
       const stale = !!(retryAtMs || row?.error);
-      const available = !stale && newer;
       const previous=progress[component];
+      const manualReason=component!=='supervisor' && cliVersionBlock(component,current,latest);
+      const available = !stale && newer && !manualReason && previous?.phase!=='success';
       const item:UpdateItem = {component,current,source,latest,available,
         checkedMs:latest ? row?.checkedMs : undefined, stale:stale || undefined,retryAtMs,
         notes:release?.notes,releaseUrl:latest ? releaseUrl(component,latest) : undefined,
         error:row?.error,...(stale && previous?.phase==='success' ? {message:'上次更新已完成。'} : previous)};
-      if ((!current || available) && item.phase!=='queued' && item.phase!=='installing') item.blocked = blocked || (!current ? '本机版本未确认，请重新检查。' :
+      if (manualReason) {
+        item.manualOnly=true;
+        item.blocked=manualReason;
+      } else if ((!current || available) && item.phase!=='queued' && item.phase!=='installing') item.blocked = blocked || (!current ? '本机版本未确认，请重新检查。' :
         component === 'supervisor' && !release?.asset ? '该版本没有附带可核验的安装包。' :
         !job && available ? this.blocked(component) : undefined);
+      if (component==='supervisor' && current && (stale || (newer && !release?.asset))) {
+        // A tag is a link for the user, never a substitute for a verified catalog
+        // entry. In particular, never combine a new tag with an older digest.
+        const hint = row?.manualVersion ?? (retryAtMs || !release?.asset ? latest : null);
+        if (hint && validVersion(hint) && !hint.includes('-') && compareVersions(hint,current)>0) {
+          item.manualVersion=hint;
+          item.releaseUrl=releaseUrl(component,hint);
+          item.notes=undefined;
+          item.available=false;
+        }
+      }
       return item;
     });
     // Bound to the running server, this set of installations and this catalog.
@@ -400,6 +423,7 @@ export class UpdateService {
     this.nonce = crypto.randomUUID();
     this.launch(job, async () => {
       const limited = new Map<UpdateComponent,number>();
+      let stableTag:string|undefined;
       for (const id of components) {
         const progress = (message:string) => {
           this.abort.signal.throwIfAborted();
@@ -414,7 +438,10 @@ export class UpdateService {
         try {
           progress('正在重新核对官方版本…');
           const item = items.find(i=>i.component===id)!;
-          const fresh = await latestRelease(id,preview,this.abort.signal,this.sourceOptions(item.current,true));
+          const fresh = await latestRelease(id,preview,this.abort.signal,{
+            ...this.sourceOptions(item.current,true),
+            onStableTag:version=>{stableTag=version;},
+          });
           if (fresh.version!==item.latest || !item.current || compareVersions(fresh.version,item.current)<=0) {
             throw new Error('官方版本已变化，请重新检查并确认。');
           }
@@ -428,15 +455,16 @@ export class UpdateService {
             if (!fresh.asset || fresh.asset.sha256!==expectedDigest) throw new Error('安装包已更改，请重新检查。');
             progress('正在下载官方安装包…');
             const archive = await downloadSupervisor(fresh,this.abort.signal);
-            await installSelfUpdate({root:this.root,dataDir:this.store.dataDir,currentVersion:VERSION,
+            const warning=await installSelfUpdate({root:this.root,dataDir:this.store.dataDir,currentVersion:VERSION,
               targetVersion:fresh.version,archive,sha256:fresh.asset.sha256,progress});
+            job.progress[id]={phase:'success',message:`已成功更新至 v${fresh.version}。请重新打开面板，若仍显示旧版本，请在插件管理中重载监管器和通知 Sidecar。`+(warning || '')};
           } else {
             await this.upgradeCli(id,local[id],fresh.version,progress);
+            job.progress[id]={phase:'success',message:'版本和原生接口已验证。'};
           }
-          job.progress[id] = {phase:'success',message:id==='supervisor' ? '新版本已安装，请重新打开面板。' : '版本和原生接口已验证。'};
         } catch (err) {
           if (err instanceof ReleaseLimit) limited.set(id,err.retryAtMs);
-          job.progress[id] = {phase:'failed',message:describe(err)};
+          job.progress[id] = {phase:'failed',message:describe(err),recovery:err instanceof SelfUpdateError};
         }
         if (this.abort.signal.aborted) break;
         this.store.tryWrite(() => {
@@ -454,6 +482,7 @@ export class UpdateService {
         for (const id of failed) {
           const retryAtMs = limited.get(id);
           catalog[id] = {...catalog[id],attemptedMs:Date.now(),retryAtMs,
+            manualVersion:id==='supervisor' && retryAtMs ? stableTag : undefined,
             error:retryAtMs ? undefined : job.progress[id]?.message || '更新未完成，请重新检查。'};
         }
         this.store.setKV(key,catalog);

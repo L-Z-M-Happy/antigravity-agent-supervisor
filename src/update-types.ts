@@ -10,6 +10,10 @@ export interface UpdateItem {
   stale?: boolean;
   retryAtMs?: number;
   warning?: string;
+  /** Verified official tag for display only, never an install candidate. */
+  manualVersion?: string;
+  manualOnly?: boolean;
+  recovery?: boolean;
   notes?: string;
   releaseUrl?: string;
   blocked?: string;
@@ -37,5 +41,5 @@ export interface UpdateJob {
   birth: string;
   kind: 'check' | 'install';
   components: UpdateComponent[];
-  progress: Partial<Record<UpdateComponent, Pick<UpdateItem,'phase' | 'message'>>>;
+  progress: Partial<Record<UpdateComponent, Pick<UpdateItem,'phase' | 'message' | 'recovery'>>>;
 }

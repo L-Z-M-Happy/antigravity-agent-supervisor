@@ -8,16 +8,12 @@ import { gunzip } from 'node:zlib';
 import { promisify } from 'node:util';
 import { compareVersions, validVersion } from './update-version.js';
 
-const NAME = 'agent-supervisor';
+import { name as NAME, runtime as RUNTIME, cleanRuntime, switchRuntime } from '../scripts/install-runtime.mjs';
+export { SelfUpdateError } from '../scripts/install-runtime.mjs';
+
 const PREFIX = 'antigravity-agent-supervisor/';
 const MiB = 1024 * 1024;
 const unpack = promisify(gunzip);
-// Match install.sh. Archive paths, modes and ownership are never used to write files.
-const RUNTIME = [
-  'plugin.json', 'package.json', 'hooks.json', 'mcp_config.json', 'LICENSE', 'assets/logo.svg',
-  'dist/server.mjs', 'dist/notifier.mjs', 'ui/app.html', 'scripts/hook.mjs',
-  'rules/AGENTS.md', 'skills/agent-supervisor/SKILL.md', 'sidecars/notifier/sidecar.json',
-];
 
 function octal(field: Buffer): number {
   const value = field.toString('latin1').replace(/[\0 ]+$/, '').trimStart();
@@ -109,7 +105,7 @@ export function selfUpdateBlock(root: string, dataDir: string, currentVersion: s
   try {
     const home = fs.realpathSync(os.homedir());
     const expected = path.join(home, '.gemini', 'config', 'plugins', NAME);
-    if (root !== expected || fs.existsSync(path.join(root, '.git'))) return '仅支持更新标准目录内的已安装插件。';
+    if (root !== expected || ['.git', 'install.sh', 'src'].some(name => fs.lstatSync(path.join(root, name), { throwIfNoEntry:false }))) return '仅支持更新标准目录内的已安装插件。';
     checkDirectory(root);
     for (const file of [dataDir, process.env.AGENT_SUPERVISOR_DATA_DIR, process.env.PLUGIN_DATA]) {
       if (!file) continue;
@@ -135,7 +131,7 @@ export function selfUpdateBlock(root: string, dataDir: string, currentVersion: s
 export async function installSelfUpdate(opts: {
   root: string; dataDir: string; currentVersion: string; targetVersion: string;
   archive: Buffer; sha256: string; progress: (message: string) => void;
-}): Promise<void> {
+}): Promise<void | string> {
   const { root, dataDir, currentVersion, targetVersion, archive, sha256, progress } = opts;
   const check = () => {
     const blocked = selfUpdateBlock(root, dataDir, currentVersion);
@@ -163,37 +159,19 @@ export async function installSelfUpdate(opts: {
   const transaction = fs.mkdtempSync(path.join(base, new Date().toISOString().replace(/:/g, '-') + '-'));
   const stage = path.join(transaction, 'staged');
   const previous = path.join(transaction, 'previous');
-  let moved = false;
+  fs.mkdirSync(stage, { mode: 0o700 });
+  const staged = fs.lstatSync(stage);
   try {
-    fs.mkdirSync(stage, { mode: 0o700 });
     for (const entry of RUNTIME) {
       const dest = path.join(stage, entry);
       fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
       fs.writeFileSync(dest, files.get(entry)!, { flag: 'wx', mode: 0o600 });
     }
     progress('正在切换监管器，完成后请重新打开面板');
-    const current = check();
-    if (initial.ino !== current.ino || initial.dev !== current.dev) throw new Error('安装目录已变化，请重新检查。');
-    checkDirectory(stage);
-    for (const entry of RUNTIME) {
-      const file = path.join(stage, entry);
-      const st = fs.lstatSync(file);
-      const expected = files.get(entry)!;
-      if (!st.isFile() || st.size !== expected.length || fs.realpathSync(file) !== file ||
-          !fs.readFileSync(file).equals(expected)) throw new Error('暂存的安装文件已变化，请重试。');
-    }
-    // Finish both renames in one synchronous step. Do not invoke an installer
-    // supplied by the archive or modify the plugin data directory.
-    fs.renameSync(root, previous);
-    moved = true;
-    try {
-      fs.renameSync(stage, root);
-    } catch {
-      throw new Error('无法将暂存文件移入安装目录。原插件保留在 ' + previous);
-    }
+    check();
+    return switchRuntime(root, stage, previous, initial, staged, files);
   } finally {
-    if (!moved && fs.existsSync(transaction) && fs.realpathSync(transaction) === transaction) {
-      fs.rmSync(transaction, { recursive: true, force: true });
-    }
+    cleanRuntime(stage, staged);
+    try { fs.rmdirSync(transaction); } catch { /* A retained backup or staging files. */ }
   }
 }

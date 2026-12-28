@@ -29,10 +29,27 @@ function releaseLink(item: UpdateItem) {
   return item.releaseUrl === trusted ? trusted : '';
 }
 
-function isUpgrade(item: UpdateItem) {
-  return Boolean(!item.stale && !item.retryAtMs && !item.error &&
+// A tag from the latest-release redirect is useful for a manual download.
+// It must never be combined with a cached digest or used as an install target.
+function manualDownload(item: UpdateItem) {
+  if (item.component !== 'supervisor' || item.recovery || (item.phase && item.phase !== 'failed')) return;
+  const version = item.manualVersion;
+  const root = 'https://github.com/' + repos.supervisor + '/releases/';
+  if (version && validVersion(version) && !version.includes('-') &&
+      item.current && validVersion(item.current) && compareVersions(version,item.current) > 0) {
+    return {version, url:root + 'tag/v' + version};
+  }
+  if (item.retryAtMs) return {version:undefined, url:root + 'latest'};
+}
+
+function newerRelease(item: UpdateItem) {
+  return Boolean(!item.stale && !item.retryAtMs && !item.error && !item.manualVersion &&
     item.current && item.latest && validVersion(item.current) && validVersion(item.latest) &&
-    compareVersions(item.latest,item.current) > 0 && item.available);
+    compareVersions(item.latest,item.current) > 0);
+}
+
+function isUpgrade(item: UpdateItem) {
+  return !item.recovery && !item.manualOnly && item.available && newerRelease(item);
 }
 
 function localTime(ms: number) {
@@ -42,8 +59,10 @@ function localTime(ms: number) {
   return day + date.toLocaleTimeString('zh-CN', {hour12:false});
 }
 
-function status(item: UpdateItem) {
+function status(item: UpdateItem, manualVersion?: string) {
   if (item.phase) return phases[item.phase];
+  if (manualVersion) return '有新版';
+  if (item.manualOnly) return item.component === 'opencode' ? '需手动迁移' : '需手动更新';
   if (item.stale || item.retryAtMs) return item.latest ? '上次结果' : '待核实';
   if (item.error) return '检查失败';
   if (!item.current) return item.source === '未安装' ? '未安装' : '版本未核实';
@@ -52,10 +71,13 @@ function status(item: UpdateItem) {
   return item.current === item.latest ? '已是最新' : '无需更新';
 }
 
-function versions(item: UpdateItem) {
+function versions(item: UpdateItem, manualVersion?: string) {
   if (!item.current) return item.source === '未安装' ? '未找到可执行文件' : '已安装，版本未核实';
   const parts = [item.current];
-  if (isUpgrade(item) && item.latest) parts.push(item.latest);
+  if (manualVersion) parts.push(manualVersion);
+  // The old service can still report its version until the host reloads.
+  else if (item.latest && (isUpgrade(item) ||
+    (item.component === 'supervisor' && item.phase === 'success' && newerRelease(item)))) parts.push(item.latest);
   return parts.join(' → ');
 }
 
@@ -137,6 +159,7 @@ export function wireUpdates(
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
     link.addEventListener('click', ev => {
+      if (!link.hasAttribute('href')) return;
       if (!host.getHostCapabilities()?.openLinks) return;
       ev.preventDefault();
       const url = link.href;
@@ -153,31 +176,40 @@ export function wireUpdates(
     return (item: UpdateItem | undefined, enabled: boolean) => {
       section.hidden = !item;
       if (!item) return;
-      const label = status(item);
+      const manual = manualDownload(item);
+      const label = status(item,manual?.version);
       badge.textContent = label;
-      badge.dataset.tone = item.phase === 'failed' || (item.error && !item.retryAtMs && !item.stale) ? 'error' :
-        item.phase === 'success' || label === '已是最新' ? 'ok' : isUpgrade(item) ? 'available' : '';
-      version.textContent = versions(item);
+      badge.dataset.tone = item.phase === 'failed' || (item.error && !manual && !item.retryAtMs && !item.stale) ? 'error' :
+        item.phase === 'success' || label === '已是最新' ? 'ok' : isUpgrade(item) || manual?.version ? 'available' : '';
+      version.textContent = versions(item,manual?.version);
       source.textContent = item.source === '未安装' ? '' : item.source || '安装来源未确认';
-      if (item.checkedMs) source.title = '上次成功检查 ' + new Date(item.checkedMs).toLocaleString('zh-CN');
+      if (item.checkedMs && !manual) source.title = '上次成功检查 ' + new Date(item.checkedMs).toLocaleString('zh-CN');
       else source.removeAttribute('title');
-      const guidance = item.phase === 'failed' ? '请先检查更新，核实本机版本后再决定是否重试。' : '';
-      const previous = item.stale && item.latest ? '上次查到 ' + item.latest +
+      const guidance = manual ? (item.blocked ? '' : '暂无法核验安装包。') +
+        '可在 GitHub 下载压缩包和 SHA256SUMS，校验后手动安装。' :
+        item.phase === 'failed' && !item.recovery ? '请先检查更新，核实本机版本后再决定是否重试。' : '';
+      const previous = !manual && !item.recovery && item.stale && item.latest ? '上次查到 ' + item.latest +
         (item.checkedMs ? ' · ' + localTime(item.checkedMs) : '') : '';
-      const details = item.retryAtMs ? [] : [item.warning, item.error];
-      reason.textContent = [...new Set([item.message, previous, ...details, item.blocked, guidance].filter(Boolean))].join('\n');
+      const details = item.retryAtMs || manual ? [] : [item.warning, item.error];
+      const messages = item.recovery && item.message ? [item.message] :
+        [item.message, previous, ...details, item.blocked, guidance];
+      reason.textContent = [...new Set(messages.filter(Boolean))].join('\n');
       reason.hidden = !reason.textContent;
       reason.classList.toggle('error', badge.dataset.tone === 'error');
       update.disabled = !enabled || !canInstall(item);
-      update.hidden = !isUpgrade(item) || item.phase === 'installing' || item.phase === 'queued';
+      update.hidden = !isUpgrade(item) || item.phase === 'installing' || item.phase === 'queued' || item.phase === 'success';
       update.setAttribute('aria-label', '更新 ' + names[id]);
-      const url = releaseLink(item);
+      const url = manual?.url || releaseLink(item);
+      const parent = manual ? row : more;
+      if (link.parentElement !== parent) parent.append(link);
+      link.textContent = manual ? '手动下载 ↗' : '在 GitHub 查看发布说明 ↗';
+      link.className = manual ? 'btn sm subtle' : '';
       if (url) link.href = url;
       else link.removeAttribute('href');
       link.hidden = !url;
-      notes.textContent = item.notes || '';
-      notes.hidden = !item.notes;
-      more.hidden = !item.notes && !url;
+      notes.textContent = manual ? '' : item.notes || '';
+      notes.hidden = !notes.textContent;
+      more.hidden = !!manual || (!item.notes && !url);
     };
   }
 
@@ -185,7 +217,7 @@ export function wireUpdates(
   const items = () => order.map(id => snapshot?.items.find(i => i.component === id)).filter((i): i is UpdateItem => !!i);
   function render() {
     const list = items();
-    const available = list.filter(i => i.phase !== 'success' && isUpgrade(i)).length;
+    const available = list.filter(i => i.phase !== 'success' && (isUpgrade(i) || manualDownload(i)?.version)).length;
     const unconfirmed = list.filter(i => i.stale || i.retryAtMs);
     const retryAt = Math.max(0,...list.map(i => i.retryAtMs || 0));
     const count = list.filter(canInstall).length;
@@ -197,6 +229,7 @@ export function wireUpdates(
       !snapshot ? pending ? '正在读取组件状态…' : '未获取组件状态' :
       list.some(i => i.phase === 'failed') ? '更新未全部完成，请查看失败原因' :
       available ? available + ' 个组件有新版本' :
+      list.some(i => i.manualOnly) ? '部分组件需手动处理' :
       list.some(i => i.phase === 'success') ? unconfirmed.length ? '安装成功，暂未核实最新版本' : '更新完成' :
       unconfirmed.length ? (unconfirmed.length === list.length ? '暂未核实最新版本' : '部分组件待核实') :
       list.some(i => i.error) ? (list.every(i => i.error) ? '暂时无法检查更新' : '部分组件检查失败') :

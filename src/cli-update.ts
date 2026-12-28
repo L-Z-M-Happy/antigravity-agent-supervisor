@@ -204,14 +204,23 @@ function isolatedEnv(dir:string):NodeJS.ProcessEnv {
   return env;
 }
 
+export function cliVersionBlock(component:Cli, current:string|null, target:string|null):string|undefined {
+  if (component==='opencode') {
+    if (current && !current.startsWith('2.')) return '当前 OpenCode 版本不支持一键更新，请先按官方说明手动迁移到 2.x。';
+    if (target && !target.startsWith('2.')) return '此 OpenCode 版本需要手动迁移，仅支持在 2.x 内更新。';
+  }
+  if (component==='codex' && target && /-(?:linux|darwin|win32)-(?:arm64|x64)$/.test(target)) {
+    return '此 Codex 版本为平台专用包，请通过原安装工具手动更新。';
+  }
+}
+
 export async function installCliUpdate(opts:{
   component:Cli; cliPath:string; targetVersion:string; manager:ProcessManager; progress:(message:string)=>void;
 }):Promise<void> {
   const {component,cliPath,targetVersion,manager,progress}=opts;
-  if (!validVersion(targetVersion) ||
-      (component==='codex' && /-(?:linux|darwin|win32)-(?:arm64|x64)$/.test(targetVersion))) {
-    throw new Error('未确认可安装的 CLI 版本。');
-  }
+  if (!validVersion(targetVersion)) throw new Error('未确认可安装的 CLI 版本。');
+  const targetBlock=cliVersionBlock(component,null,targetVersion);
+  if (targetBlock) throw new Error(targetBlock);
   const source=detectCliInstall(component,cliPath);
   const {kind,command,prefix,executable}=source;
   if (!kind || !command || !executable || source.blocked) throw new Error(source.blocked || '无法确认安装来源。');
@@ -234,13 +243,12 @@ export async function installCliUpdate(opts:{
       return version;
     };
     const current=source.version || await probe(executable);
+    const currentBlock=cliVersionBlock(component,current,null);
+    if (currentBlock) throw new Error(currentBlock);
     if (compareVersions(targetVersion,current)<=0) throw new Error('目标版本没有更新，请重新检查。');
     const common=['--ignore-scripts','--registry='+registry];
     let staged:string|undefined;
     if (component==='opencode') {
-      if (!current.startsWith('2.') || !targetVersion.startsWith('2.')) {
-        throw new Error('OpenCode 的安装渠道已变化，请手动核实版本。');
-      }
       progress('正在下载 OpenCode 官方平台包并验证版本…');
       const npm=npmCli();
       if (!npm) throw new Error('找不到可信 npm。');

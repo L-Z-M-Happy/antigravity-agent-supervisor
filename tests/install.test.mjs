@@ -17,7 +17,7 @@ function fixture(t) {
   t.after(() => fs.rmSync(tmp,{recursive:true,force:true}));
   const home = path.join(tmp,'test home');
   const src = path.join(tmp,'test source');
-  for (const file of [...runtime,'install.sh']) {
+  for (const file of [...runtime,'install.sh','scripts/install-runtime.mjs']) {
     fs.mkdirSync(path.dirname(path.join(src,file)),{recursive:true});
     fs.copyFileSync(path.join(root,file),path.join(src,file));
   }
@@ -35,7 +35,7 @@ function fixture(t) {
   return {run,src,target,backups,tmp,data,verifyData};
 }
 
-test('clean install and upgrade copy only runnable files and preserve a complete backup outside discovery', t => {
+test('clean install and upgrade remove old runtime files but retain extras outside discovery', t => {
   const {run,src,target,backups,verifyData} = fixture(t);
   for (const extra of ['debug.log','local.sqlite','assets/test.svg','dist/development.mjs']) {
     fs.writeFileSync(path.join(src,extra),'not shipped');
@@ -56,7 +56,8 @@ test('clean install and upgrade copy only runnable files and preserve a complete
   const dirs = fs.readdirSync(backups);
   assert.equal(dirs.length,1);
   const previous = path.join(backups,dirs[0],'previous');
-  assert.ok(upgrade.stdout.includes(previous));
+  assert.ok(upgrade.stdout.includes('~/.gemini/config/plugin-backups/agent-supervisor/'+dirs[0]+'/previous'));
+  for (const entry of runtime) assert.equal(fs.existsSync(path.join(previous,entry)),false,entry);
   for (const file of ['user-owned.txt','.opencode/overrides.json','node_modules/test/module.js']) {
     assert.equal(fs.readFileSync(path.join(previous,file),'utf8'),'keep');
   }
@@ -73,6 +74,7 @@ test('a damaged package or inconsistent bundled version never displaces the inst
     ['ui/app.html', s=>s.replace('agent-supervisor-version','missing-version')],
     ['package.json', s=>s.replace('"version": "','"version": "0.')],
     ['scripts/hook.mjs', ()=>null],
+    ['scripts/install-runtime.mjs', ()=>null],
   ]) {
     const location = path.join(src,file);
     const before = fs.readFileSync(location,'utf8');
@@ -111,9 +113,90 @@ test('failure during the final swap restores the old directory and rejects links
   `);
   const result = run({NODE_OPTIONS:'--require '+JSON.stringify(injection)});
   assert.notEqual(result.status,0);
-  assert.match(result.stderr,/synthetic failure during rename/);
+  assert.match(result.stderr,/已还原旧版/);
   assert.deepEqual(fs.readdirSync(target),['existing']);
   assert.equal(fs.readFileSync(path.join(target,'existing'),'utf8'),'keep');
   assert.deepEqual(fs.readdirSync(backups),[]);
   verifyData();
 });
+
+test('a manual upgrade removes only its own validated runtime and leaves previous backups alone',t=>{
+  const {run,backups,target,verifyData}=fixture(t);
+  const history=path.join(backups,'history','previous');
+  fs.mkdirSync(history,{recursive:true});
+  fs.writeFileSync(path.join(history,'plugin.json'),'history');
+  for(let i=0;i<3;i++){
+    const result=run();
+    assert.equal(result.status,0,result.stderr);
+    assert.deepEqual(fs.readdirSync(backups),['history']);
+    assert.equal(fs.readFileSync(path.join(history,'plugin.json'),'utf8'),'history');
+    assert.ok(fs.existsSync(path.join(target,'plugin.json')));
+    verifyData();
+  }
+});
+
+test('manual installation protects a source checkout and does not purge files in an unidentified old directory',t=>{
+  const {run,target,backups,verifyData}=fixture(t);
+  fs.mkdirSync(path.join(target,'.git'),{recursive:true});
+  fs.writeFileSync(path.join(target,'LICENSE'),'not from the plugin');
+  assert.notEqual(run().status,0);
+  assert.equal(fs.readFileSync(path.join(target,'LICENSE'),'utf8'),'not from the plugin');
+  fs.rmdirSync(path.join(target,'.git'));
+  const result=run();
+  assert.equal(result.status,0,result.stderr);
+  assert.match(result.stdout,/完整保留/);
+  const previous=path.join(backups,fs.readdirSync(backups)[0],'previous');
+  assert.equal(fs.readFileSync(path.join(previous,'LICENSE'),'utf8'),'not from the plugin');
+  verifyData();
+});
+
+for(const fault of ['backup','corrupt','restore','concurrent','cleanup']){
+  test('manual upgrade handles '+fault+' without overwriting user data',t=>{
+    const {run,target,backups,tmp,verifyData}=fixture(t);
+    assert.equal(run().status,0);
+    fs.writeFileSync(path.join(target,'LICENSE'),'old');
+    const injection=path.join(tmp,'inject.cjs');
+    fs.writeFileSync(injection,`
+      const fs=require('node:fs');
+      const rename=fs.renameSync, unlink=fs.unlinkSync;
+      const fault=process.env.TEST_FAULT;
+      fs.renameSync=(from,to)=>{
+        if(fault==='backup' && to.endsWith('/previous'))throw Error('synthetic');
+        if(fault==='restore' && (from.endsWith('/staged') || from.endsWith('/previous')))throw Error('synthetic');
+        if(fault==='concurrent' && from.endsWith('/staged')){
+          fs.mkdirSync(to);
+          fs.writeFileSync(to+'/foreign.txt','other install');
+          throw Error('synthetic');
+        }
+        rename(from,to);
+        if(fault==='corrupt' && from.endsWith('/staged'))fs.writeFileSync(to+'/plugin.json','corrupt');
+      };
+      fs.unlinkSync=file=>{
+        if(fault==='cleanup' && file.includes('/previous/'))throw Error('synthetic');
+        unlink(file);
+      };
+    `);
+    const result=run({NODE_OPTIONS:'--require '+JSON.stringify(injection), TEST_FAULT:fault});
+    assert.doesNotMatch(result.stderr,/synthetic/);
+    verifyData();
+    if(fault==='cleanup'){
+      assert.equal(result.status,0,result.stderr);
+      assert.match(result.stdout,/清理未完成/);
+      assert.notEqual(fs.readFileSync(path.join(target,'LICENSE'),'utf8'),'old');
+    }else{
+      assert.notEqual(result.status,0);
+      if(fault==='backup'||fault==='corrupt'){
+        assert.match(result.stderr,fault==='backup'?/无法暂存旧版/:/已还原旧版/);
+        assert.equal(fs.readFileSync(path.join(target,'LICENSE'),'utf8'),'old');
+        assert.deepEqual(fs.readdirSync(backups),[]);
+        return;
+      }
+      assert.match(result.stderr,/无法自动还原.*previous/);
+      if(fault==='concurrent')assert.equal(fs.readFileSync(path.join(target,'foreign.txt'),'utf8'),'other install');
+      else assert.equal(fs.existsSync(target),false);
+    }
+    const [id]=fs.readdirSync(backups);
+    assert.ok((result.stderr+result.stdout).includes(id+'/previous'));
+    assert.equal(fs.readFileSync(path.join(backups,id,'previous','LICENSE'),'utf8'),'old');
+  });
+}

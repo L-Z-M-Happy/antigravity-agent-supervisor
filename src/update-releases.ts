@@ -2,6 +2,7 @@ import https from 'node:https';
 import type { IncomingMessage } from 'node:http';
 import type { UpdateComponent } from './update-types.js';
 import { compareVersions, validVersion } from './update-version.js';
+import { updateAgent } from './update-proxy.js';
 
 const repos = {
   supervisor: 'L-Z-M-Happy/antigravity-agent-supervisor',
@@ -39,6 +40,7 @@ export interface CheckOptions {
   installing?: boolean;
   apiResume?: () => number;
   pauseApi?: (until: number) => void;
+  onStableTag?: (version: string) => void;
 }
 
 function limits(res: IncomingMessage, api: boolean, options: CheckOptions) {
@@ -71,8 +73,8 @@ async function request(url: URL, source: Source, signal: AbortSignal, options: C
   }
   const until = api && options.apiResume?.();
   if (until && until > Date.now()) throw new ReleaseLimit(until,true);
+  const agent = updateAgent(url,signal);
   const res = await new Promise<IncomingMessage>((resolve,reject) => {
-    const agent = new https.Agent({keepAlive:false,proxyEnv:process.env} as https.AgentOptions);
     const req = https.get(url, {
       agent, signal, rejectUnauthorized:true, method:source==='latest' ? 'HEAD' : 'GET',
       headers:{'User-Agent':'antigravity-agent-supervisor',
@@ -203,6 +205,9 @@ export async function latestRelease(component:UpdateComponent, preview:boolean, 
     return published;
   }
   const tag = await stableTag(component,signal);
+  // Preserve the independently checked tag even if the digest lookup fails.
+  // Only a matching REST response below can provide an installable asset.
+  options.onStableTag?.(tag.version);
   if (!options.installing && options.current && compareVersions(tag.version,options.current)<=0) return tag;
   // Self-updates still require a fresh digest from the official release API.
   const release = parse(component,await load('/latest'),false);

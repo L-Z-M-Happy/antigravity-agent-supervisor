@@ -11,7 +11,7 @@
 | 工具 | 什么时候需要 | 如何检查 |
 |---|---|---|
 | [Google Antigravity](https://antigravity.google/download) | 必需。使用支持插件、MCP 侧边栏和 Hooks 的宿主 | 能进入插件管理并打开项目 |
-| [Node.js](https://nodejs.org/en/download) | 必需。推荐 **Node.js 24**，使用 22 系列时至少 **22.13.0**，需内置 [SQLite 迭代接口](https://nodejs.org/download/release/v22.13.0/docs/api/sqlite.html#statementiteratenamedparameters-anonymousparameters) | `node -v`，以及下方自检 |
+| [Node.js](https://nodejs.org/en/download) | 必需。推荐使用最新补丁版的 **Node.js 24**，使用 22 系列时至少 **22.13.0**，需内置 [SQLite 迭代接口](https://nodejs.org/download/release/v22.13.0/docs/api/sqlite.html#statementiteratenamedparameters-anonymousparameters) | `node -v`，以及下方自检 |
 | [Codex CLI](https://developers.openai.com/codex/cli/) | 需要支持 `app-server`，并完成登录或模型配置 | `codex --version` |
 | [OpenCode CLI](https://opencode.ai/docs/) | 使用支持 `serve` 的 OpenCode **2.x**，并配置可用模型 | `opencode --version` |
 | Bash、tar、gzip、sha256sum | Bash 运行安装脚本，其余用于解压和校验发布包 | `command -v bash tar gzip sha256sum` |
@@ -77,7 +77,9 @@ bash install.sh
 2. 如需任务结束或等待审批时自动通知主对话，再启用 **Agent监管器完成通知** Sidecar。
 3. 重新打开面板，将鼠标悬停在右上角刷新按钮上，核对已连接的服务版本。
 
-从 v1.2.0 起，可从顶部「设置 → 组件更新」检查并单独更新监管器。更早的版本请按上方步骤手动升级。升级前先结束正在运行的任务，处理待审批和待回滚事项。手动覆盖安装会把旧程序备份到 `~/.gemini/config/plugin-backups/agent-supervisor/`，派单数据独立保存。升级后请重载插件和通知 Sidecar，关闭旧面板再打开。
+从 v1.2.0 起，可从顶部「设置 → 组件更新」检查并单独更新监管器。更早的版本请按上方步骤手动升级。升级前先结束正在运行的任务，处理待审批和待回滚事项。派单数据独立保存。完成后请重新打开面板，若仍显示旧版，请在插件管理中重载监管器和通知 Sidecar。
+
+**从 v1.3.4 或更早版本升级**时，这一次在线安装由旧版更新器执行，沿用原来的备份和恢复方式。要在本次升级中使用新版回滚与自动清理，可下载完整的 v1.3.5 或更高版本发布包，解压后运行其中的 `bash install.sh`。
 
 ## 首次派单
 
@@ -275,17 +277,30 @@ bash install.sh
 点击顶部「设置 → 组件更新」可查看 Agent 监管器、Codex CLI 和 OpenCode CLI 的当前版本、安装来源、更新说明和检查时间。有新版时图标显示红点。选择单项「更新」或「全部更新」，核对版本和来源后点「确认安装」。批量更新依次处理 Codex、OpenCode、监管器，自动跳过不可更新的项目。更新监管器后请重新打开面板。
 
 - 默认在服务启动和面板打开时后台检查正式版。多个窗口共享 30 分钟缓存。手动「检查更新」可跳过缓存，连续手动刷新间隔为 15 秒。遇到限流，面板会显示可重试时间。联网失败时保留上次核实的版本并标明状态，切换更新通道不会恢复旧的安装确认。启动检查遇到数据库忙时会有限次重试，退出或关闭自动检查后停止重试。「包含预发布版」默认关闭。关闭「启动时检查更新」后仍可手动检查。设置在本机共享。
-- 正式版检查分别从 npm 官方注册表查询两个 CLI 的包版本，从 GitHub 官方发布页确认监管器版本。查询预发布版或核对新版监管器安装包摘要时才使用 GitHub REST API。不会上传任务、对话、文件或登录凭据，也不会自动安装。离线或被限流时仍可派单。使用代理时，建议使用支持 `proxyEnv` 的 Node.js 版本。设置 `AGENT_SUPERVISOR_DISABLE_AUTO_CHECK=1` 可禁用后台联网检查。
-- 有任务执行、等待审批、会话操作或其他窗口仍在使用目标组件时，请等待完成或释放空闲进程。更新会自动释放当前实例的空闲 OpenCode 服务。请先结束独立终端启动的同一 CLI，更新期间请勿退出反重力。安装正式版 CLI 前会核对 npm 包名和版本与 GitHub 正式发布标签是否一致。安装失败会显示结果，不自动降级、回滚或重装。
+- 正式版检查分别从 npm 官方注册表查询两个 CLI 的包版本，从 GitHub 官方发布页确认监管器版本。查询预发布版或核对新版监管器安装包摘要时才使用 GitHub REST API。不会上传任务、对话、文件或登录凭据，也不会自动安装。离线或被限流时仍可派单。监管器检查版本和下载自身安装包时，会读取运行反重力的进程环境中的 `HTTPS_PROXY` 和 `NO_PROXY`，也支持小写变量。代理地址支持 HTTP 和 HTTPS。较早的 Node.js 22 和 24 使用兼容连接，仍校验证书。设置 `AGENT_SUPERVISOR_DISABLE_AUTO_CHECK=1` 可禁用后台联网检查。
+- 有任务执行、等待审批、会话操作或其他窗口仍在使用目标组件时，请等待完成或释放空闲进程。更新会自动释放当前实例的空闲 OpenCode 服务。请先结束独立终端启动的同一 CLI，更新期间请勿退出反重力。安装正式版 CLI 前会核对 npm 包名和版本与 GitHub 正式发布标签是否一致。CLI 由原安装渠道处理，监管器不会自动回滚 CLI。
 - 仅从面板确认后安装。执行器更新完成后会复核版本、在隔离目录验证原生模型接口并让各窗口刷新能力缓存。若接口验证失败，文件可能已经更新，请按面板提示核查。
 
 | 组件 | 支持的更新来源 |
 |---|---|
-| [Agent 监管器](https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases) | 标准插件安装目录。只接受对应 Release 的 `antigravity-agent-supervisor.tar.gz` 或带 `-v版本号` 的同名安装包，核对 GitHub 返回的 SHA-256、目录结构、版本和文件清单。替换前保留旧目录，不执行压缩包中的安装脚本。 |
+| [Agent 监管器](https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases) | 标准插件安装目录。只接受对应 Release 的 `antigravity-agent-supervisor.tar.gz` 或带 `-v版本号` 的同名安装包，核对 GitHub 返回的 SHA-256、目录结构、版本和文件清单。在线更新不执行压缩包中的安装脚本。 |
 | [Codex CLI](https://github.com/openai/codex/releases) | 可核实的 npm、Bun、pnpm 全局安装，使用原管理器安装明确版本的 `@openai/codex`。 |
 | [OpenCode CLI](https://github.com/anomalyco/opencode/releases) | OpenCode 2 的 `~/.opencode/bin/opencode` 独立安装，或可核实的 `@opencode/cli` 全局安装。需要可用的 npm 获取对应平台包。独立版保持在原路径。 |
 
-Linux 上仅为可识别且有写入权限的安装布局提供一键更新。Homebrew、旧版 `opencode-ai`、来源不明或无写权限时会提示手动处理。不会自动提权。GitHub Release 与 npm 平台包可能存在发布时间差，遇到未发布的目标包请稍后重试。
+Linux 上仅为可识别且有写入权限的安装布局提供一键更新。旧独立版 OpenCode 1.x 需先手动迁移到 2.x，检查时会直接提示。Homebrew、旧版 `opencode-ai`、来源不明或无写权限时也会提示手动处理。不会自动提权。GitHub Release 与 npm 平台包可能存在发布时间差，遇到未发布的目标包请稍后重试。
+
+#### 监管器切换失败时怎么办
+
+自 v1.3.5 起，手动和在线安装共用同一套文件切换与恢复逻辑。安装器在替换前先检查配置、版本、脚本和文件清单，然后将旧目录暂存到 `~/.gemini/config/plugin-backups/agent-supervisor/<本次编号>/previous`。新版就位后会逐字节复核运行文件。
+
+| 结果 | 处理方式 |
+|---|---|
+| 下载、解压或切换前校验失败 | 现有安装保持不变。检查网络、磁盘空间和写入权限后再试。 |
+| 目录切换或就位校验失败，已还原旧版 | 重新打开面板，核对版本后再安排更新。 |
+| 无法自动还原 | 先保留面板提示的 `previous` 目录。如果标准安装路径为空缺，可将该目录移回 `~/.gemini/config/plugins/agent-supervisor` 后重载插件，或重新下载完整正式包执行手动安装。目标路径已有内容时请先核实，勿强行覆盖其他安装。 |
+| 就位校验通过 | 自动清理本次旧版的已知程序文件。额外文件或未能清理的文件留在提示目录，清理失败不会撤销成功的安装。此前的历史备份、派单数据和工作树保留。 |
+
+自动还原针对安装时能捕获的文件切换及校验错误。若断电或进程被强制终止，请先检查安装目录和本次暂存目录。若安装成功后发现新版不兼容，可手动下载所需版本重新安装。
 
 ## 常见问题
 
@@ -313,7 +328,7 @@ Linux 上仅为可识别且有写入权限的安装布局提供一键更新。Ho
 <details>
 <summary><strong>提示 GitHub 限流或更新失败</strong></summary>
 
-等待面板显示的时间后重新检查。若旧版仍然无法检查，可按[快速安装](#快速安装)下载正式版并校验后覆盖安装。Homebrew 或未知来源的 CLI 请通过原安装工具更新。
+当 GitHub 摘要接口限流时，面板仍会显示能从正式发布页确认的新版号。点「手动下载」前往官方 Release，下载压缩包与 SHA256SUMS，按[快速安装](#快速安装)校验后覆盖安装。也可等待面板显示的时间后重新检查。未核实摘要的版本不会进入一键安装或「全部更新」。Homebrew 或未知来源的 CLI 请通过原安装工具更新。
 
 </details>
 
@@ -381,6 +396,6 @@ npm run build
 npm test
 ```
 
-开发需要 Git、Node.js 和 npm。CI 在 Ubuntu 上分别使用 Node.js 22 和 24 执行检查。回归测试使用临时工作目录和隔离数据。面板测试需要 Chrome 或 Chromium，可设置 `CHROME_BIN` 指向可执行文件。
+开发需要 Git、Node.js 和 npm。代理回归使用 OpenSSL 在临时目录生成测试证书。CI 在 Ubuntu 上分别使用 Node.js 22 和 24 执行检查。回归测试使用临时工作目录和隔离数据。面板测试需要 Chrome 或 Chromium，可设置 `CHROME_BIN` 指向可执行文件。
 
 构建自动输出 `dist/server.mjs`、`dist/notifier.mjs` 与自包含单文件面板 `ui/app.html`。

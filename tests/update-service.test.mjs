@@ -111,6 +111,8 @@ test('startup is shared for 30 minutes, manual refresh bypasses cache, settings 
   assert.equal(initial.items[0].current,null);
   assert.equal(initial.items[0].source,'未知来源');
   assert.match(initial.items[2].blocked,/安装包/);
+  assert.equal(initial.items[2].manualVersion,next);
+  assert.equal(initial.items[2].available,false);
   second.service.start();
   assert.equal(urls.length,4);
   const cached=store.getKV('updates.stable').value;
@@ -183,7 +185,7 @@ test('download destinations, tags and metadata sizes are bounded',async t=>{
   await assert.rejects(latestRelease('opencode',false,controller.signal),/大小限制/);
 });
 
-test('confirmed self-update revalidates the exact release and stages the verified runtime, locking other windows',async t=>{
+function selfUpdateFixture(t) {
   const systemPath=process.env.PATH;
   const tar=systemPath.split(path.delimiter).map(d=>path.join(d,'tar')).find(f=>fs.existsSync(f));
   const {root,home,service,open,store,idle}=setup(t);
@@ -201,6 +203,11 @@ test('confirmed self-update revalidates the exact release and stages the verifie
   const bytes=execFileSync(tar,['-czf','-',prefix],{cwd:home,env:{PATH:systemPath,HOME:home},maxBuffer:16*1024*1024});
   const asset={state:'uploaded',name:'antigravity-agent-supervisor.tar.gz',size:bytes.length,
     digest:'sha256:'+createHash('sha256').update(bytes).digest('hex')};
+  return {root,home,service,other,store,idle,bytes,asset};
+}
+
+test('confirmed self-update revalidates the exact release and stages the verified runtime, locking other windows',async t=>{
+  const {root,service,other,store,idle,bytes,asset}=selfUpdateFixture(t);
   let gate;
   const urls=mockGitHub(t,async url=>{
     if (url.hostname==='github.com' && url.pathname.includes('/download/')) return response(bytes);
@@ -225,11 +232,61 @@ test('confirmed self-update revalidates the exact release and stages the verifie
   unlock();
   const done=await idle();
   assert.equal(done.items[2].phase,'success',JSON.stringify(done.items[2]));
+  assert.ok(done.items[2].message.includes('v'+next));
+  assert.equal(done.items[2].blocked,undefined);
+  assert.equal(done.items[2].available,false);
+  assert.deepEqual(fs.readdirSync(path.join(root,'../../plugin-backups/agent-supervisor')),[]);
   assert.equal(JSON.parse(fs.readFileSync(path.join(root,'plugin.json'))).version,next);
   assert.equal(store.updateJob(),null);
   await assert.rejects(service.handle(install));
   assert.equal(urls.length,7);
 });
+
+for(const fault of ['restore','cannot-restore','cleanup']) {
+  test('switch fault is accurately reported to the panel and its other window: '+fault,async t=>{
+    const {root,service,other,idle,bytes,asset,home}=selfUpdateFixture(t);
+    mockGitHub(t,url=>url.hostname==='github.com' && url.pathname.includes('/download/')
+      ? response(bytes) : metadata(url,[asset]));
+    service.start();
+    const {confirmation}=await idle();
+    const base=path.join(home,'.gemini/config/plugin-backups/agent-supervisor');
+    const rename=fs.renameSync,unlink=fs.unlinkSync;
+    t.mock.method(fs,'renameSync',(from,to)=>{
+      if(to===root && (fault==='cannot-restore' || (fault==='restore' && from.endsWith('/staged')))) {
+        throw Error('confidential fixture path: '+root);
+      }
+      return rename(from,to);
+    });
+    t.mock.method(fs,'unlinkSync',file=>{
+      if(fault==='cleanup' && file.startsWith(base) && file.includes('/previous/'))throw Error('internal error');
+      return unlink(file);
+    });
+    await service.handle({action:'install',components:['supervisor'],confirmation});
+    const result=(await idle()).items[2];
+    assert.equal((await other.status()).items[2].message,result.message);
+    assert.ok(!result.message.includes(home));
+    assert.doesNotMatch(result.message,/internal error|confidential|检查网络/);
+    assert.equal(result.available,false);
+    if(fault==='cleanup'){
+      assert.equal(result.phase,'success');
+      assert.match(result.message,/清理/);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(root,'plugin.json'))).version,next);
+    }else{
+      assert.equal(result.phase,'failed');
+      assert.equal(result.recovery,true);
+      if(fault==='cannot-restore'){
+        assert.equal(fs.existsSync(root),false);
+        const [folder]=fs.readdirSync(base);
+        assert.ok(result.message.includes('~/.gemini/config/plugin-backups/agent-supervisor/'+folder+'/previous'));
+        assert.equal(fs.readFileSync(path.join(base,folder,'previous/dist/server.mjs'),'utf8'),'test');
+      }else{
+        assert.match(result.message,/已还原旧版/);
+        assert.equal(fs.readFileSync(path.join(root,'dist/server.mjs'),'utf8'),'test');
+      }
+    }
+    await assert.rejects(service.handle({action:'install',components:['supervisor'],confirmation}),/确认/);
+  });
+}
 
 test('a live task, approval or overlapping session operation blocks installation before any download',async t=>{
   const {store,status,service,idle}=setup(t);
@@ -575,4 +632,109 @@ test('startup retries a busy database once across panels, respecting disabled ch
   assert.equal(reqs.length,4);
   assert.equal(service.startupRetry,undefined);
   assert.equal(other.service.startupRetry,undefined);
+});
+
+test('first 429 keeps only a stable tag for manual download, never installs it, and recovers after cooldown',async t=>{
+  const {store,service,idle,open}=setup(t);
+  let throttled=true;
+  const urls=mockGitHub(t,url=>{
+    if(throttled && url.hostname==='api.github.com')return response({},429,{'retry-after':'60'});
+    return metadata(url,[verifiedAsset]);
+  });
+  service.start();
+  const initial=await idle(),item=initial.items[2];
+  assert.equal(item.latest,null);
+  assert.equal(item.checkedMs,undefined);
+  assert.equal(item.manualVersion,next);
+  assert.equal(item.releaseUrl,releases+'tag/v'+next);
+  assert.ok(item.stale && item.retryAtMs>Date.now());
+  assert.equal(item.available,false);
+  assert.equal(initial.confirmation,undefined);
+  assert.ok(initial.items.slice(0,2).every(i=>!i.stale && i.latest));
+  const other=open();
+  assert.equal((await other.status()).items[2].manualVersion,next);
+  await other.service.handle({action:'check'});
+  await other.idle();
+  assert.equal(urls.filter(s=>s.includes('api.github.com')).length,1);
+  assert.equal(urls.filter(s=>s.includes('/download/')).length,0);
+  assert.equal(store.getKV('updates.stable').value.supervisor.release,undefined);
+  // A retry time passing alone is not a fresh verification.
+  throttled=false;
+  const catalog=store.getKV('updates.stable').value;
+  catalog.supervisor.retryAtMs=Date.now()-10;
+  store.setKV('updates.stable',catalog);
+  store.setKV('updates.apiResume',Date.now()-10);
+  assert.equal((await other.status()).confirmation,undefined);
+  service.start();
+  const recovered=await idle();
+  assert.equal(recovered.items[2].manualVersion,undefined);
+  assert.ok(recovered.items[2].available && recovered.confirmation);
+  assert.equal(urls.filter(s=>s.includes('api.github.com')).length,2);
+});
+
+for(const step of ['check','install']){
+  test('a newer public tag cannot borrow a cached digest after a 403 during '+step,async t=>{
+    const {service,idle,store}=setup(t);
+    let limited=false;
+    const requests=mockGitHub(t,url=>{
+      if(limited && url.hostname==='github.com')return response({},302,{location:releases+'tag/v100.0.0'});
+      if(limited && url.hostname==='api.github.com')return response({},403,{'retry-after':'75'});
+      return metadata(url,[verifiedAsset]);
+    });
+    service.start();
+    const trusted=await idle();
+    assert.ok(trusted.confirmation);
+    limited=true;
+    const install={action:'install',confirmation:trusted.confirmation,components:['supervisor']};
+    await service.handle(step==='install'?install:{action:'check'});
+    const result=await idle(),item=result.items[2];
+    assert.equal(item.latest,next);
+    assert.equal(item.checkedMs,trusted.items[2].checkedMs);
+    assert.equal(item.manualVersion,'100.0.0');
+    assert.equal(item.notes,undefined);
+    assert.equal(item.releaseUrl,releases+'tag/v100.0.0');
+    assert.ok(item.stale && !item.available && item.retryAtMs>Date.now());
+    assert.equal(result.confirmation,undefined);
+    assert.equal(store.getKV('updates.stable').value.supervisor.release.version,next);
+    await assert.rejects(service.handle(install),/确认/);
+    assert.ok(!requests.some(u=>u.includes('/download/')));
+  });
+}
+
+test('shared API cooldown still permits an independent HEAD check and never trusts a foreign redirect',async t=>{
+  const {service,idle,store}=setup(t);
+  store.setKV('updates.apiResume',Date.now()+120000);
+  let valid=false;
+  const urls=mockGitHub(t,url=>url.hostname==='github.com' && !valid?
+    response({},302,{location:'https://example.invalid/releases/tag/v9.9.9'}):metadata(url,[verifiedAsset]));
+  service.start();
+  const rejected=(await idle()).items[2];
+  assert.equal(rejected.manualVersion,undefined);
+  assert.equal(rejected.releaseUrl,undefined);
+  valid=true;
+  await service.handle({action:'check'});
+  const result=await idle();
+  assert.equal(result.items[2].manualVersion,next);
+  assert.equal(result.confirmation,undefined);
+  assert.ok(!urls.some(s=>s.includes('api.github.com')));
+});
+
+test('unsupported legacy OpenCode and platform-specific Codex releases are blocked before confirmation',async t=>{
+  const {service,store}=setup(t);
+  const missing={source:'未安装',identity:'',current:null};
+  const opencode={current:'1.2.3',source:'独立安装',identity:'test'};
+  const codex={current:'0.177.0',source:'npm 全局',identity:'test'};
+  const snapshot=()=>service.snapshot({opencode,codex,supervisor:missing});
+  assert.equal(snapshot().items[1].manualOnly,true);
+  store.setKV('updates.stable',{
+    opencode:{checkedMs:Date.now(),release:{version:'2.6.7'}},
+    codex:{checkedMs:Date.now(),release:{version:'0.181.0-linux-x64'}}
+  });
+  const s=snapshot();
+  assert.equal(s.confirmation,undefined);
+  assert.ok(s.items.slice(0,2).every(i=>i.manualOnly && !i.available && i.blocked));
+  assert.match(s.items[1].blocked,/手动迁移/);
+  opencode.current='2.6.0';
+  const ready=snapshot();
+  assert.ok(ready.confirmation && ready.items[1].available && !ready.items[1].blocked);
 });
