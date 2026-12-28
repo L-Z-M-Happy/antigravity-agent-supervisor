@@ -2,11 +2,11 @@
 
 <img src="./assets/banner.svg" alt="Agent 监管器 · 在 Antigravity 侧边栏调度本机 Codex 和 OpenCode" width="100%" />
 
-**在 Antigravity 里把任务交给本机的 Codex 或 OpenCode，随时到侧栏看进度、追问和检查改动。**
+**在反重力里派单给 Codex 和 OpenCode，在侧栏接着聊、看 Diff、做复审。**
 
 [![最新版本](https://img.shields.io/github/v/release/L-Z-M-Happy/antigravity-agent-supervisor?style=flat-square&label=Release&color=4285F4)](https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases/latest) [![构建与测试](https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/actions/workflows/check.yml) [![下载量](https://img.shields.io/github/downloads/L-Z-M-Happy/antigravity-agent-supervisor/total?style=flat-square&label=Downloads&color=9B5CFF)](https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases) [![MIT](https://img.shields.io/badge/License-MIT-FBBC04?style=flat-square)](./LICENSE)
 
-[**下载正式版**](https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases/latest/download/antigravity-agent-supervisor.tar.gz) · [安装主分支](#安装主分支) · [界面预览](./docs/guide.md#界面预览) · [使用指南](./docs/guide.md) · [常见问题](./docs/guide.md#常见问题)
+[**下载正式版**](https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases/latest/download/antigravity-agent-supervisor.tar.gz) · [安装说明](#安装) · [协作实录](#从一行-css-看两个-agent-怎么配合) · [Releases](https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases) · [使用指南](./docs/guide.md) · [常见问题](./docs/guide.md#常见问题)
 
 <table>
   <tr>
@@ -31,35 +31,53 @@
 
 </div>
 
-## 为什么做这个插件
+## 我为什么写这个插件
 
-我经常想把写代码和审代码分开，交给两个模型来做。这里有个很容易忽略的问题。**OpenCode 刚改完的文件，Codex 能看到吗？**
+我平时在 Antigravity（反重力）里讨论需求。碰到一个 bug，有时想让 OpenCode 先动手修，再请 Codex 看看有没有漏掉的情况。我不想来回切终端，给两边各讲一遍项目背景，就把派单、追问和看改动这几件事放进了同一个侧栏。
 
-比如 OpenCode 在独立的 Git 工作树里改了几个文件，主目录里还是旧代码。这时候从主目录启动 Codex，就算把 OpenCode 的回复完整贴过去，Codex 打开文件看到的也可能是修改前的版本。
+做这个插件时，最费心的是让两个工具交接好代码。假设 OpenCode 在独立的 Git 工作树里写了一个新文件，这时从项目主目录启动 Codex，它根本看不到那个文件。把两段对话接起来，解决不了这个问题。
 
-Agent 监管器把这几步放回了反重力的同一个对话里。你在主对话里说清楚想做什么，右侧会列出每个成员负责的事、用的模型、能不能改文件，以及要等谁先完成。审查任务可以直接跟到开发成员的工作目录里，连没提交的新文件也能看到。
+所以我在侧栏里把**谁改的、审的是第几轮**放在了一起。选定审查对象后，监管器会把审查者带到开发者实际写代码的目录里。你可以从审查对话直接打开那一轮的 Diff，自己对一遍。
 
-只装了一个 CLI 也可以用。平时让 Codex 查个问题，或者叫 OpenCode 补两条测试，直接点名就行。插件沿用本机 CLI 的登录状态和模型配置。
+## 从一行 CSS 看两个 Agent 怎么配合
 
-## 看一次完整的派单
+下面是我联调 v1.3.2 时用的例子。一个骑自行车的 SVG 动画，车轮和脚踏各有一段动画。我想调慢速度，又怕只改到其中一处，就把任务这样交给反重力。
 
-拿一个骑自行车的 SVG 动画举例。车轮和脚踏各自用了一个动画周期，调慢车轮以后，脚还在按原来的速度蹬。我会把这件事拆成两步，在反重力里一起交代清楚。
+> 让 OpenCode 在独立工作树里新建 `motion.css`，让车轮和脚踏共用一个动画周期。写完交给 Codex，只读检查这次改动，先不要合回主目录。
 
-> 让 OpenCode 在独立工作树里改一下骑行动画，把车轮和脚踏的周期统一写到 `motion.css`。改完让 Codex 只读检查这次改动，先别合回主目录。
+### 派单前，我先核对分工和权限
 
-<p align="center">
-  <img src="./assets/screenshots/batch.png" alt="协作确认页，OpenCode 可编辑独立工作树，Codex 只读审查第一位成员修改的文件" width="430" />
-</p>
+| 整组分工 | 展开调整 Codex 的任务 |
+| :---: | :---: |
+| [![两名成员的任务、权限和依赖，Codex 审查第一项](./assets/screenshots/team.png)](./assets/screenshots/team.png) | [![编辑完整指令，选择模型、推理档位和审查对象](./assets/screenshots/assignment.png)](./assets/screenshots/assignment.png) |
 
-图里第二项写着「审查 01」，意思是 Codex 会等第一项结束，再去读 OpenCode 刚改过的文件。这里可以展开检查完整指令，换模型或调整分工。确认一次就能派出整组。图中的示例目录在工作区外，所以按钮也会写明这次要授权的目录。
+左图里，OpenCode 的 `build` 可以编辑文件，Codex 是只读。右图最下面的「审查对象」选了第一项。这样，Codex 会等 OpenCode 写完，再到同一份工作树里启动自己的会话。确认一次就能派出整组。
 
-如果看完效果，觉得骑得还是太快，点 OpenCode 那一项的「进入对话」，接着说就行。
+平时只派一件事就简单得多。比如「让 Codex 只读检查登录超时的原因」，在已授权的项目里会直接派给 Codex。只装了一个 CLI 也能用。
 
-> 再慢一点，两个动画都改成 1.7 秒。其他地方先别动。
+### 写到一半，怎么单独追问一个成员
 
-这句话只发给 OpenCode。要是 Codex 还在审查，新的写入会先排队，避免它读到改了一半的文件。等 OpenCode 写完，原来的审查结论会标成「待复审」。点「重新审查」就能让 Codex 看新一轮的代码。引用了旧结论的报告也会标成「待更新」，不会混进最新汇总。
+| 从审查对话切换成员 | 在 OpenCode 原会话里追问 |
+| :---: | :---: |
+| [![从成员菜单查看各自的任务、模型、权限和状态](./assets/screenshots/members.png)](./assets/screenshots/members.png) | [![OpenCode 第一轮回复以及准备发给它的调速要求](./assets/screenshots/follow-up.png)](./assets/screenshots/follow-up.png) |
 
-最后在「代码审查」里看一遍 Diff，确认改动合适，再决定要不要合回主目录。[查看代码交接和复审说明](./docs/guide.md#组内细聊与代码交接)
+第一轮文件里写的是 `1.246s`。这时我从 Codex 的审查对话切回 OpenCode，在底部补了一句。
+
+> 请把动画速度再调慢一些，保留原有的同步关系。
+
+这句话只发给 OpenCode。要是 Codex 还在读第一轮代码，追加的写入就先排队。我可以在它启动前撤销这句话，上一轮结果仍然保留。切换成员时，没发出去的文字和附件也跟着各自的会话走。
+
+### 改了第二次，第一份审查报告还算数吗
+
+| 第一轮结论已过期 | 第二轮实际改动 |
+| :---: | :---: |
+| [![协作页标出待复审，并提供重新审查入口](./assets/screenshots/review-needed.png)](./assets/screenshots/review-needed.png) | [![motion.css 的第二轮差异，动画周期从 1.246 秒改为 1.735 秒](./assets/screenshots/review-diff.png)](./assets/screenshots/review-diff.png) |
+
+右图就是这次追问产生的全部改动。两个选择器还在同一条规则里，周期从 `1.246s` 变成了 `1.735s`。左图里第一份审查已经标成「待复审」。点「重新审查」后，Codex 会开一个新的只读会话，开发任务不会再跑一遍。
+
+为了确认交接真的生效，我在测试里让 Codex 直接执行 `cat motion.css`。两轮分别读到了上面两个值，主目录始终没有这个文件。要是下游成员已经根据第一份审查写了报告，那份报告也会标成「待更新」，直到你让对应成员重新核对。
+
+这六张图来自同一次侧栏联调。测试使用真实的 Codex 和 OpenCode CLI、本地模拟的模型回复和临时 Git 仓库。点图可以查看原图。[更多界面截图](./docs/guide.md#界面预览) · [工作树与合回](./docs/guide.md#git-工作区与变更验收)
 
 ## 安装
 
@@ -80,7 +98,7 @@ bash install.sh
 
 ### 安装主分支
 
-本文介绍的是 `main` 分支的功能。上面演示的成员对话和代码交接从 **v1.3.2** 开始提供。如果页首的 Release 徽章显示的版本更早，可以直接安装主分支。仓库里带了构建好的文件，不用再跑 `npm install`。
+想试还没发版的改动，可以直接从 `main` 安装。仓库附带构建好的文件，不用另跑 `npm install`。
 
 ```bash
 git clone https://github.com/L-Z-M-Happy/antigravity-agent-supervisor.git
@@ -110,25 +128,34 @@ bash install.sh
 
 在「协作」里可以看到两边各自的进度。想知道某个判断是怎么来的，就进入对应成员的对话追问。切到另一位成员时，没发出去的文字和附件会留在原来的输入框里。关闭面板前记得处理草稿，它们只保存在当前面板中。
 
-### 几个容易弄混的地方
+## 权限和机器占用
 
-- **为什么换了对话，刚才的任务就看不到了？** 侧栏只显示当前反重力对话和目录的派单。即使两个对话打开了同一个项目，记录也分开。要查看其他对话，打开右上角的「会话管理」，勾选「查看所有派单对话」。
-- **已经点了确认，为什么还会问权限？** 整组确认决定把哪些任务交给谁。执行中的命令是否需要批准，取决于 Codex 的侧栏权限或 OpenCode 的原生 Agent 配置。OpenCode 的 `plan` 按只读处理，`build` 沿用本机配置。
-- **两个成员同时写代码，能直接看到彼此的改动吗？** 在各自的工作树里写入时，彼此看不到对方未合回的改动。如果是一个人写、另一个人审，把审查对象指定为开发成员。如果两个人分别改了前后端，要等两份改动合到一起再做联调。
-- **机器有点吃力，怎么少跑几个？** 在右上角「设置」里调低最大并发数。默认均衡模式最多同时运行 3 项。「资源监控」里可以看各个进程占了多少内存，也能调整预留内存。资源不足时，协作任务排队，单独派单会提示稍后重试。
+| Codex 当前会话的权限 | 资源监控与空闲回收 |
+| :---: | :---: |
+| [![选择 Codex 的沙盒范围和命令审批策略](./assets/screenshots/permissions.png)](./assets/screenshots/permissions.png) | [![查看各进程内存、空闲倒计时和预留内存设置，图中为示例数据](./assets/screenshots/resources.png)](./assets/screenshots/resources.png) |
 
-执行器运行在本机，模型请求仍会按各自 CLI 的配置发送给模型服务商。协作时，后续成员会收到前置任务的回复摘录。处理私有项目时，建议先核对模型来源、文件范围和各自的计费方式。
+**确认分工以后，为什么有时还会弹审批？** 我把派单和执行命令分开处理。Codex 按侧栏选定的沙盒和审批策略执行。OpenCode 的 `plan` 按只读处理，`build` 沿用本机的 Agent 权限。如果本机配置要求某条命令先审批，侧栏仍会把它列出来。
 
-<details>
-<summary><strong>展开查看任务进度、代码差异和资源监控</strong></summary>
+**同时跑几个合适？** 默认的均衡模式最多同时跑 3 项。机器内存紧张时，可以在「设置」里调低最大并发数，也可以在「资源监控」里给其他程序留出内存。资源不足时协作任务会排队，单独派单会提示稍后重试。上图的进程和内存数字是示例，实际用量取决于你的项目和 CLI。
 
-| 单个成员的执行进度 | 本轮代码改动 |
-| --- | --- |
-| ![侧栏中的执行计划、工具调用与回复](./assets/screenshots/progress.png) | ![按文件查看本轮新增和删除的代码](./assets/screenshots/diff.png) |
-| **并发设置** | **进程与内存占用** |
-| ![最大并发数和设置入口](./assets/screenshots/automation.png) | ![资源模式和进程内存](./assets/screenshots/resources.png) |
+**换个对话，刚才的任务去哪了？** 我经常在同一个仓库里开几个反重力对话，所以侧栏按对话和工作目录分别显示记录。要找其他对话里的任务，可以点右上角的垃圾桶，打开「会话管理」，勾选「查看所有派单对话」。只查看不会删除记录。
 
-</details>
+模型请求会按本机 CLI 的配置发送给服务商，后续成员也会收到前置任务的回复摘录。处理私有代码时，请先核对模型来源、文件范围和计费方式。
+
+## 如果你也想改这个插件
+
+我把调度和侧栏分开写了。遇到「第二个任务为什么还没开始」，可以先看 [任务组调度](./src/batches.ts) 里的前置依赖和并发检查。要弄清楚「Codex 到底读了哪个目录」，从 [代码交接](./src/review-guard.ts) 和 [版本核验](./src/review-evidence.ts) 看起。侧栏的组卡片和成员切换分别在 [automation-panel.ts](./ui-src/automation-panel.ts) 和 [app.ts](./ui-src/app.ts)。
+
+仓库里有一组 [交接回归测试](./tests/coordinator.test.mjs)。调试这部分时，我会特意在审查结束、下游还没启动的间隙修改文件，检查旧结论能不能被拦住。如果你改了调度逻辑，建议也跑一下这个场景。
+
+```bash
+npm ci
+npm run typecheck
+npm run build
+node --test --test-name-pattern='handoff:' tests/coordinator.test.mjs
+```
+
+完整测试用 `npm test`，面板用例还需要 Chrome 或 Chromium。[本地开发说明](./docs/guide.md#本地开发)
 
 <p align="center"><img src="./assets/divider.svg" alt="" width="100%" /></p>
 
