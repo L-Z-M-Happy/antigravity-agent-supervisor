@@ -6,7 +6,7 @@
 
 [![最新版本](https://img.shields.io/github/v/release/L-Z-M-Happy/antigravity-agent-supervisor?style=flat-square&label=Release&color=4285F4)](https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases/latest) [![构建与测试](https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/actions/workflows/check.yml) [![下载量](https://img.shields.io/github/downloads/L-Z-M-Happy/antigravity-agent-supervisor/total?style=flat-square&label=Downloads&color=9B5CFF)](https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases) [![MIT](https://img.shields.io/badge/License-MIT-FBBC04?style=flat-square)](./LICENSE)
 
-[**下载正式版**](https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases/latest/download/antigravity-agent-supervisor.tar.gz) · [安装说明](#安装) · [协作实录](#从一行-css-看两个-agent-怎么配合) · [Releases](https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases) · [使用指南](./docs/guide.md) · [常见问题](./docs/guide.md#常见问题)
+[**下载正式版**](https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases/latest/download/antigravity-agent-supervisor.tar.gz) · [校验文件](https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases/latest/download/SHA256SUMS) · [安装说明](#安装) · [协作实录](#从一行-css-看两个-agent-怎么配合) · [Releases](https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases) · [使用指南](./docs/guide.md) · [常见问题](./docs/guide.md#常见问题)
 
 <table>
   <tr>
@@ -30,6 +30,8 @@
 </table>
 
 </div>
+
+> **首次启动遇到 `database is locked`，随后提示 `initialize: EOF`？** [v1.3.6](https://github.com/L-Z-M-Happy/antigravity-agent-supervisor/releases/tag/v1.3.6) 修复了多个窗口和通知服务同时启动时的数据库锁冲突。旧版面板打不开时，可以[下载正式版覆盖安装](#安装正式版)，无需删除数据库。
 
 ## 我为什么写这个插件
 
@@ -114,7 +116,9 @@ bash install.sh
 
 ### 已经安装过，怎么更新
 
-先处理运行中的任务和待审批事项，再打开「设置 → 组件更新」。如果 GitHub 暂时限制了请求，面板会给出重试时间，也可以点「手动下载」，按上面的步骤校验并安装。安装后重新打开侧栏，仍显示旧版时再重载插件和通知 Sidecar。
+先处理运行中的任务、待审批和待回滚事项，再打开「设置 → 组件更新」。如果 GitHub 暂时限制了请求，可以等到面板提示的时间再检查，或按上面的步骤下载、校验并安装。安装后重新打开侧栏，仍显示旧版时再重载插件和通知 Sidecar。
+
+从 v1.3.6 起，监管器和通知服务遇到短暂的数据库占用会自动等待并重试。如果约 5 秒后仍提示占用，请等其他窗口完成操作，再重载插件和通知服务。[查看启动排障步骤](./docs/guide.md#常见问题)
 
 从 v1.3.5 起，手动安装脚本与在线更新器都会先暂存旧版。新版就位并核对文件后，自动删除这次替换下来的旧程序。切换或校验失败时会尝试还原旧版。[查看恢复方法和适用范围](./docs/guide.md#组件更新)
 
