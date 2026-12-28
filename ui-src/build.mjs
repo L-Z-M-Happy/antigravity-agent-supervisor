@@ -154,10 +154,27 @@ const html = `<!doctype html>
   </div>
 
   <!-- Sleek Bottom Composer Dock with Inline Model Picker & Animated Thinking Slider -->
-  <footer class="composer-dock" id="composer-dock">
+  <footer class="composer-dock" id="composer-dock" hidden>
     <div class="composer-popover" id="composer-popover" hidden></div>
 
     <div class="composer-card" id="composer-card">
+      <div class="dispatch-defaults" id="dispatch-defaults" hidden>
+        <label for="default-executor" id="default-executor-caption">默认执行器</label>
+        <div class="executor-picker" id="executor-picker">
+          <button type="button" class="inline-trigger" id="default-executor" aria-haspopup="menu" aria-expanded="false"
+            aria-controls="default-executor-menu" aria-labelledby="default-executor-caption default-executor-label">
+            <span class="inline-trigger-label" id="default-executor-label"></span>
+            <svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
+          </button>
+          <div class="task-picker-menu" id="default-executor-menu" role="menu" aria-labelledby="default-executor-caption" hidden>
+            <button type="button" class="task-picker-opt" role="menuitemradio" tabindex="-1" value="ask">派单时询问</button>
+            <button type="button" class="task-picker-opt" role="menuitemradio" tabindex="-1" value="codex">Codex</button>
+            <button type="button" class="task-picker-opt" role="menuitemradio" tabindex="-1" value="opencode">OpenCode</button>
+          </div>
+        </div>
+        <button type="button" class="btn sm subtle" id="defaults-cancel" hidden>取消</button>
+        <button type="button" class="btn sm primary" id="defaults-save" disabled>保存全局默认</button>
+      </div>
       <details id="composer-drafts" hidden>
         <summary></summary>
         <div class="parked-drafts"></div>

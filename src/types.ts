@@ -370,6 +370,7 @@ export interface SupervisorSnapshot {
   };
   settings: ChatSettings;
   globalDefaults: GlobalDefaults & { updatedMs: number };
+  inheritsGlobalDefaults: boolean;
   codexModels: ModelDescriptor[];
   opencodeModels: ModelDescriptor[];
   opencodeCapabilities: OpenCodeCapabilities;

@@ -179,9 +179,8 @@ function resolveSandboxPolicy(opts: CodexTurnOptions) {
     return { sandbox: 'read-only', approvalPolicy: 'never' };
   }
   const sandbox = opts.sandbox === 'inherit' ? undefined : opts.sandbox;
-  const approvalPolicy = opts.approval && opts.approval !== 'inherit'
-    ? opts.approval
-    : sandbox === 'danger-full-access' ? 'never' : undefined;
+  // Sandbox and approval are independent. Omit inherited policies so Codex resolves them.
+  const approvalPolicy = opts.approval === 'inherit' ? undefined : opts.approval;
   return { sandbox, approvalPolicy };
 }
 
@@ -872,7 +871,9 @@ export class CodexBridge {
                 modelId,
                 displayName: String(item.displayName || modelId),
                 description: typeof item.description === 'string' ? item.description : undefined,
-                efforts: efforts.length ? efforts : ['low', 'medium', 'high'],
+                // The panel can offer fallback stops, but only a real catalog
+                // can say that the user's saved reasoning level is unsupported.
+                efforts,
                 defaultEffort: typeof item.defaultReasoningEffort === 'string' ? item.defaultReasoningEffort : undefined,
                 contextWindow: ctxWindows.get(modelId) || (typeof item.contextWindow === 'number' ? item.contextWindow : undefined),
                 isDefault: Boolean(item.isDefault),

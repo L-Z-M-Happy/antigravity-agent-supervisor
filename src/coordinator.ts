@@ -2236,7 +2236,7 @@ export class SupervisorCoordinator {
     patch: Partial<GlobalDefaults>;
     settingsRevision?: number;
     baseValues?: Record<string,string>;
-  }): { settings: ChatSettings; globalDefaults: GlobalDefaults & {updatedMs:number} } {
+  }): Pick<SupervisorSnapshot, 'settings' | 'globalDefaults' | 'inheritsGlobalDefaults'> {
     const cid = opts.conversationId?.trim()
       ? assertValidConversationId(opts.conversationId)
       : this.resolveConversationId();
@@ -2252,7 +2252,7 @@ export class SupervisorCoordinator {
         if (opts.scope === 'global') this.store.saveGlobalDefaults(opts.patch);
         else this.store.saveChatSettings(cid, opts.patch);
       }
-      return { settings: this.store.getChatSettings(cid), globalDefaults: this.store.getGlobalDefaults() };
+      return this.store.getSettingsSnapshot(cid);
     });
   }
 
@@ -2280,6 +2280,7 @@ export class SupervisorCoordinator {
     cwd?: string;
     focusDispatchId?: string;
     lastFingerprint?: string;
+    inspectExecutor?: Executor;
     refreshCapabilities?: boolean;
   }): Promise<SupervisorSnapshot> {
     const conversationId = this.resolveConversationId(opts.conversationId);
@@ -2318,15 +2319,23 @@ export class SupervisorCoordinator {
       ? '未绑定对话'
       : this.readConversation(conversationId)?.title || `对话 ${conversationId.slice(0, 8)}`;
 
-    const settings = this.store.getChatSettings(conversationId);
-    const globalDefaults = this.store.getGlobalDefaults();
+    const { settings, globalDefaults, inheritsGlobalDefaults } = this.store.getSettingsSnapshot(conversationId);
     const forceRefresh = Boolean(opts.refreshCapabilities);
-    const activeExec: Executor = settings.executor === 'opencode' ? 'opencode' : 'codex';
+    // The visible CLI can differ from the dispatch default. On initial open the
+    // panel has no selection yet, so use only a focus in this chat and directory.
+    const focus = !opts.inspectExecutor && focusId && conversationId !== '_global'
+      ? this.liveTasks.get(focusId) ?? this.store.dispatchVersion(focusId)
+      : null;
+    const inspectedExecutor = opts.inspectExecutor ?? (
+      focus?.executor && this.matchesConversationAndDir(focus, conversationId, activeCwd)
+        ? focus.executor : settings.executor
+    );
+    const activeExec: Executor = inspectedExecutor === 'opencode' ? 'opencode' : 'codex';
 
     // Active-executor-first inspect: never spawn a ~500MB OpenCode daemon when the user is on Codex
     // (even on forceRefresh!), and never block initial panel paint on cold CLI introspection.
-    const refreshCodex = forceRefresh && (activeExec === 'codex' || settings.executor === 'ask');
-    const refreshOpenCode = forceRefresh && (activeExec === 'opencode' || settings.executor === 'ask');
+    const refreshCodex = forceRefresh && (activeExec === 'codex' || inspectedExecutor === 'ask');
+    const refreshOpenCode = forceRefresh && (activeExec === 'opencode' || inspectedExecutor === 'ask');
     const [cxInfo, ocInfo] = await Promise.all([
       this.codex.inspect(activeCwd, refreshCodex, {
         backgroundOnly: !refreshCodex,
@@ -2346,12 +2355,12 @@ export class SupervisorCoordinator {
     // Check a lightweight connection-specific stamp before reading any history.
     // It also invalidates on commits by another process sharing the SQLite DB.
     const fingerprint = crypto.createHmac('sha256', this.previewKey).update(JSON.stringify([
-      conversationId, activeCwd, query, focusId, historyLimit, this.store.changeStamp(conversationId),
+      conversationId, activeCwd, query, focusId, historyLimit, inspectedExecutor, this.store.changeStamp(conversationId),
       [...this.liveTasks.values()].filter(t => this.matchesConversationAndDir(t,conversationId,activeCwd))
         .map(t => [t.dispatchId,t.revision]),
       this.capabilityRevision, globalDefaults, cxInfo.status, ocInfo.status, ocInfo.statsToday?.updatedMs,
       cxInfo.fetchedAtMs, cxInfo.quota?.updatedMs, ocInfo.fetchedAtMs, ocInfo.stats7d?.updatedMs,
-      ocInfo.quota?.updatedMs, settings.updatedMs, notifierActive, conversationTitle,
+      ocInfo.quota?.updatedMs, settings.updatedMs, inheritsGlobalDefaults, notifierActive, conversationTitle,
     ])).digest('hex').slice(0, 24);
     if (!forceRefresh && opts.lastFingerprint === fingerprint && this.snapshotFocus.has(fingerprint)) {
       return {
@@ -2366,6 +2375,7 @@ export class SupervisorCoordinator {
         executors: { codex: cxInfo.status, opencode: ocInfo.status },
         settings,
         globalDefaults,
+        inheritsGlobalDefaults,
         codexModels: [],
         opencodeModels: [],
         opencodeCapabilities: { agents: [], commands: [], skills: [], mcps: [], plugins: [] },
@@ -2449,6 +2459,7 @@ export class SupervisorCoordinator {
       executors: { codex: cxInfo.status, opencode: ocInfo.status },
       settings,
       globalDefaults,
+      inheritsGlobalDefaults,
       codexModels: cxInfo.models,
       opencodeModels: ocInfo.models,
       opencodeCapabilities: ocInfo.capabilities,

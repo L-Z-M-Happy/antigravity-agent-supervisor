@@ -97,6 +97,37 @@ async function launch(t, options = {}, { thread = {}, start } = {}) {
   return { ...server, handle, ...log };
 }
 
+test('a missing list of supported reasoning levels remains unknown', async () => {
+  const bridge = new CodexBridge();
+  bridge.detectCliAsync = async () => ({path:'mock-only'});
+  bridge.withRpcSession = async (_cwd, run) => run(async method => method === 'model/list'
+    ? { data: [{ id:'unknown' }, { id:'known', supportedReasoningEfforts:[{reasoningEffort:'persistent'}] }] }
+    : {});
+  const result = await bridge.runInspect(tmp, false, () => {});
+  assert.deepEqual(result.models.map(m => m.efforts), [[], ['persistent']]);
+});
+
+test('Codex full access keeps CLI approval defaults and forwards explicit policies on start and resume', async t => {
+  for (const resumeSessionId of [undefined, threadId]) {
+    for (const approval of ['inherit', undefined, 'on-request', 'untrusted', 'never']) {
+      const f = await launch(t, { sandbox: 'danger-full-access', approval, resumeSessionId });
+      const thread = f.messages.find(m => m.method === (resumeSessionId ? 'thread/resume' : 'thread/start'));
+      const turn = f.messages.find(m => m.method === 'turn/start');
+      assert.equal(thread.params.sandbox, 'danger-full-access');
+      for (const msg of [thread, turn]) {
+        if (approval === 'inherit' || approval === undefined) {
+          assert.ok(!('approvalPolicy' in msg.params), msg.method + ' must let the CLI resolve approval');
+        } else {
+          assert.equal(msg.params.approvalPolicy, approval);
+        }
+      }
+      f.write(completed('done'));
+      await tick();
+      assert.equal(f.done[0].status, 'completed');
+    }
+  }
+});
+
 test('read-only caps both new and resumed turns and denies escalation callbacks', async t => {
   for (const opts of [
     { mode: 'read-only', sandbox: 'workspace-write', approval: 'on-request' },

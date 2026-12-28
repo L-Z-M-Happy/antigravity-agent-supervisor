@@ -75,7 +75,7 @@ function langForFilePath(filePath: string): string | null {
 }
 
 type ActiveTab = 'tasks' | 'diff' | 'native';
-type PopoverKind = 'none' | 'model' | 'agent' | 'permission';
+type PopoverKind = 'none' | 'model' | 'agent' | 'permission' | 'executor';
 type ComposerMode = 'auto' | 'new-write' | 'new-readonly';
 
 const MAX_ATTACHMENT_COUNT = 20;
@@ -125,7 +125,10 @@ let diffFilter = '';
 let diffExpandAll = true;
 let openPopover: PopoverKind = 'none';
 // An unbound panel can only edit defaults. Require an explicit save there.
-let globalPermissionDraft: SupervisorSnapshot['globalDefaults'] | null = null;
+let globalPermissionDraft: {
+  base: Pick<GlobalDefaults, 'codexSandbox' | 'codexApproval'>;
+  selected: SupervisorSnapshot['globalDefaults'];
+} | null = null;
 let modelSearch = '';
 let pollTimer: number | null = null;
 let pollInFlight = false;
@@ -146,6 +149,10 @@ type SettingsJob = {
   patch: Partial<GlobalDefaults>;
 };
 let pendingEffort: Partial<GlobalDefaults> | undefined;
+// While unbound, state.settings is the editable view. Never use it as the
+// revision or write payload for a global save, including permission changes.
+let defaultsDraft: Pick<SettingsJob, 'base' | 'patch'> | null = null;
+let confirmedDefaultsRevision: number | null = null;
 // Keep each conversation's write independent, even when another save is retrying.
 const settingsQueue = new Map<string, SettingsJob>();
 const failedSettings = new Set<string>();
@@ -222,6 +229,9 @@ let sliderIndex = 0;
 let sliderDragging = false;
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector<T>(sel)!;
+const executorTrigger = $<HTMLButtonElement>('#default-executor');
+const executorMenu = $('#default-executor-menu');
+const executorOptions = Array.from(executorMenu.querySelectorAll('button'));
 
 function esc(str: unknown): string {
   return String(str ?? '')
@@ -279,7 +289,7 @@ function describeCodexPermission(
       presetId: 'inherit',
     };
   }
-  if (sandbox === 'danger-full-access' && (approval === 'never' || approval === 'inherit')) {
+  if (sandbox === 'danger-full-access' && approval === 'never') {
     return {
       label: '完全访问',
       tone: 'tone-full',
@@ -331,7 +341,9 @@ function describeCodexPermission(
     return {
       label: '完全访问',
       tone: 'tone-full',
-      summary: `无沙盒 · 审批 ${approval}`,
+      summary: approval === 'inherit'
+        ? `无沙盒 · 跟随 CLI 默认审批${defaultApproval ? ' (' + defaultApproval + ')' : ''}`
+        : `无沙盒 · 审批 ${approval}`,
       presetId: 'custom',
     };
   }
@@ -662,28 +674,22 @@ function effortDisplay(level: string): string {
   return level;
 }
 
-function currentModelEfforts(exec: Executor): string[] {
-  if (!state) return ['', 'low', 'medium', 'high', 'xhigh'];
+function currentModelId(exec: Executor): string {
+  if (!state) return '';
   const st = state.settings;
+  const custom = exec === 'codex'
+    ? st.codexPolicy === 'custom' && st.codexModel
+    : st.opencodePolicy === 'custom' && st.opencodeModel;
+  return custom || state.executors[exec].defaultModel || '';
+}
+
+function currentModelEfforts(exec: Executor): string[] {
+  if (!state) return [];
   const models = exec === 'codex' ? state.codexModels : state.opencodeModels;
-  const chosenId =
-    exec === 'codex'
-      ? st.codexPolicy === 'custom' && st.codexModel
-        ? st.codexModel
-        : state.executors.codex.defaultModel || ''
-      : st.opencodePolicy === 'custom' && st.opencodeModel
-        ? st.opencodeModel
-        : state.executors.opencode.defaultModel || '';
-  const modelObj =
-    models.find((m) => m.id === chosenId) ||
-    models.find((m) => m.isDefault) ||
-    models[0];
-  const raw = modelObj?.efforts?.length
-    ? modelObj.efforts
-    : exec === 'codex'
-      ? ['low', 'medium', 'high', 'xhigh']
-      : ['low', 'medium', 'high', 'max'];
-  return ['', ...Array.from(new Set(raw))];
+  const chosenId = currentModelId(exec);
+  // A partial catalog may contain a different model's capabilities.
+  const model = chosenId ? models.find(m => m.id === chosenId) : models.find(m => m.isDefault);
+  return model?.efforts ?? [];
 }
 
 function applyInlineEmphasis(escaped: string): string {
@@ -1091,11 +1097,12 @@ async function drainSettingsQueue(): Promise<void> {
     job.patch = {};
     const payload = buildSettingsPayload(job, patch);
     for (let attempt = 0; attempt < 3; attempt++) {
-      const res = await callTool<Pick<SupervisorSnapshot,'settings'|'globalDefaults'>>('save_settings', payload);
+      const res = await callTool<Pick<SupervisorSnapshot,'settings'|'globalDefaults'|'inheritsGlobalDefaults'>>('save_settings', payload);
       const saved = res.data?.settings;
       const defaults = res.data?.globalDefaults;
       const current = state?.conversationId === job.cid;
-      if (res.ok && saved?.conversationId === job.cid && Number.isSafeInteger(saved.updatedMs)) {
+      if (res.ok && saved?.conversationId === job.cid && Number.isSafeInteger(saved.updatedMs) &&
+          (job.scope !== 'global' || Number.isSafeInteger(defaults?.updatedMs))) {
         const result = job.scope === 'global' ? defaults : saved;
         const pending = Object.keys(job.patch).length > 0;
         if (!pending) settingsQueue.delete(key);
@@ -1109,9 +1116,19 @@ async function drainSettingsQueue(): Promise<void> {
         failedSettings.delete(key);
         savedSettingsVersion++;
         if (state && defaults && !settingsQueue.has('_global')) state.globalDefaults = defaults;
-        if (state && current && !hasPendingChatSettingsSave()) {
-          state.settings = { ...saved, ...pendingEffort };
-          if (!failedSettings.has(job.cid)) clearActionError();
+        // A global save can finish after the panel binds to a new chat.
+        // Only a chat still using the defaults follows that acknowledgement.
+        const inherited = job.scope === 'global' && state?.inheritsGlobalDefaults;
+        if (state && (current || inherited || state.conversationId === '_global') && !hasPendingChatSettingsSave()) {
+          if (current) {
+            state.settings = { ...saved, ...pendingEffort };
+            state.inheritsGlobalDefaults = res.data?.inheritsGlobalDefaults ?? state.inheritsGlobalDefaults;
+          } else if (inherited && defaults && !pending && defaults.updatedMs >= state.settings.updatedMs) {
+            state.settings = { ...defaults, conversationId: state.conversationId, ...pendingEffort };
+          }
+          if (current && !failedSettings.has(job.cid)) clearActionError();
+          if (current && job.cid === '_global' && defaults) confirmedDefaultsRevision = defaults.updatedMs;
+          refreshDefaultsDraft();
           renderAll(false);
         }
         break;
@@ -1128,6 +1145,12 @@ async function drainSettingsQueue(): Promise<void> {
           if ($<HTMLDialogElement>('#native-permissions').open &&
               ('codexSandbox' in patch || 'codexApproval' in patch)) closePopover();
           showActionError(`配置保存失败：${message}。请重新选择并保存设置。`, 0);
+          if (state.conversationId === '_global') {
+            if (state.globalDefaults.updatedMs === job.base.updatedMs) state.globalDefaults = job.base;
+            confirmedDefaultsRevision = null;
+            refreshDefaultsDraft();
+            renderAll();
+          }
           state.fingerprint = '';
           void pollNow(false);
         }
@@ -1162,9 +1185,16 @@ async function confirmedDispatchSettings(epoch: number): Promise<ChatSettings | 
   if (!state || epoch !== scopeEpoch) return null;
   persistDebouncedEffort();
   const version = settingsEditVersion;
+  // Bind this send to the save it is waiting for. A historical failure must
+  // not block later sends or chats with their own settings.
+  const waitingForDefaults = state.inheritsGlobalDefaults !== false && settingsQueue.has('_global');
   const {updatedMs, conversationId, ...expected} = state.settings;
   await flushSettingsSaves();
   if (!state || epoch !== scopeEpoch) return null;
+  if (waitingForDefaults && failedSettings.has('_global')) {
+    showActionError('全局默认设置未保存，已暂停派单。请核对当前对话的权限和模型后再发送。', 0);
+    return null;
+  }
   if (failedSettings.has(state.conversationId)) {
     showActionError('配置未保存，已阻止派单。请重新选择权限或其他设置并保存后再试。', 0);
     return null;
@@ -1180,6 +1210,31 @@ async function confirmedDispatchSettings(epoch: number): Promise<ChatSettings | 
   return { ...state.settings };
 }
 
+function refreshDefaultsDraft(): void {
+  if (state?.conversationId !== '_global') return;
+  const defaults = state.globalDefaults;
+  const draft = defaultsDraft;
+  if (draft && relatedSettings(draft.patch).some(k => draft.base[k] !== defaults[k])) {
+    defaultsDraft = null;
+    closePopover();
+    showActionError('其他窗口已更改相同的默认设置，已加载最新值，请重新选择。');
+  }
+  state.settings = { ...defaults, conversationId: '_global', ...defaultsDraft?.patch };
+}
+
+function editDefaults(patch: Partial<GlobalDefaults>): void {
+  if (state?.conversationId !== '_global') return;
+  const base = state.globalDefaults;
+  const changes = { ...defaultsDraft?.patch, ...patch };
+  for (const key of Object.keys(changes) as (keyof GlobalDefaults)[]) {
+    if (changes[key] === base[key]) delete changes[key];
+  }
+  defaultsDraft = Object.keys(changes).length ? { base, patch: changes } : null;
+  refreshDefaultsDraft();
+  renderHeaderAndBar();
+  renderComposerControls();
+}
+
 function applySettingsOptimistic(
   patch: Partial<Omit<ChatSettings, 'conversationId' | 'updatedMs'>>,
   scope: 'chat' | 'global' = 'chat',
@@ -1191,19 +1246,22 @@ function applySettingsOptimistic(
     return;
   }
   if (effortSaveTimer !== null) persistDebouncedEffort();
-  const targetCid = scope === 'chat' ? state.conversationId || pinnedConversationId || '' : pinnedConversationId || state.conversationId || '';
-  const effectiveScope: 'chat' | 'global' = scope === 'chat' && targetCid === '_global' ? 'global' : scope;
-  const key = effectiveScope === 'chat' ? targetCid : '_global';
-  const base = effectiveScope === 'chat' ? state.settings : state.globalDefaults;
+  if (scope === 'chat' && state.conversationId === '_global') {
+    editDefaults(patch);
+    return;
+  }
+  const targetCid = state.conversationId;
+  const key = scope === 'chat' ? targetCid : '_global';
+  const base = scope === 'chat' ? state.settings : state.globalDefaults;
   const editingDraft = currentDraft && draftTargetMatches(currentDraft, getSelectedTask()) &&
     currentDraft.target.policy === draftPolicy() && !currentDraft.job;
   const job: SettingsJob = settingsQueue.get(key) ?? {
-    cid:targetCid, scope:effectiveScope, base:{...base}, patch:{},
+    cid:targetCid, scope, base:{...base}, patch:{},
   };
   Object.assign(job.patch, patch);
   settingsQueue.set(key, job);
   settingsEditVersion++;
-  if (effectiveScope === 'chat') {
+  if (scope === 'chat') {
     state.settings = { ...state.settings, ...patch };
     if (editingDraft && currentDraft && patch.executor === undefined) currentDraft.target.policy = draftPolicy();
   } else {
@@ -1214,7 +1272,7 @@ function applySettingsOptimistic(
   }
 
   // Paint affected UI synchronously (0ms!)
-  if (patch.executor !== undefined && effectiveScope === 'chat') {
+  if (patch.executor !== undefined && scope === 'chat') {
     focusedExecutor = null;
     renderAll();
   } else {
@@ -1456,7 +1514,7 @@ function draftPolicy(): string {
 // Bind on the first edit, before a search, poll or host focus change can move the target.
 // A new edit gets its own identity. A late acknowledgement can only consume its own draft.
 function recordDraft(): void {
-  if (!state) return;
+  if (!state || state.conversationId === '_global') return;
   const text = $<HTMLTextAreaElement>('#composer-input').value;
   if (!text && !composerAttachments.length) {
     currentDraft = null;
@@ -1655,12 +1713,38 @@ function composerBlock(task: DispatchRecord | null): string {
     return '原只读任务没有可续聊的会话，请切换到新建只读审查。';
   }
   if (composerMode === 'auto' && task && stoppingTaskIds.has(task.dispatchId)) return '正在停止，已暂停发送。';
+  if (composerMode !== 'auto' || task?.status !== 'running') {
+    const exec = activeExecutor();
+    const level = exec === 'codex' ? state.settings.codexEffort : state.settings.opencodeVariant;
+    if (level) {
+      const levels = currentModelEfforts(exec);
+      if (levels.length && !levels.includes(level)) {
+        return `当前模型未列出思考强度「${level}」，请用滑块重新选择或移到最左侧恢复默认。`;
+      }
+    }
+  }
   return '';
 }
 
 function renderComposerControls(): void {
   if (!state) return;
-  if (!currentDraft) {
+  const unbound = state.conversationId === '_global';
+  $('#dispatch-defaults').hidden = !unbound;
+  $('#btn-composer-mode').hidden = unbound;
+  if (unbound) {
+    const selected = state.settings.executor;
+    executorTrigger.value = selected;
+    for (const option of executorOptions) {
+      option.setAttribute('aria-checked', String(option.value === selected));
+      if (option.value === selected) $('#default-executor-label').textContent = option.textContent;
+    }
+    $('#defaults-cancel').hidden = !defaultsDraft;
+    const save = $<HTMLButtonElement>('#defaults-save');
+    const saving = settingsQueue.has('_global');
+    save.disabled = saving || !defaultsDraft;
+    const confirmed = !defaultsDraft && confirmedDefaultsRevision === state.globalDefaults.updatedMs;
+    save.textContent = saving ? '保存中…' : confirmed ? '已保存全局默认' : '保存全局默认';
+  } else if (!currentDraft) {
     const parked = drafts.get(draftKey(activeExecutor(), getSelectedTask()));
     if (parked) restoreDraft(parked);
   }
@@ -1672,17 +1756,16 @@ function renderComposerControls(): void {
   const readOnlyMode = hasReadOnlyMode(task);
 
   // Inline model label
+  const model = currentModelId(exec) || 'CLI默认';
+  $('#btn-pick-model').title = `选择模型与配置 · ${model}`;
+  $('#pick-model-label').textContent = exec === 'opencode' ? model.split('/').pop() || model : model;
   if (exec === 'codex') {
-    const model = st.codexPolicy === 'custom' && st.codexModel ? st.codexModel : cx.defaultModel || 'CLI默认';
-    $('#pick-model-label').textContent = model;
     const fastOn = st.codexSpeed === 'fast' || (st.codexSpeed === 'inherit' && cx.defaultSpeed === 'fast');
     const extraBtn = $('#btn-exec-extra');
     extraBtn.className = `inline-trigger ${fastOn ? 'is-on' : ''}`;
     extraBtn.title = '一键切换 Codex Fast 加速';
     $('#exec-extra-label').textContent = fastOn ? '⚡ Fast' : '⚡ 标准';
   } else {
-    const model = st.opencodePolicy === 'custom' && st.opencodeModel ? st.opencodeModel : oc.defaultModel || 'CLI默认';
-    $('#pick-model-label').textContent = model.includes('/') ? model.split('/')[1] : model;
     const agent = readOnlyMode ? (st.opencodeAgent === 'explore' ? 'explore' : 'plan') : st.opencodeAgent || oc.defaultAgent || 'build';
     const extraBtn = $('#btn-exec-extra');
     extraBtn.className = 'inline-trigger is-oc';
@@ -1692,10 +1775,12 @@ function renderComposerControls(): void {
 
   // Sync Effort Slider stops with active model (never clobber thumb position mid-drag)
   if (!sliderDragging) {
-    sliderStops = currentModelEfforts(exec);
+    const levels = currentModelEfforts(exec);
+    const fallback = exec === 'codex' ? ['low', 'medium', 'high', 'xhigh'] : ['low', 'medium', 'high', 'max'];
     const currentLevel = exec === 'codex' ? pendingEffort?.codexEffort ?? st.codexEffort : pendingEffort?.opencodeVariant ?? st.opencodeVariant;
-    const idx = sliderStops.indexOf(currentLevel);
-    sliderIndex = idx >= 0 ? idx : 0;
+    // Keep the saved value visible while the selected directory's catalog loads.
+    sliderStops = Array.from(new Set(['', ...(levels.length ? levels : fallback), currentLevel]));
+    sliderIndex = sliderStops.indexOf(currentLevel);
     paintEffortSlider(false);
   }
 
@@ -1712,7 +1797,7 @@ function renderComposerControls(): void {
       permLbl.textContent = perm.label;
       permBtn.title = readOnlyMode
         ? '本轮只读审查，固定禁止写入和提权。点击可设置其他任务的权限。'
-        : `Codex 会话权限：${perm.summary}\n点击切换免审批 / 按需审批 / 只读 / 完全访问`;
+        : `Codex ${unbound ? '全局默认' : '会话'}权限：${perm.summary}\n点击切换免审批 / 按需审批 / 只读 / 完全访问`;
       permBtn.setAttribute('aria-expanded', String(openPopover === 'permission'));
     }
   }
@@ -1797,10 +1882,13 @@ function syncComposerActionButtons(): void {
   const task = getSelectedTask(exec);
   const stoppable = Boolean(task && (task.status === 'running' || task.status === 'pending'));
   const hasDraft = Boolean(input.value.trim() || composerAttachments.length);
-  const busy = Boolean(currentDraft?.job);
+  const unbound = !state || state.conversationId === '_global';
+  const busy = unbound || Boolean(currentDraft?.job);
   renderParkedDrafts();
   const block = composerBlock(task);
   input.readOnly = busy;
+  input.disabled = unbound;
+  $<HTMLInputElement>('#composer-file').disabled = unbound;
   sendBtn.disabled = busy || !!block;
   $<HTMLButtonElement>('#composer-attach').disabled = busy;
   $<HTMLButtonElement>('#btn-composer-mode').disabled = busy;
@@ -1919,7 +2007,7 @@ function renderComposerAttachments(): void {
 }
 
 function addComposerAttachments(files: File[]): void {
-  if (!state || currentDraft?.job || !files.length) return;
+  if (!state || state.conversationId === '_global' || currentDraft?.job || !files.length) return;
   const next = [...composerAttachments];
   let totalBytes = next.reduce((sum, f) => sum + (f.size || 0), 0);
   let retained = 0;
@@ -2014,6 +2102,7 @@ async function prepareAttachments(
 // ── Upward Floating Model / Agent Popover ────────────────────────────────────
 function togglePopover(kind: PopoverKind): void {
   const next: PopoverKind = openPopover === kind ? 'none' : kind;
+  if (openPopover === 'executor' || kind === 'executor') closePopover();
   if (next !== 'none') {
     closeTurnJump();
     closeTaskPicker();
@@ -2030,6 +2119,10 @@ function togglePopover(kind: PopoverKind): void {
 
 function closePopover(): void {
   if (openPopover === 'none') return;
+  if (openPopover === 'executor') {
+    executorMenu.hidden = true;
+    executorTrigger.setAttribute('aria-expanded', 'false');
+  }
   openPopover = 'none';
   globalPermissionDraft = null;
   const dialog = $<HTMLDialogElement>('#native-permissions');
@@ -2040,9 +2133,26 @@ function closePopover(): void {
   document.getElementById('btn-codex-perm')?.setAttribute('aria-expanded', 'false');
 }
 
+function openPermissionDialog(): void {
+  if (!state) return;
+  closePopover();
+  closeTurnJump();
+  closeTaskPicker();
+  $('#composer-popover').replaceChildren();
+  if (state.conversationId === '_global') {
+    const { codexSandbox, codexApproval } = state.globalDefaults;
+    globalPermissionDraft = { base: { codexSandbox, codexApproval }, selected: { ...state.globalDefaults } };
+  }
+  $<HTMLDialogElement>('#native-permissions').showModal();
+  openPopover = 'permission';
+  renderPopover();
+  document.querySelector<HTMLButtonElement>('#native-permissions [data-close-pop]')?.focus();
+  $('#btn-codex-perm').setAttribute('aria-expanded', 'true');
+}
+
 function choosePermission(patch: Partial<Pick<ChatSettings, 'codexSandbox' | 'codexApproval'>>): void {
   if (globalPermissionDraft) {
-    Object.assign(globalPermissionDraft, patch);
+    Object.assign(globalPermissionDraft.selected, patch);
     renderPopover();
   } else if (state && state.conversationId !== '_global') {
     applySettingsOptimistic(patch, 'chat');
@@ -2059,6 +2169,9 @@ function buildModelListHtml(): string {
   const chosen = isCx ? st.codexModel : st.opencodeModel;
   const defaultM = isCx ? state.executors.codex.defaultModel : state.executors.opencode.defaultModel;
   const q = modelSearch.trim().toLowerCase();
+  if (!models.length && state.conversationId === '_global') {
+    return '<div class="perm-cli-note">尚未获取模型列表，请稍候或点击面板右上角刷新。</div>';
+  }
   const filtered = q
     ? models.filter(
         (m) =>
@@ -2088,6 +2201,11 @@ function buildModelListHtml(): string {
 }
 
 function renderPopover(listOnly = false): void {
+  if (openPopover === 'executor') {
+    executorMenu.hidden = false;
+    executorTrigger.setAttribute('aria-expanded', 'true');
+    return;
+  }
   const dialog = $<HTMLDialogElement>('#native-permissions');
   const pop = dialog.open ? dialog : $('#composer-popover');
   if (!state || openPopover === 'none') {
@@ -2095,7 +2213,7 @@ function renderPopover(listOnly = false): void {
     return;
   }
   const exec = activeExecutor();
-  const st = globalPermissionDraft || state.settings;
+  const st = globalPermissionDraft?.selected ?? state.settings;
   pop.hidden = false;
 
   if (openPopover === 'permission') {
@@ -2156,7 +2274,7 @@ function renderPopover(listOnly = false): void {
         </div>
       </div>
       <div class="pop-body">
-        ${globalPermissionDraft ? '<div class="perm-cli-note">当前未绑定对话。保存后将影响使用全局默认设置的对话。</div>' :
+        ${globalPermissionDraft ? '<div class="perm-cli-note">这里只保存 Codex 默认权限，对未单独设置的对话生效。其他改动请在底部保存。</div>' :
           exec === 'codex' && hasReadOnlyMode(getSelectedTask()) ? '<div class="perm-cli-note">本轮固定只读，以下权限仅用于其他任务。</div>' : ''}
         <div class="perm-cli-note">
           <span>当前本机 CLI 默认</span>
@@ -2200,7 +2318,7 @@ function renderPopover(listOnly = false): void {
       </div>
       <div class="pop-foot">
         ${globalPermissionDraft
-          ? '<button type="button" class="btn sm subtle" data-close-pop="1">取消</button><button type="button" class="btn sm primary" data-save-perm-global="1">保存全局默认</button>'
+          ? '<button type="button" class="btn sm subtle" data-close-pop="1">取消</button><button type="button" class="btn sm primary" data-save-perm-global="1">保存默认权限</button>'
           : '<span style="font-size:11px;color:var(--ink-3)">新任务与续聊立即生效，不改动 ~/.codex/config.toml</span><button type="button" class="btn sm subtle" data-save-perm-global="1">设为全局默认</button>'}
       </div>`;
     pop.querySelector('.pop-body')!.scrollTop = scrollTop;
@@ -2217,7 +2335,9 @@ function renderPopover(listOnly = false): void {
         <button type="button" class="ghost-btn" data-close-pop="1">✕</button>
       </div>
       <div class="pop-body">
+        ${state.conversationId === '_global' ? '<div class="perm-cli-note">这里只选择 Agent。需要只读审查时，请在派单时明确指定只读。</div>' : ''}
         <div class="model-list">
+          ${!agents.length && state.conversationId === '_global' ? '<div class="perm-cli-note">尚未获取 Agent 列表，请稍候或点击面板右上角刷新。</div>' : ''}
           ${agents
             .map(
               (a) => `<button type="button" class="model-opt ${cur === a.id ? 'active' : ''}" data-pick-agent="${esc(a.id)}">
@@ -2234,46 +2354,51 @@ function renderPopover(listOnly = false): void {
     return;
   }
 
-  // Model Popover (update only #pop-model-list in-place when searching/refreshing to preserve CJK IME & focus)
-  if (listOnly) {
-    const listEl = document.getElementById('pop-model-list');
-    if (listEl) {
-      listEl.innerHTML = buildModelListHtml();
-      return;
-    }
-  }
-
   const isCx = exec === 'codex';
   const models: ModelDescriptor[] = isCx ? state.codexModels : state.opencodeModels;
   const policy = isCx ? st.codexPolicy : st.opencodePolicy;
+  const title = `${isCx ? 'Codex' : 'OpenCode'} 模型选择 (${models.length})`;
+  const inheritClass = `btn sm ${policy === 'inherit' ? 'primary' : 'subtle'}`;
+  const permission = isCx ? describeCodexPermission(
+    st.codexSandbox, st.codexApproval, state.executors.codex.defaultSandbox, state.executors.codex.defaultApproval,
+  ).label : '';
+
+  // Keep the input node, selection and IME composition intact on a background refresh.
+  const listEl = listOnly && pop.querySelector<HTMLElement>('#pop-model-list');
+  if (listEl) {
+    if (listEl.dataset.executor !== exec) {
+      closePopover();
+      pop.replaceChildren();
+      return;
+    }
+    pop.querySelector('.pop-head strong')!.textContent = title;
+    pop.querySelector('[data-pick-inherit]')!.className = inheritClass;
+    if (isCx) pop.querySelector('[data-open-perm-pop]')!.textContent = `权限: ${permission} ▸`;
+    listEl.innerHTML = buildModelListHtml();
+    return;
+  }
 
   pop.innerHTML = `
     <div class="pop-head">
-      <strong style="font-size:12.5px">${isCx ? 'Codex' : 'OpenCode'} 模型选择 (${models.length})</strong>
+      <strong style="font-size:12.5px">${title}</strong>
       <div style="display:flex;align-items:center;gap:4px">
-        <button type="button" class="btn sm ${policy === 'inherit' ? 'primary' : 'subtle'}" data-pick-inherit="1">跟随CLI默认</button>
+        <button type="button" class="${inheritClass}" data-pick-inherit="1">跟随CLI默认</button>
         <button type="button" class="ghost-btn" data-close-pop="1">✕</button>
       </div>
     </div>
     <div class="pop-body">
       <input type="search" class="search-input" id="pop-model-search" placeholder="搜索模型名称或供应商…" value="${esc(modelSearch)}" />
-      <div class="model-list" id="pop-model-list">${buildModelListHtml()}</div>
+      <div class="model-list" id="pop-model-list" data-executor="${exec}">${buildModelListHtml()}</div>
     </div>
     <div class="pop-foot">
       ${
         isCx
-          ? (() => {
-              const perm = describeCodexPermission(
-                st.codexSandbox,
-                st.codexApproval,
-                state.executors.codex.defaultSandbox,
-                state.executors.codex.defaultApproval,
-              );
-              return `<button type="button" class="btn sm subtle" data-open-perm-pop="1">权限: ${esc(perm.label)} ▸</button>`;
-            })()
-          : `<span style="font-size:11px;color:var(--ink-3)">切换立即生效，保留原有配置</span>`
+          ? `<button type="button" class="btn sm subtle" data-open-perm-pop="1">权限: ${esc(permission)} ▸</button>`
+          : state.conversationId === '_global' ? '' : `<span style="font-size:11px;color:var(--ink-3)">切换立即生效，保留原有配置</span>`
       }
-      <button type="button" class="btn sm subtle" data-save-as-global="1">设为全局默认</button>
+      ${state.conversationId === '_global'
+        ? '<span style="font-size:11px;color:var(--ink-3)">选好后在底部保存全局默认</span>'
+        : '<button type="button" class="btn sm subtle" data-save-as-global="1" title="仅保存当前执行器的模型和思考强度">设为默认模型</button>'}
     </div>`;
 }
 
@@ -3087,7 +3212,7 @@ const HOME_LOGO = '<svg class="home-logo" viewBox="0 0 128 128" aria-hidden="tru
 function renderTasksTab(container: HTMLElement): void {
   if (!state) return;
   if (state.conversationId === '_global') {
-    container.innerHTML = `<div class="empty-state">${HOME_LOGO}<h4>等待绑定当前对话</h4><p>请在目标反重力对话中打开监管器或派单。要管理全部派单，请点击右上角的会话管理。</p></div>`;
+    container.innerHTML = `<div class="empty-state">${HOME_LOGO}<h4>等待绑定当前对话</h4><p>可先在下方设置派单默认值，仅对未单独设置的对话生效。</p><p>只想设置本次对话？在目标对话中说<br>「打开监管器，先不要派单」。</p></div>`;
     return;
   }
   const exec = activeExecutor();
@@ -4208,6 +4333,10 @@ function switchPanelScope(cid: string, cwd: string, suspend = false): void {
   pinnedConversationId = cid;
   pinnedCwd = cwd;
   state = null;
+  defaultsDraft = null;
+  confirmedDefaultsRevision = null;
+  sliderDragging = false;
+  $('#effort-slider-wrap').classList.remove('dragging');
   focusedExecutor = null;
   selectedByExecutor = { codex: '', opencode: '' };
   workspaceDiff = null;
@@ -4277,7 +4406,9 @@ function applySnapshot(incoming: SupervisorSnapshot, applyFocus = false): void {
     ...incoming, tasks, externalSessions: [],
     pendingQuestions: incoming.pendingQuestions.filter((q) => q.conversationId === cid && ids.has(q.dispatchId)),
   };
-  $('.composer-dock').hidden = cid === '_global';
+  $('.composer-dock').hidden = false;
+  // restoreDraft measures scrollHeight before the first full paint.
+  $('.composer-input-row').hidden = cid === '_global';
   // Prevent a slower poll_state from regressing ANY task behind tickStream's newer revision (including terminal states)!
   for (let i = 0; i < state.tasks.length; i++) {
     const next = state.tasks[i];
@@ -4331,7 +4462,8 @@ function applySnapshot(incoming: SupervisorSnapshot, applyFocus = false): void {
   if (preserveSettings) {
     state.settings = preserveSettings;
   }
-  if (focusedExecutor && !state.tasks.some((t) => t.executor === focusedExecutor) && !state.query) {
+  refreshDefaultsDraft();
+  if (cid !== '_global' && focusedExecutor && !state.tasks.some((t) => t.executor === focusedExecutor) && !state.query) {
     focusedExecutor = null;
   }
   if (incoming.focusDispatchId) {
@@ -4510,6 +4642,7 @@ async function pollNow(forceCapabilities = false): Promise<{ ok: boolean; error?
       focus_revision: state?.tasks.find(t => t.dispatchId === getSelectedId() && !t.summaryOnly)?.revision || undefined,
       last_fingerprint: forceCapabilities ? '' : state?.fingerprint || '',
       refresh_capabilities: forceCapabilities,
+      inspect_executor: state ? activeExecutor() : undefined,
     });
     const staleContext = epoch !== scopeEpoch || reqQuery !== searchQuery || reqLimit !== historyLimit ||
       (reqCid && (pinnedConversationId || '') !== reqCid) ||
@@ -4522,6 +4655,7 @@ async function pollNow(forceCapabilities = false): Promise<{ ok: boolean; error?
         // This poll started before a confirmed save. Keep its task updates only.
         res.data.settings = state.settings;
         res.data.globalDefaults = state.globalDefaults;
+        res.data.inheritsGlobalDefaults = state.inheritsGlobalDefaults;
       }
       applySnapshot(res.data, false);
       result = { ok: true };
@@ -4668,10 +4802,79 @@ function wireEvents() {
     },
   );
 
+  // Browsing another CLI before binding must not override "ask" on dispatch.
+  const previewExecutor = (target: Executor) => {
+    closePopover();
+    focusedExecutor = target;
+    renderAll();
+    void pollNow(false);
+  };
+  executorTrigger.addEventListener('click', ev => {
+    ev.stopPropagation();
+    if (state?.conversationId !== '_global') return;
+    togglePopover('executor');
+    if (!executorMenu.hidden) executorMenu.querySelector<HTMLButtonElement>('[aria-checked="true"]')?.focus();
+  });
+  for (const option of executorOptions) {
+    option.addEventListener('click', () => {
+      if (state?.conversationId !== '_global' || openPopover !== 'executor') return;
+      const executor = option.value;
+      if (executor !== 'ask' && executor !== 'codex' && executor !== 'opencode') return;
+      closePopover();
+      executorTrigger.focus();
+      if (executor === state.settings.executor) return;
+      editDefaults({ executor });
+      if (executor !== 'ask') previewExecutor(executor);
+    });
+  }
+  $('#executor-picker').addEventListener('keydown', ev => {
+    if (state?.conversationId !== '_global') return;
+    if (ev.key === 'Escape' || ev.key === 'Tab') {
+      if (openPopover === 'executor') {
+        closePopover();
+        executorTrigger.focus();
+      }
+      return;
+    }
+    // Navigate without changing the draft. Native button activation confirms the choice.
+    const index = executorOptions.indexOf(document.activeElement as HTMLButtonElement);
+    const count = executorOptions.length;
+    let next: number;
+    switch (ev.key) {
+      case 'Home': next = 0; break;
+      case 'End': next = count - 1; break;
+      case 'ArrowDown': next = (index + 1) % count; break;
+      case 'ArrowUp': next = index <= 0 ? count - 1 : index - 1; break;
+      default: return;
+    }
+    ev.preventDefault();
+    if (openPopover !== 'executor') togglePopover('executor');
+    executorOptions[next].focus();
+  });
+  $('#executor-picker').addEventListener('focusout', ev => {
+    if (openPopover === 'executor' && !$('#executor-picker').contains(ev.relatedTarget as Node | null)) closePopover();
+  });
+  $('#defaults-cancel').addEventListener('click', () => {
+    if (state?.conversationId !== '_global') return;
+    closePopover();
+    defaultsDraft = null;
+    refreshDefaultsDraft();
+    renderAll();
+  });
+  $('#defaults-save').addEventListener('click', () => {
+    if (state?.conversationId !== '_global' || !defaultsDraft || settingsQueue.has('_global')) return;
+    closePopover();
+    const { patch } = defaultsDraft;
+    defaultsDraft = null;
+    applySettingsOptimistic(patch, 'global');
+    void flushSettingsSaves();
+  });
+
   // Instant 0ms Executor switch
   for (const id of ['#btn-exec-codex', '#btn-exec-opencode']) {
     $(id).addEventListener('click', (ev) => {
       const target = (ev.currentTarget as HTMLButtonElement).dataset.exec as Executor;
+      if (state?.conversationId === '_global') return previewExecutor(target);
       closePopover();
       if (target !== activeExecutor()) parkDraft();
       applySettingsOptimistic({ executor: target }, 'chat', `已切换为 ${target === 'codex' ? 'Codex' : 'OpenCode'}`);
@@ -4793,6 +4996,7 @@ function wireEvents() {
   });
   $('#btn-codex-perm').addEventListener('click', (ev) => {
     ev.stopPropagation();
+    if (state?.conversationId === '_global') return openPermissionDialog();
     togglePopover('permission');
   });
   $('#btn-exec-extra').addEventListener('click', (ev) => {
@@ -4913,6 +5117,7 @@ function wireEvents() {
     if (
       openPopover !== 'none' &&
       !target.closest('#composer-popover') &&
+      !target.closest('#executor-picker') &&
       !target.closest('#native-permissions') &&
       !target.closest('#btn-pick-model') &&
       !target.closest('#btn-exec-extra') &&
@@ -5058,20 +5263,11 @@ function wireEvents() {
     // Open Codex session permission popover from approval card / model popover / native tab
     if (target.closest('[data-open-perm-pop]') && state) {
       ev.stopPropagation();
-      closePopover();
-      closeTurnJump();
-      closeTaskPicker();
-      const native = target.closest('[aria-controls="native-permissions"]');
-      if (native) {
-        $('#composer-popover').replaceChildren();
-        if (state.conversationId === '_global') globalPermissionDraft = {...state.globalDefaults};
-        $<HTMLDialogElement>('#native-permissions').showModal();
+      if (state.conversationId === '_global' || target.closest('[aria-controls="native-permissions"]')) {
+        return openPermissionDialog();
       }
-      openPopover = 'permission';
-      renderPopover();
-      if (native) document.querySelector<HTMLButtonElement>('#native-permissions [data-close-pop]')?.focus();
-      $('#btn-pick-model').setAttribute('aria-expanded', 'false');
-      document.getElementById('btn-codex-perm')?.setAttribute('aria-expanded', 'true');
+      closePopover();
+      togglePopover('permission');
       return;
     }
 
@@ -5095,7 +5291,7 @@ function wireEvents() {
     const setSbBtn = target.closest<HTMLButtonElement>('[data-set-sandbox]');
     if (setSbBtn?.dataset.setSandbox) {
       const sandbox = setSbBtn.dataset.setSandbox as CodexSandbox;
-      const fromReadOnly = (globalPermissionDraft || state?.settings)?.codexSandbox === 'read-only';
+      const fromReadOnly = (globalPermissionDraft?.selected ?? state?.settings)?.codexSandbox === 'read-only';
       choosePermission({
         codexSandbox: sandbox,
         ...(sandbox === 'read-only' ? { codexApproval: 'never' } : fromReadOnly ? { codexApproval: 'on-request' } : {}),
@@ -5103,17 +5299,21 @@ function wireEvents() {
       return;
     }
     const setApBtn = target.closest<HTMLButtonElement>('[data-set-approval]');
-    if (setApBtn?.dataset.setApproval && (globalPermissionDraft || state?.settings)?.codexSandbox !== 'read-only') {
+    if (setApBtn?.dataset.setApproval && (globalPermissionDraft?.selected ?? state?.settings)?.codexSandbox !== 'read-only') {
       choosePermission({ codexApproval: setApBtn.dataset.setApproval as CodexApproval });
       return;
     }
     if (target.closest('[data-save-perm-global]') && state) {
-      if (globalPermissionDraft && globalPermissionDraft.updatedMs !== state.globalDefaults.updatedMs) {
+      const base = globalPermissionDraft?.base;
+      const defaults = state.globalDefaults;
+      if (base && (base.codexSandbox !== defaults.codexSandbox || base.codexApproval !== defaults.codexApproval)) {
+        const cx = state.executors.codex;
+        const latest = describeCodexPermission(defaults.codexSandbox, defaults.codexApproval, cx.defaultSandbox, cx.defaultApproval);
         closePopover();
-        showActionError('全局默认设置已变化，请重新打开并核对权限。');
+        showActionError(`其他窗口已修改默认权限，当前为「${latest.summary}」。请重新打开并核对权限。`);
         return;
       }
-      const selected = globalPermissionDraft || state.settings;
+      const selected = globalPermissionDraft?.selected ?? state.settings;
       closePopover();
       applySettingsOptimistic(
         { codexSandbox: selected.codexSandbox, codexApproval: selected.codexApproval },
@@ -5121,10 +5321,14 @@ function wireEvents() {
       );
       return;
     }
-    if (target.closest('[data-save-as-global]') && state) {
-      const { conversationId: _c, updatedMs: _u, ...rest } = state.settings;
-      applySettingsOptimistic(rest, 'global');
+    if (target.closest('[data-save-as-global]') && openPopover === 'model' && state && state.conversationId !== '_global') {
+      persistDebouncedEffort();
+      const { codexPolicy, codexModel, codexEffort, opencodePolicy, opencodeModel, opencodeVariant } = state.settings;
+      const model = activeExecutor() === 'codex'
+        ? { codexPolicy, codexModel, codexEffort }
+        : { opencodePolicy, opencodeModel, opencodeVariant };
       closePopover();
+      applySettingsOptimistic(model, 'global');
       return;
     }
 
@@ -5744,7 +5948,7 @@ function wireEvents() {
       task?.nativeSessionId, task?.workdir, task?.mode, composerMode, draftPolicy()]) : '';
   };
   attachButton.addEventListener('click', () => {
-    if (!state || currentDraft?.job || pickerTarget) return;
+    if (!state || state.conversationId === '_global' || currentDraft?.job || pickerTarget) return;
     pickerTarget = pickerBinding();
     fileInput.click();
   });
@@ -5755,7 +5959,7 @@ function wireEvents() {
     const files = Array.from(fileInput.files || []);
     fileInput.value = '';
     if (target !== undefined && target !== pickerBinding()) {
-      if (state && !currentDraft?.job) showComposerError('选择文件期间目标已变化，未添加附件。请在目标任务中重新选择。');
+      if (state && state.conversationId !== '_global' && !currentDraft?.job) showComposerError('选择文件期间目标已变化，未添加附件。请在目标任务中重新选择。');
       return;
     }
     addComposerAttachments(files);
@@ -5779,7 +5983,7 @@ function wireEvents() {
   document.addEventListener('dragover', (event) => {
     if (!isFileDrag(event) || !event.dataTransfer) return;
     event.preventDefault();
-    const overComposer = !currentDraft?.job && event.target instanceof Node && composerCard.contains(event.target);
+    const overComposer = !attachButton.disabled && event.target instanceof Node && composerCard.contains(event.target);
     composerCard.classList.toggle('is-dragging', overComposer);
     event.dataTransfer.dropEffect = overComposer ? 'copy' : 'none';
   });
@@ -5878,7 +6082,7 @@ function wireEvents() {
       const model = exec === 'codex'
         ? st.codexPolicy === 'custom' ? st.codexModel || '' : ''
         : st.opencodePolicy === 'custom' ? st.opencodeModel || '' : '';
-      const effort = sliderStops[sliderIndex] ?? '';
+      const effort = exec === 'codex' ? st.codexEffort : st.opencodeVariant;
       const attachments = draft.attachments.length
         ? await prepareAttachments(draft.attachments, scope, guard, staged)
         : undefined;

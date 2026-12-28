@@ -318,8 +318,14 @@ export class SupervisorStore {
   }
 
   getGlobalDefaults(): GlobalDefaults & {updatedMs:number} {
-    const {conversationId, ...settings} = this.getChatSettings('_global');
-    return settings;
+    const row = this.db.prepare('SELECT data_json, updated_ms FROM global_defaults WHERE id = 1').get() as
+      | { data_json: string; updated_ms: number }
+      | undefined;
+    return {
+      ...DEFAULT_GLOBAL_SETTINGS,
+      ...safeJson<Partial<GlobalDefaults>>(row?.data_json, {}),
+      updatedMs: Number(row?.updated_ms || 0),
+    };
   }
 
   saveGlobalDefaults(patch: Partial<GlobalDefaults>): GlobalDefaults & {updatedMs:number} {
@@ -331,28 +337,34 @@ export class SupervisorStore {
     return this.getGlobalDefaults();
   }
 
-  getChatSettings(conversationId: string): ChatSettings {
-    const cid = conversationId || '_global';
-    const row = cid === '_global' ? undefined : this.db
+  private storedChatSettings(cid: string): ChatSettings | undefined {
+    if (cid === '_global') return;
+    const row = this.db
       .prepare('SELECT data_json, updated_ms FROM chat_settings WHERE conversation_id = ?')
       .get(cid) as { data_json: string; updated_ms: number } | undefined;
-    if (row) {
-      const parsed = safeJson<Partial<ChatSettings>>(row.data_json, {});
-      return {
-        ...DEFAULT_GLOBAL_SETTINGS,
-        ...parsed,
-        conversationId: cid,
-        updatedMs: row.updated_ms,
-      };
-    }
-    const defaultsRow = this.db.prepare('SELECT data_json, updated_ms FROM global_defaults WHERE id = 1').get() as
-      | { data_json: string; updated_ms: number }
-      | undefined;
-    const defaults = { ...DEFAULT_GLOBAL_SETTINGS, ...safeJson<Partial<GlobalDefaults>>(defaultsRow?.data_json, {}) };
+    if (!row) return;
     return {
-      ...defaults,
+      ...DEFAULT_GLOBAL_SETTINGS,
+      ...safeJson<Partial<ChatSettings>>(row.data_json, {}),
       conversationId: cid,
-      updatedMs: Number(defaultsRow?.updated_ms || 0),
+      updatedMs: row.updated_ms,
+    };
+  }
+
+  getChatSettings(conversationId: string): ChatSettings {
+    const cid = conversationId || '_global';
+    return this.storedChatSettings(cid) ?? { ...this.getGlobalDefaults(), conversationId: cid };
+  }
+
+  // Equal settings or timestamps do not imply inheritance. Only the presence
+  // of a per-chat row determines whether a global save affects this chat.
+  getSettingsSnapshot(conversationId: string) {
+    const stored = this.storedChatSettings(conversationId);
+    const globalDefaults = this.getGlobalDefaults();
+    return {
+      settings: stored ?? { ...globalDefaults, conversationId },
+      globalDefaults,
+      inheritsGlobalDefaults: !stored,
     };
   }
 
@@ -677,13 +689,14 @@ export class SupervisorStore {
       .all().map(r => r.executor + ':' + r.native_session_id));
   }
 
-  dispatchVersion(id: string): Pick<DispatchRecord, 'instanceId' | 'conversationId' | 'sourceCwd' | 'workdir' | 'workspaceKind' | 'revision' | 'status'> | null {
+  dispatchVersion(id: string): Pick<DispatchRecord, 'instanceId' | 'conversationId' | 'sourceCwd' | 'workdir' | 'workspaceKind' | 'revision' | 'status' | 'executor'> | null {
     if (this.closed) return null;
     const row = this.db.prepare(
-      'SELECT instance_id, conversation_id, source_cwd, workdir, workspace_kind, revision, status FROM dispatches WHERE dispatch_id = ?',
+      'SELECT instance_id, conversation_id, source_cwd, workdir, workspace_kind, revision, status, executor FROM dispatches WHERE dispatch_id = ?',
     ).get(id);
     return row ? {
       instanceId: String(row.instance_id), conversationId: String(row.conversation_id), sourceCwd: String(row.source_cwd),
+      executor: (row.executor as Executor | '') || '',
       workspaceKind: row.workspace_kind as WorkspaceKind,
       workdir: String(row.workdir), revision: Number(row.revision), status: row.status as TaskStatus,
     } : null;

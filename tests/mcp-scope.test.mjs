@@ -72,6 +72,7 @@ test('MCP snapshots stay local, including when a different conversation was rece
   }
   const scope = { conversation_id: 'chatA', cwd };
   const current = await read('open_supervisor', { ...scope, dispatch_id: 'job-chatB' });
+  assert.equal(current.inheritsGlobalDefaults, true);
   assert.equal(current.conversationTitle, 'Title-chatA');
   assert.equal(current.focusDispatchId, 'job-chatA');
   assert.deepEqual(current.tasks.map(t => t.dispatchId), ['job-chatA']);
@@ -84,6 +85,31 @@ test('MCP snapshots stay local, including when a different conversation was rece
   const handshake = await read('ui_handshake');
   assert.equal(handshake.serverVersion, JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version);
   const auth = { ...scope, _ui_token: handshake.uiToken };
+  assert.deepEqual(tools.find(t => t.name === 'poll_state')._meta.ui.visibility, ['app']);
+  const browse = { cwd, _ui_token: handshake.uiToken, inspect_executor: 'opencode' };
+  assert.ok((await call('poll_state', { cwd, inspect_executor: 'opencode' })).isError);
+  assert.ok((await call('poll_state', { ...browse, inspect_executor: 'ask' })).isError);
+  const oc = await read('poll_state', browse);
+  const cx = await read('poll_state', { ...browse, inspect_executor: 'codex', last_fingerprint: oc.fingerprint });
+  assert.equal(cx.changed, true);
+  assert.notEqual(cx.fingerprint, oc.fingerprint);
+  for (const snap of [oc, cx]) {
+    assert.deepEqual(snap.settings, unbound.settings);
+    assert.deepEqual(snap.globalDefaults, unbound.globalDefaults);
+    assert.deepEqual(snap.tasks, []);
+    assert.deepEqual(snap.pendingQuestions, []);
+  }
+  const focus = { ...auth, focus_dispatch_id: 'job-chatA' };
+  const focused = await read('poll_state', focus);
+  const switched = await read('poll_state', {
+    ...focus, inspect_executor: 'opencode', last_fingerprint: focused.fingerprint,
+  });
+  assert.equal(switched.changed, true);
+  assert.notEqual(switched.fingerprint, focused.fingerprint);
+  assert.equal(switched.focusDispatchId, 'job-chatA');
+  assert.deepEqual(switched.settings, current.settings);
+  assert.deepEqual(switched.globalDefaults, current.globalDefaults);
+  assert.doesNotMatch(JSON.stringify(switched), /chatB|Title-empty/);
   assert.deepEqual(tools.find(t => t.name==='manage_updates')._meta.ui.visibility,['app']);
   for(const action of ['status','check','settings','install']) {
     assert.ok((await call('manage_updates',{action})).isError);
@@ -101,6 +127,7 @@ test('MCP snapshots stay local, including when a different conversation was rece
   const old = current.settings;
   const readOnly = await read('save_settings',{...auth,settings_revision:old.updatedMs,
     codex_sandbox:'read-only',codex_approval:'never'});
+  assert.equal(readOnly.inheritsGlobalDefaults, false);
   assert.ok(readOnly.settings.updatedMs>old.updatedMs);
   const merged = await read('save_settings',{...auth,settings_revision:old.updatedMs,
     base_values:{workspaceMode:old.workspaceMode},workspace_mode:'worktree'});
@@ -117,6 +144,11 @@ test('MCP snapshots stay local, including when a different conversation was rece
   const global = await read('save_settings',{...auth,scope:'global',settings_revision:globalRevision,
     codex_sandbox:'read-only',codex_approval:'never'});
   assert.ok(global.globalDefaults.updatedMs>globalRevision);
+  assert.equal(global.inheritsGlobalDefaults, false);
+  const inherited = await read('poll_state', { ...auth, conversation_id: 'empty' });
+  assert.equal(inherited.inheritsGlobalDefaults, true);
+  assert.equal(inherited.settings.codexSandbox, 'read-only');
+  assert.equal((await read('poll_state', auth)).inheritsGlobalDefaults, false);
   assert.ok((await call('save_settings',{...auth,scope:'global',settings_revision:globalRevision,
     codex_sandbox:'workspace-write'})).isError);
   assert.equal((await read('poll_state',auth)).settings.codexSandbox,'read-only');

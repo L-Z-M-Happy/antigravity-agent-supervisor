@@ -741,6 +741,7 @@ addTool(
       cwd: z.string().optional(),
       focus_dispatch_id: z.string().optional(),
       last_fingerprint: z.string().optional(),
+      inspect_executor: z.enum(['codex', 'opencode']).optional(),
       refresh_capabilities: z.boolean().optional(),
       _ui_token: uiTokenField,
     },
@@ -759,6 +760,7 @@ addTool(
         cwd: args.cwd,
         focusDispatchId: args.focus_dispatch_id,
         lastFingerprint: args.last_fingerprint,
+        inspectExecutor: args.inspect_executor,
         refreshCapabilities: args.refresh_capabilities,
       });
       return okResult(snap.changed ? 'updated' : 'unchanged', snap as unknown as Record<string, unknown>);

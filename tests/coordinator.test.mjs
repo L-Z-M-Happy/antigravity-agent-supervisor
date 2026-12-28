@@ -191,6 +191,116 @@ test('old settings and stale roots do not launch; external authorization must be
   assert.equal(result.settings.codexSandbox, 'read-only');
 });
 
+test('first host dispatch uses confirmed defaults and respects an explicit executor and chat overrides', async t => {
+  const { c, store, save, turns, submit, done } = fixture(t);
+  c.saveSettings({
+    conversationId: '_global', scope: 'global', settingsRevision: store.getGlobalDefaults().updatedMs,
+    patch: {
+      executor: 'codex', codexPolicy: 'custom', codexModel: 'demo-cx', codexEffort: 'high',
+      codexSandbox: 'read-only', codexApproval: 'never',
+      opencodePolicy: 'custom', opencodeModel: 'provider/demo-oc', opencodeVariant: 'max', opencodeAgent: 'plan',
+    },
+  });
+  await submit('first', { executor: undefined });
+  const cx = turns.get('first').opts;
+  assert.deepEqual([cx.model, cx.effort, cx.sandbox, cx.approval], ['demo-cx', 'high', 'read-only', 'never']);
+  done('first');
+  await submit('specific', { executor: 'opencode' });
+  const oc = turns.get('specific').opts;
+  assert.deepEqual([oc.model, oc.variant, oc.agent], ['provider/demo-oc', 'max', 'plan']);
+  done('specific');
+  save({ codexModel: 'chat-cx' });
+  store.saveGlobalDefaults({ codexModel: 'new-default', codexSandbox: 'workspace-write' });
+  await submit('override');
+  const local = turns.get('override').opts;
+  assert.deepEqual([local.model, local.sandbox], ['chat-cx', 'read-only']);
+  done('override');
+});
+
+test('bound and unbound catalog browsing is read-only, selective and scoped to a single poll', async t => {
+  const { c, cwd, scope, store, turns, save } = fixture(t);
+  const defaults = store.saveGlobalDefaults({ executor: 'ask' });
+  const chat = save({ executor: 'codex' });
+  const inspections = {};
+  for (const name of ['codex', 'opencode']) {
+    const inspect = c[name].inspect;
+    c[name].inspect = async (dir, force, options) => {
+      inspections[name] = { force, ...options };
+      return inspect(dir, force, options);
+    };
+  }
+  const inactive = { force: false, backgroundOnly: true, skipRefresh: true };
+  const background = { force: false, backgroundOnly: true, skipRefresh: false };
+  const forced = { force: true, backgroundOnly: false, skipRefresh: false };
+  const first = await c.buildSnapshot({ cwd, inspectExecutor: 'opencode' });
+  assert.deepEqual(inspections, { codex: inactive, opencode: background });
+  assert.equal(first.conversationId, '_global');
+  assert.equal(first.settings.executor, 'ask');
+  const next = await c.buildSnapshot({ cwd, conversationId: '_global', inspectExecutor: 'codex',
+    lastFingerprint: first.fingerprint });
+  assert.deepEqual(inspections, { codex: background, opencode: inactive });
+  assert.equal(next.changed, true);
+  assert.notEqual(next.fingerprint, first.fingerprint);
+  assert.equal((await c.buildSnapshot({ cwd, inspectExecutor: 'codex', lastFingerprint: next.fingerprint })).changed, false);
+  await c.buildSnapshot({ cwd, inspectExecutor: 'opencode', refreshCapabilities: true });
+  assert.deepEqual(inspections, { codex: inactive, opencode: forced });
+  await c.buildSnapshot({ cwd, inspectExecutor: 'codex', refreshCapabilities: true });
+  assert.deepEqual(inspections, { codex: forced, opencode: inactive });
+  await c.buildSnapshot({ cwd, refreshCapabilities: true });
+  assert.deepEqual(inspections, { codex: forced, opencode: forced });
+  const preview = { ...scope, inspectExecutor: 'opencode' };
+  const bound = await c.buildSnapshot({ ...preview, refreshCapabilities: true });
+  assert.deepEqual(inspections, { codex: inactive, opencode: forced });
+  assert.equal((await c.buildSnapshot({ ...preview, lastFingerprint: bound.fingerprint })).changed, false);
+  assert.deepEqual(inspections, { codex: inactive, opencode: background });
+  const restored = await c.buildSnapshot({ ...scope, lastFingerprint: bound.fingerprint });
+  assert.equal(restored.changed, true);
+  assert.deepEqual(inspections, { codex: background, opencode: inactive });
+  await c.buildSnapshot({ ...scope, refreshCapabilities: true });
+  assert.deepEqual(inspections, { codex: forced, opencode: inactive });
+  assert.deepEqual(store.getGlobalDefaults(), defaults);
+  assert.deepEqual(store.getChatSettings(scope.conversationId), chat);
+  assert.equal(turns.size, 0);
+});
+
+test('refresh follows a visible executor or a scoped focus without changing dispatch defaults', async t => {
+  const { c, scope, other, store, save, submit, done } = fixture(t);
+  const calls = [];
+  for (const name of ['codex', 'opencode']) {
+    const inspect = c[name].inspect;
+    c[name].inspect = async (dir, force, options) => {
+      if (!options.skipRefresh) calls.push({ name, force });
+      return inspect(dir, force, options);
+    };
+  }
+  for (const [executor, preferred] of [['opencode', 'codex'], ['codex', 'opencode']]) {
+    const settings = save({ executor: preferred });
+    store.saveChatSettings('other-chat', { executor: preferred });
+    const focusDispatchId = 'explicit-' + executor;
+    const view = { ...scope, focusDispatchId };
+    await submit(focusDispatchId, { executor });
+    calls.length = 0;
+    const initial = await c.buildSnapshot(view);
+    assert.equal(initial.focusDispatchId, focusDispatchId);
+    assert.deepEqual(calls.splice(0), [{ name: executor, force: false }]);
+    done(focusDispatchId);
+    for (const [args, name] of [
+      [view, executor],
+      [{ ...view, inspectExecutor: preferred }, preferred],
+      [{ ...view, conversationId: 'other-chat' }, preferred],
+      [{ ...view, cwd: other }, preferred],
+    ]) {
+      const snap = await c.buildSnapshot({ ...args, refreshCapabilities: true });
+      assert.deepEqual(calls.splice(0), [{ name, force: true }]);
+      if (args.conversationId !== scope.conversationId || args.cwd !== scope.cwd) {
+        assert.equal(snap.focusDispatchId, undefined);
+        assert.deepEqual(snap.tasks, []);
+      }
+    }
+    assert.deepEqual(store.getChatSettings(scope.conversationId), settings);
+  }
+});
+
 test('resume replay is scoped, interrupt failures retain ownership, answers stay private', async t => {
   const { c, scope, store, turns, submit, follow, done } = fixture(t);
   await submit('parent');

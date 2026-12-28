@@ -773,7 +773,8 @@ button, input, select, textarea {
   background: rgba(255, 255, 255, 0.06);
   color: var(--ink);
 }
-.task-picker-opt.active {
+.task-picker-opt.active,
+.task-picker-opt[aria-checked="true"] {
   background: var(--g-blue-soft);
   color: var(--ink);
   font-weight: 600;
@@ -1902,6 +1903,46 @@ button, input, select, textarea {
   overflow-wrap: anywhere;
 }
 
+.dispatch-defaults {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--ink-2);
+}
+.executor-picker {
+  position: relative;
+  margin-right: auto;
+}
+.executor-picker .task-picker-menu {
+  top: auto;
+  bottom: calc(100% + 16px);
+  right: auto;
+  width: 136px;
+  transform-origin: bottom left;
+  animation-name: popUp;
+}
+.executor-picker .task-picker-opt {
+  flex-shrink: 0;
+  justify-content: space-between;
+}
+.executor-picker .task-picker-opt[aria-checked="true"]::after {
+  content: '';
+  width: 9px;
+  height: 5px;
+  border: solid var(--g-blue-ink);
+  border-width: 0 0 1.8px 1.8px;
+  transform: translateY(-1px) rotate(-45deg);
+}
+.executor-picker button:focus-visible {
+  outline: 1px solid var(--g-blue-ink);
+  outline-offset: -1px;
+}
+@container app (max-width: 360px) {
+  .dispatch-defaults .btn.sm { padding-inline: 4px; }
+}
+
 .composer-input-row {
   display: flex;
   align-items: flex-end;
@@ -2726,5 +2767,6 @@ dialog.modal::backdrop {
 
 @media (prefers-reduced-motion: reduce) {
   .spectrum-bar.is-running, .progress-fill.running, .progress-stage-dot.is-pulse, .dot.pulse, .effort-readout.pop, .compact-ring svg, .ctx-inline.is-compacting .ctx-bar-fill { animation: none; }
-  .exec-thumb, .effort-fill, .effort-thumb, .composer-popover { transition: none; animation: none; }
+  .exec-thumb, .effort-fill, .effort-thumb, .composer-popover,
+  .executor-picker .task-picker-menu, .executor-picker .chev { transition: none; animation: none; }
 }
