@@ -4,13 +4,16 @@ import path from 'node:path';
 const active = new Set<string>();
 const scanned = new Set<string>();
 const marker = '.agent-supervisor-owner';
+const graceMs = 15 * 60_000;
+type ScratchPrefix = 'agent-supervisor-diff-' | 'upload-';
 
 // A normal close removes its own directory immediately. After a crash only
 // recover private scratch directories with our marker and a confirmed dead owner.
-export function createScratch(parent: string, prefix: 'agent-supervisor-diff-' | 'upload-'): string {
+export function recoverScratch(parent: string, prefix: ScratchPrefix): void {
   const key = path.join(parent, prefix);
   if (!scanned.has(key)) {
     scanned.add(key);
+    let retry = false;
     try {
       for (const name of fs.readdirSync(parent)) {
         if (!name.startsWith(prefix)) continue;
@@ -22,16 +25,29 @@ export function createScratch(parent: string, prefix: 'agent-supervisor-diff-' |
           if (!st.isDirectory() || (process.getuid && st.uid !== process.getuid())) continue;
           const file = path.join(dir, marker);
           const mark = fs.lstatSync(file);
-          if (!mark.isFile() || mark.size > 128 || Date.now() - mark.mtimeMs < 15 * 60_000) continue;
+          if (!mark.isFile() || mark.size > 128 || active.has(dir)) continue;
           if (fs.readFileSync(file, 'utf8') !== name) continue;
           try { process.kill(Number(match[1]), 0); }
           catch (err) {
-            if ((err as NodeJS.ErrnoException).code === 'ESRCH') fs.rmSync(dir, { recursive: true, force: true });
+            if ((err as NodeJS.ErrnoException).code !== 'ESRCH') continue;
+            if (Date.now() - mark.mtimeMs < graceMs) retry = true;
+            else fs.rmSync(dir, { recursive: true, force: true });
           }
         } catch { /* Gone or unverifiable. */ }
       }
     } catch { /* Scratch allocation itself reports any inaccessible parent. */ }
+    // A restart can happen before an orphan reaches the grace period. Check
+    // its identity again even if there is no further upload in this process.
+    setTimeout(() => {
+      scanned.delete(key);
+      if (retry) recoverScratch(parent, prefix);
+    }, 60_000).unref();
   }
+}
+
+export function createScratch(parent: string, prefix: ScratchPrefix): string {
+  recoverScratch(parent, prefix);
+  const key = path.join(parent, prefix);
   const dir = fs.mkdtempSync(key + process.pid + '-');
   active.add(dir);
   try {

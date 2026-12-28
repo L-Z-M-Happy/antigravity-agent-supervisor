@@ -61,6 +61,8 @@ test('MCP snapshots stay local, including when a different conversation was rece
     return res.structuredContent;
   };
   db = new DatabaseSync(join(data, 'supervisor.sqlite'));
+  // The server may still be committing cleanup when the fixture reuses an ID.
+  db.exec('PRAGMA busy_timeout=3000');
   const insert = db.prepare(`INSERT INTO dispatches
     (dispatch_id,conversation_id,status,executor,prompt,title,source_cwd,workdir,created_ms,updated_ms)
     VALUES (?,?,'completed',?,?,?,?,?,?,?)`);

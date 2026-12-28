@@ -74,7 +74,7 @@ for (const hung of [true, false]) {
     });
 }
 
-test('a surviving notifier takes back registration and receives a new UDP wakeup after reload', {
+test('a surviving notifier takes back registration and delivers only the latest batch after a UDP wakeup', {
   timeout:18000, skip:process.platform==='win32',
 },async t=>{
   const dir=mkdtempSync(join(temp,'failover-'));
@@ -82,7 +82,7 @@ test('a surviving notifier takes back registration and receives a new UDP wakeup
   mkdirSync(bin,{recursive:true});
   const sent=join(dir,'delivered');
   writeFileSync(join(bin,'agentapi'),'#!'+process.execPath+'\n'+`
-    require('node:fs').appendFileSync(process.env.SENT, 'sent\\n');
+    require('node:fs').appendFileSync(process.env.SENT, process.argv[4]+'\\n');
     console.log(JSON.stringify({response:{sendMessage:{recipientId:'test-chat'}}}));
   `,{mode:0o700});
   const store=new SupervisorStore(dir);
@@ -107,12 +107,17 @@ test('a surviving notifier takes back registration and receives a new UDP wakeup
   await b.done;
   const listener=store.getActiveNotifierListener();
   assert.equal(listener?.pid,a.pid);
-  store.enqueueNotification({id:'test',conversationId:'test-chat',dispatchId:'demo',kind:'completed',message:'fixture'});
+  const group={batchId:'review',conversationId:'test-chat',instances:['first','second']};
+  store.withWriteLock(()=>{
+    store.enqueueBatchNotification({...group,revision:1,kind:'failed',message:'stale'});
+    store.withdrawBatchNotification(group.batchId,1);
+    store.enqueueBatchNotification({...group,revision:2,kind:'completed',message:'fresh'});
+  });
   const udp=(await import('node:dgram')).createSocket('udp4');
   udp.send('wake',listener.port,'127.0.0.1',()=>udp.close());
   for(let i=0;i<250 && store.listPendingNotifications().length;i++)await delay(20);
   assert.deepEqual(store.listPendingNotifications(),[]);
-  assert.equal(readFileSync(sent,'utf8'),'sent\n');
+  assert.equal(readFileSync(sent,'utf8'),'fresh\n');
 });
 
 test('an in-flight retry stays leased across notifier handoff and only the latest sender can acknowledge it', t => {

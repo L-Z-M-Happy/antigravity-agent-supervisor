@@ -111,6 +111,94 @@ test('lost OpenCode HTTP acknowledgement keeps the shared write lock until a con
   assert.equal(b.processes.list().length,0);
 });
 
+for (const pendingPost of [false, true]) {
+  test('OpenCode refresh waits for the exiting process group with ' + (pendingPost ? 'a lost POST receipt' : 'a confirmed POST'), {
+    skip: process.platform !== 'linux', timeout:15000,
+  }, async t => {
+    const { c, b, store, cwd, submit, scope } = fixture(t,'opencode',String.raw`
+      import http from 'node:http';
+      import fs from 'node:fs';
+      import { spawn } from 'node:child_process';
+      const first = !fs.existsSync('../exit');
+      const sid = first ? 'original' : 'replacement';
+      let connected;
+      const stream = new Promise(resolve => { connected = resolve; });
+      const server = http.createServer((req, res) => {
+        const data = value => res.end(JSON.stringify({ data:value }));
+        if (req.url === '/api/event') {
+          connected(res);
+          res.writeHead(200, {'Content-Type':'text/event-stream'});
+          return res.write(': connected\n\n');
+        }
+        if (req.url.startsWith('/api/model?')) return data([{}]);
+        if (req.url === '/api/session') return data({id:sid});
+        if (req.url.endsWith('/prompt')) {
+          req.resume();
+          if (first && ${pendingPost}) {
+            // A completion can arrive while the server still owes a POST receipt.
+            stream.then(s => s.write('data: '+JSON.stringify({type:'session.execution.succeeded',data:{sessionID:sid}})+'\n\n'));
+          } else data({id:'msg-' + sid,sessionID:sid});
+          if (first) {
+            // An inherited pipe keeps close pending after the wrapper exits.
+            const child = spawn(process.execPath,['-e',[
+              "const fs = require('node:fs');",
+              "process.on('SIGTERM', () => {});",
+              "setInterval(() => { if (fs.existsSync('../release')) {",
+              "  fs.writeFileSync('late.txt','final write'); process.exit(0);",
+              "} }, 10);",
+              "setTimeout(() => process.exit(1), 6000); process.send('ready');"
+            ].join('\n')],{stdio:['ignore','inherit','inherit','ipc']});
+            child.once('message', () => setInterval(() => {
+              if (fs.existsSync('../exit')) process.exit(1);
+            }, 10));
+          }
+          return;
+        }
+        return data([]);
+      });
+      server.listen(0,'127.0.0.1',()=>console.log('listening on http://127.0.0.1:'+server.address().port+'\npassword fixture'));
+      setTimeout(()=>process.exit(1),12000);
+    `);
+    c.codex.inspect = b.inspect;
+    await submit('old');
+    await until(() => pendingPost ? b.sessionListeners.size > 0 : store.getDispatch('old')?.nativeTurnId === 'msg-original',
+      'old turn not ready');
+    const old = b.serverProc;
+    const exited = new Promise(resolve => old.once('exit',resolve));
+    const order = [];
+    old.once('close', () => order.push('closed'));
+    const spawn = b.processes.spawn;
+    b.processes.spawn = (...args) => {
+      if (args[3] === 'serve') order.push('spawn');
+      return spawn(...args);
+    };
+    writeFileSync(join(cwd,'..','exit'),'');
+    await exited;
+    assert.deepEqual(order, []);
+    const inspect = b.inspect;
+    delete b.inspect;
+    const refresh = c.buildSnapshot({...scope, inspectExecutor:'opencode', refreshCapabilities:true});
+    b.inspect = inspect;
+    await assert.rejects(submit('blocked'), /冲突|正在执行写任务/);
+    assert.equal(store.getDispatchStatus('old'), 'running');
+    writeFileSync(join(cwd,'..','release'),'');
+    await refresh;
+    assert.deepEqual(order, ['closed','spawn']);
+    await until(() => store.getDispatchStatus('old') === 'failed', 'old turn remained active');
+    assert.deepEqual(store.getDispatch('old').diffs.map(d => d.path), ['late.txt']);
+    assert.equal(b.sessionListeners.size, 0);
+    assert.equal(c.liveTasks.size, 0);
+    assert.ok(b.isServerAlive());
+    assert.notEqual(b.serverProc, old);
+    await submit('new');
+    await until(() => store.getDispatch('new')?.nativeTurnId === 'msg-replacement', 'new turn failed to start');
+    b.handleSseBlock('data: '+JSON.stringify({type:'session.execution.succeeded',data:{sessionID:'replacement'}}));
+    await until(() => store.getDispatchStatus('new') === 'completed', 'new turn remained active');
+    await until(() => !b.getResourceState().busy, 'new server still busy');
+    assert.equal(await b.releaseIdle(), true);
+  });
+}
+
 test('a Codex terminal reply precedes actual shutdown and final scan, without exposing a write gap', {
   skip: process.platform === 'win32', timeout:15000,
 }, async t => {

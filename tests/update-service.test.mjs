@@ -321,12 +321,15 @@ test('v1.2.0 failed checks recover instantly via independent stable metadata whe
   }]));
   store.setKV('updates.stable',legacy);
   store.setKV('updates.apiResume',Date.now()+900000);
+  // GitHub's stable /latest redirect never points at a local release candidate.
+  const stable = current.includes('-') ? '1.2.5' : current;
   const requests=mockGitHub(t,url=>url.hostname==='github.com'
-    ? response({},302,{location:releases+'tag/v'+current}):metadata(url));
+    ? response({},302,{location:releases+'tag/v'+stable}):metadata(url));
   service.start();
   const first=await idle();
   assert.equal(requests.length,3);
   assert.ok(first.items.every(i=>i.latest&&!i.error&&!i.retryAtMs&&!i.stale));
+  assert.equal(first.items.find(i=>i.component==='supervisor').latest, stable);
   assert.ok(first.githubRetryAtMs>Date.now());
   assert.equal(first.retryAtMs,undefined);
   await service.handle({action:'check'});

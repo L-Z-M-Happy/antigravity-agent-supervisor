@@ -70,7 +70,7 @@ panelTest('branding, executor tools and composer controls fit narrow and wide pa
       const label = $('.brand-title-text');
       check(label.textContent === 'Agent监管器' && label.scrollWidth <= label.clientWidth + 1, context + ' title');
       fit(['#brand-logo','.brand-title-text','#btn-exec-codex','#btn-exec-opencode',
-        '#btn-quota','#btn-resources','#btn-updates','#btn-sessions','#btn-refresh'], context);
+        '#btn-quota','#btn-settings','#btn-sessions','#btn-refresh'], context);
       fit(['#composer-input','#composer-attach','#composer-stop','#composer-send','#btn-pick-model',
         '#effort-slider-wrap','#btn-exec-extra','#btn-composer-mode',
         executor === 'codex' ? '#btn-codex-perm' : '#btn-steer-delivery'], context);

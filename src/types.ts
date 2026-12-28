@@ -1,3 +1,5 @@
+import type { AutomationPolicy, BatchView, ResolvedAutomation } from './automation-types.js';
+
 export type Executor = 'codex' | 'opencode';
 export type DefaultExecutor = 'ask' | Executor;
 export type TaskMode = 'write' | 'read-only';
@@ -264,6 +266,8 @@ export interface ExecutorStatus {
   defaultSpeed?: string | null;
   defaultSandbox?: string | null;
   defaultApproval?: string | null;
+  /** Only a successful config/read is authoritative. Missing fields remain unknown. */
+  codexConfigVerified?: boolean;
   defaultAgent?: string | null;
 }
 
@@ -300,6 +304,8 @@ export interface GlobalDefaults {
 }
 
 export interface DispatchRecord {
+  automation?: ResolvedAutomation;
+  batchId?: string;
   /** A durable native revert is staged or still awaiting verification. */
   revertPending?: boolean;
   /** Per-creation identity, independent of the caller-chosen dispatch ID. */
@@ -313,12 +319,16 @@ export interface DispatchRecord {
   prompt: string;
   attachmentNames?: string[];
   needsWorkspaceConfirmation?: boolean;
+  /** Executor explicitly named for a dispatch awaiting directory authorization. */
+  requestedExecutor?: Executor;
   diffWarning?: string;
   requestHash?: string;
   title: string;
   sourceCwd: string;
   workdir: string;
   workspaceKind: WorkspaceKind;
+  /** Bound at creation. Never derive a missing binding from a path during resume. */
+  worktreeIdentity?: string;
   workspaceModeRequested: WorkspaceMode | '';
   baseCommit: string;
   model: string;
@@ -355,6 +365,8 @@ export interface DispatchRecord {
 }
 
 export interface SupervisorSnapshot {
+  automationPolicy: AutomationPolicy;
+  batches: BatchView[];
   changed: boolean;
   fingerprint: string;
   serverTimeMs: number;
@@ -393,6 +405,8 @@ export interface DispatchConversation {
   sessions: Array<{
     dispatchId: string;
     executor: Executor | '';
+    requestedExecutor?: Executor;
+    needsWorkspaceConfirmation?: boolean;
     title: string;
     cwd: string;
     status: TaskStatus;

@@ -12,9 +12,10 @@ import { InspectionCache } from './inspection-cache.js';
 import { RESOURCE_MODES, type ResourceMode } from './types.js';
 import { countPatchStats, resolveExecutableAsync } from './workspace.js';
 import { appendFileReferences, type StoredAttachment } from './attachments.js';
+import type { PermissionProfile } from './automation-types.js';
 import {
   extractPlanFromToolInput,
-  extractPlanUpdateFromText,
+  createPlanTracker,
 } from './plan-utils.js';
 import type {
   ContextUsage,
@@ -77,6 +78,8 @@ export interface OpenCodeTurnOptions {
   model?: string; // format: providerID/modelID
   variant?: string;
   agent?: string;
+  permissionProfile?: PermissionProfile;
+  assertBeforePrompt?: () => void;
   resumeSessionId?: string;
   slashCommand?: { name: string; text: string };
 }
@@ -96,6 +99,7 @@ type NativeRule = { action: string; resource: string; effect: 'allow' | 'deny' |
 type NativeRevert = { messageID: string; snapshot?: string; files?: RevertFile[] };
 type NativeSession = {
   id?: string;
+  agent?: string;
   time?: { idle?: number; busy?: number };
   timeIdle?: number;
   timeBusy?: number;
@@ -149,11 +153,43 @@ function readOnlyPermissions(agentRules: NativeRule[]): NativeRule[] {
   return rules;
 }
 
-function verifyReadOnly(session: NativeSession, rules: NativeRule[]): void {
+// Only expose the agent's own read tools. Write-capable automated sessions
+// can request one operation at a time. Cross-directory access, web tools,
+// plugins and subagent calls never inherit the agent's wildcard allow.
+function automationPermissions(agentRules: NativeRule[], readOnly: boolean): NativeRule[] {
+  if (!agentRules.length || agentRules.some(r => !r || typeof r.action !== 'string' ||
+      !r.action || (r.action !== '*' && /[?*]/.test(r.action)) || typeof r.resource !== 'string' ||
+      !['allow', 'ask', 'deny'].includes(r.effect))) {
+    throw new Error('无法核实 OpenCode Agent 权限规则，已阻止自动调度。');
+  }
+  const rules = readOnlyPermissions(agentRules);
+  if (!readOnly) {
+    for (const action of ['edit','write','apply_patch','shell','bash']) {
+      for (const rule of agentRules) {
+        if (rule.action === action || rule.action === '*') {
+          rules.push({action, resource:rule.resource, effect:rule.effect === 'deny' ? 'deny' : 'ask'});
+        }
+      }
+    }
+  }
+  return rules;
+}
+
+function verifyPermissions(session: NativeSession, rules: NativeRule[], readOnly: boolean): void {
   const actual = session.permissions;
-  if (!actual || actual.length !== rules.length || rules.some((rule, i) =>
+  if (!Array.isArray(actual) || actual.length !== rules.length || rules.some((rule, i) =>
     actual[i]?.action !== rule.action || actual[i]?.resource !== rule.resource || actual[i]?.effect !== rule.effect)) {
-    throw new Error('OpenCode 未确认完整的只读规则，已阻止发送。请更新 OpenCode 并新建只读会话。');
+    throw new Error(readOnly ? 'OpenCode 未确认完整的只读规则，已阻止发送。请更新 OpenCode 并新建只读会话。'
+      : 'OpenCode 未确认自动任务的按需审批规则，已阻止发送。请新建会话。');
+  }
+}
+
+function verifyAutomatedSession(session: NativeSession, opts: OpenCodeTurnOptions): void {
+  verifyLocation(session, opts.workdir);
+  const model = session.model;
+  if (!opts.model || !model || opts.model !== model.providerID + '/' + model.id ||
+      (model.variant || 'default') !== (opts.variant || 'default') || !opts.agent || session.agent !== opts.agent) {
+    throw new Error('OpenCode 未确认自动任务的模型、思考档位或 Agent，已阻止发送。');
   }
 }
 
@@ -793,6 +829,7 @@ export class OpenCodeBridge {
 
   private async startServer(): Promise<void> {
     if (this.stopping) await this.stopping;
+    if (this.shutdownJob || this.processes.closing) throw new Error('OpenCode 桥接服务正在关闭。');
     const cli = await this.detectCliAsync();
     if (this.shutdownJob || this.processes.closing) throw new Error('OpenCode 桥接服务正在关闭。');
     if (!cli.path) throw new Error('未检测到本机 OpenCode CLI，请先安装 opencode。');
@@ -813,14 +850,27 @@ export class OpenCodeBridge {
         clearTimeout(timer);
         reject(new Error(message));
       };
+      const retire = (error: string) => {
+        fail(error);
+        if (this.serverProc !== proc) return;
+        // exit makes isServerAlive() false before inherited pipes close. Fence
+        // restarts immediately, but keep writers until the entire group exits.
+        this.disconnect();
+        const stopping = this.processes.stop(proc, 0, 500).then(() => {
+          if (this.stopping === stopping) this.stopping = null;
+          if (!this.processes.closing) this.endSessions('session.execution.failed', error);
+        });
+        this.stopping = stopping;
+      };
       const timer = setTimeout(() => {
-        if (settled) return;
-        fail('启动本机 OpenCode v2 服务超时');
-        if (this.serverProc === proc) this.disconnect();
-        void this.processes.stop(proc).catch(() => {});
+        if (!settled) retire('启动本机 OpenCode v2 服务超时');
       }, 15_000);
-
-      proc.once('error', (err) => fail('启动 OpenCode 服务失败：' + err.message));
+      proc.once('error', err => {
+        if (!settled) retire('启动 OpenCode 服务失败：' + err.message);
+      });
+      const onExit = (code: number | null) => retire('OpenCode 后台服务退出 (exit ' + (code ?? 'unknown') + ')');
+      proc.once('exit', onExit);
+      proc.once('close', onExit); // Startup failures can close without exit.
       const onStdout = (chunk: Buffer) => {
         if (settled || this.serverProc !== proc || this.processes.closing) return;
         buf = (buf + chunk.toString('utf8')).slice(-16_384);
@@ -839,19 +889,6 @@ export class OpenCodeBridge {
         resolve();
       };
       proc.stdout.on('data', onStdout);
-      proc.once('close', (code) => {
-        const error = 'OpenCode 后台服务退出 (exit ' + (code ?? 'unknown') + ')';
-        fail(error);
-        if (this.serverProc !== proc) return;
-        this.disconnect();
-        // The server wrapper may close while its workers are still exiting.
-        // Keep old sessions attached until their whole process group is gone.
-        const stopping = this.processes.stop(proc, 0, 500).then(() => {
-          if (!this.processes.closing) this.endSessions('session.execution.failed', error);
-          if (this.stopping === stopping) this.stopping = null;
-        });
-        this.stopping = stopping;
-      });
     });
   }
 
@@ -1982,7 +2019,9 @@ export class OpenCodeBridge {
     let textBuf = '';
     // Each text segment belongs to an assistant message + ordinal. The ended
     // event replaces its deltas, including when the SSE connection dropped.
-    const textMessages = new Map<string, Map<number, { text: string; complete: boolean }>>();
+    type TextPart = { text: string; complete: boolean };
+    const textMessages = new Map<string, Map<number, TextPart>>();
+    let lastTextPart: TextPart | undefined;
     let legacyOrdinal = 0;
     let reasoningBuf = '';
     let reasoningId = `oc-r-${Date.now()}`;
@@ -2026,9 +2065,7 @@ export class OpenCodeBridge {
     let usageInFlight = false;
     let latestTokens: TokenUsage;
     let commandQuietPolls = 0;
-    let hasNativePlan = false;
-    let lastPlanSig = '';
-    let currentPlanSteps: PlanStep[] = [];
+    const plans = createPlanTracker(callbacks.onPlanUpdate);
 
     const reportUnconfirmed = (since: number) => {
       if (finished || this.processes.closing) return;
@@ -2040,28 +2077,18 @@ export class OpenCodeBridge {
       });
     };
 
-    const emitPlan = (steps: PlanStep[], isNative: boolean, explanation?: string) => {
-      if (!steps.length) return;
-      if (!isNative && hasNativePlan) return;
-      if (isNative) hasNativePlan = true;
-      const sig = JSON.stringify({ steps, explanation: explanation || '' });
-      if (sig === lastPlanSig) return;
-      lastPlanSig = sig;
-      currentPlanSteps = steps;
-      callbacks.onPlanUpdate?.(steps, explanation);
-    };
-
-    const refreshText = () => {
-      const next = Array.from(textMessages.values(), (parts) =>
-        [...parts.entries()].sort(([a], [b]) => a - b).map(([, part]) => part.text).join('\n'),
-      ).filter(Boolean).join('\n\n');
+    const refreshText = (append?: string) => {
+      // Reassemble on a new segment, out-of-order edit or authoritative
+      // replacement. Most deltas only extend the nonempty final segment.
+      const next = append !== undefined ? textBuf + append : Array.from(textMessages.values(), (parts) => {
+        const ordered = [...parts.entries()].sort(([a], [b]) => a - b);
+        lastTextPart = ordered.at(-1)?.[1];
+        return ordered.map(([, part]) => part.text).join('\n');
+      }).filter(Boolean).join('\n\n');
       if (next === textBuf) return;
       textBuf = next;
       callbacks.onTextDelta(textBuf);
-      if (!hasNativePlan && textBuf) {
-        const steps = extractPlanUpdateFromText(textBuf, currentPlanSteps);
-        if (steps && steps.length >= 2) emitPlan(steps, false);
-      }
+      plans.text(textBuf);
     };
 
     const detach = () => {
@@ -2104,7 +2131,7 @@ export class OpenCodeBridge {
         details: data,
         options: [
           { label: '允许本次 (once)', value: 'once', description: '仅批准本次操作' },
-          { label: '始终允许 (always)', value: 'always', description: '后续同类操作自动批准' },
+          ...(opts.permissionProfile ? [] : [{ label: '始终允许 (always)', value: 'always', description: '后续同类操作自动批准' }]),
           { label: '拒绝 (reject)', value: 'reject', description: '拒绝该权限请求' },
         ],
         allowFreeText: false,
@@ -2293,6 +2320,9 @@ export class OpenCodeBridge {
     const finish = async (status: 'completed' | 'aborted' | 'failed', errMsg = '', fromEvent = false) => {
       if (submitting && !this.processes.closing) await submitting.catch(() => {});
       if (finished) return;
+      // Disconnect can reject a POST while a terminal event is waiting for its
+      // receipt. The retiring daemon's endSessions owns completion in that gap.
+      if (listener && this.stopping) return;
       if (fromEvent && !this.processes.closing && (followUp || unconfirmedSince) && this.isServerAlive()) {
         // SSE can replay a prior completion even after another prompt was
         // accepted. An actual daemon exit still unwinds through endSessions.
@@ -2351,6 +2381,8 @@ export class OpenCodeBridge {
         // consumer throwing must not strand the daemon's work reservation.
         errMsg ||= 'OpenCode 轮次已结束，未能完成结果补充。';
       }
+      plans.flush();
+      lastTextPart = undefined;
       textMessages.clear();
       toolNames.clear();
       toolMap.clear();
@@ -2376,14 +2408,21 @@ export class OpenCodeBridge {
       if (type.startsWith('permission.') || type.startsWith('form.')) questionRevision++;
       if (type === 'session.text.delta' || type === 'session.text.ended') {
         const ordinal = typeof data.ordinal === 'number' ? data.ordinal : legacyOrdinal;
-        const parts = textMessages.get(assistantId) || new Map<number, { text: string; complete: boolean }>();
+        const parts = textMessages.get(assistantId) || new Map<number, TextPart>();
         const prev = parts.get(ordinal);
         const completed = type === 'session.text.ended';
         if (!completed && prev?.complete) return;
-        const text = completed ? String(data.text ?? prev?.text ?? '') : (prev?.text || '') + String(data.delta ?? data.text ?? '');
-        parts.set(ordinal, { text, complete: completed });
-        textMessages.set(assistantId, parts);
-        refreshText();
+        if (!completed && prev?.text && prev === lastTextPart) {
+          const delta = String(data.delta ?? data.text ?? '');
+          prev.text += delta;
+          refreshText(delta);
+        } else {
+          const text = completed ? String(data.text ?? prev?.text ?? '') : (prev?.text || '') + String(data.delta ?? data.text ?? '');
+          parts.set(ordinal, { text, complete: completed });
+          textMessages.set(assistantId, parts);
+          refreshText();
+          if (completed) plans.flush();
+        }
       } else if (type === 'session.reasoning.started') {
         reasoningId = `oc-r-${Date.now().toString(36)}`;
         reasoningBuf = '';
@@ -2467,7 +2506,7 @@ export class OpenCodeBridge {
         }
         callbacks.onEvent(ev);
         const extractedPlan = extractPlanFromToolInput(rawName || name, input);
-        if (extractedPlan) emitPlan(extractedPlan.steps, extractedPlan.isNative);
+        if (extractedPlan) plans.plan(extractedPlan.steps, extractedPlan.isNative);
       } else if (type === 'session.tool.progress') {
         const callId = String(data.callID || data.callId || data.id || '');
         const existing = toolMap.get(callId);
@@ -2504,7 +2543,7 @@ export class OpenCodeBridge {
         toolMap.delete(callId);
         if (data.input !== undefined) {
           const extractedPlan = extractPlanFromToolInput(rawToolName, data.input);
-          if (extractedPlan) emitPlan(extractedPlan.steps, extractedPlan.isNative);
+          if (extractedPlan) plans.plan(extractedPlan.steps, extractedPlan.isNative);
         }
         // Refresh native diffs right after a file-editing tool succeeds
         const toolName = String(rawToolName || existing.title || '').toLowerCase();
@@ -2728,7 +2767,11 @@ export class OpenCodeBridge {
         if (finished) return;
         const readOnly = opts.mode === 'read-only';
         const agent = opts.agent?.trim() || (readOnly ? 'plan' : '');
-        if (readOnly && !['plan', 'explore'].includes(agent)) {
+        if (opts.permissionProfile && (opts.permissionProfile !== (readOnly ? 'read-only' : 'workspace-safe') ||
+            !opts.agent || !opts.model || opts.model.includes('#') || opts.slashCommand)) {
+          throw new Error('OpenCode 自动调度需要明确模型、Agent 及受支持的权限，不支持执行斜杠命令。');
+        }
+        if (readOnly && !opts.permissionProfile && !['plan', 'explore'].includes(agent)) {
           throw new Error('OpenCode 只读任务仅允许 plan 或 explore。');
         }
         if (!fs.existsSync(opts.workdir)) throw new Error('OpenCode 派单目录不存在，请检查原工作区。');
@@ -2746,14 +2789,18 @@ export class OpenCodeBridge {
         }
 
         let permissions: NativeRule[] | undefined;
-        if (readOnly) {
-          const agents = await this.apiRequest<{ data?: Array<{ id: string; permissions?: NativeRule[] }> }>(
+        if (readOnly || opts.permissionProfile) {
+          const agents = await this.apiRequest<{ data?: Array<{ id: string; mode?: string; hidden?: boolean; permissions?: NativeRule[] }> }>(
             'GET', `/api/agent?${q}`,
           );
-          const agentRules = agents?.data?.find((a) => a.id === agent)?.permissions;
-          if (!agentRules?.length) throw new Error('无法确认 OpenCode 只读 Agent 的权限，已取消派单。');
-          permissions = readOnlyPermissions(agentRules);
-          if (previous) verifyReadOnly(previous, permissions);
+          const active = agents?.data?.find((a) => a.id === agent);
+          if (opts.permissionProfile && (active?.hidden || !['primary','all'].includes(active?.mode || '') ||
+              (!readOnly && agent === 'plan'))) {
+            throw new Error('当前 OpenCode 目录不支持该主 Agent 或权限组合，已阻止发送。');
+          }
+          if (!active?.permissions?.length) throw new Error('无法确认 OpenCode Agent 的权限，已取消派单。');
+          permissions = opts.permissionProfile ? automationPermissions(active.permissions, readOnly) : readOnlyPermissions(active.permissions);
+          if (previous) verifyPermissions(previous, permissions, readOnly);
         }
 
         // Resolve from the actual destination, never another project's cached model.
@@ -2778,7 +2825,8 @@ export class OpenCodeBridge {
           sessionId = String(created?.data?.id || '');
           if (!sessionId) throw new Error('OpenCode 未返回会话 ID');
           if (finished) return;
-          if (permissions) verifyReadOnly(created.data, permissions);
+          if (permissions) verifyPermissions(created.data, permissions, readOnly);
+          if (opts.permissionProfile) verifyAutomatedSession(created.data, opts);
           if (created.data.location) verifyLocation(created.data, opts.workdir);
         } else {
           if (modelRef && (previous.model?.providerID !== modelRef.providerID ||
@@ -2787,9 +2835,15 @@ export class OpenCodeBridge {
           }
           if (finished) return;
           if (agent) await this.apiRequest('POST', `${root}/agent`, { agent });
+          if (opts.permissionProfile && permissions) {
+            const confirmed = await this.readSession(sessionId);
+            verifyPermissions(confirmed, permissions, readOnly);
+            verifyAutomatedSession(confirmed, opts);
+          }
         }
 
         if (finished) return;
+        opts.assertBeforePrompt?.();
         // Register before submission: fast commands may emit events before HTTP returns.
         listener = { dispatchId: opts.dispatchId, sessionId, onEvent: handleEvent };
         let set = this.sessionListeners.get(sessionId);
@@ -2940,8 +2994,9 @@ export class OpenCodeBridge {
         try {
           const base = `/api/session/${encodeURIComponent(sessionId)}`;
           if (permId) {
-            await this.apiRequest('POST', `${base}/permission/${encodeURIComponent(permId)}/reply`,
-              { decision: normalizePermissionDecision(extractSingleDecision(answers)) });
+            const decision = normalizePermissionDecision(extractSingleDecision(answers));
+            if (decision === 'always' && opts.permissionProfile) throw new Error('自动任务仅支持批准本次操作。');
+            await this.apiRequest('POST', `${base}/permission/${encodeURIComponent(permId)}/reply`, { decision });
           } else if (form) {
             await this.apiRequest('POST', `${base}/form/${encodeURIComponent(form.formId)}/reply`,
               { answer: formAnswer(form.fields, answers) });

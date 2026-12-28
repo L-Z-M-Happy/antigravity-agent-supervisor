@@ -27,7 +27,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
 const APP_URI = 'ui://agent-supervisor/app.html';
 
-const PANE_META: Record<string, unknown> = {
+// Each tool with an entrypoint becomes a separate menu item, even for
+// identical resources. Both menus launch open_supervisor with empty input.
+const PANE_META = {
   ui: { resourceUri: APP_URI },
   [RESOURCE_URI_META_KEY]: APP_URI,
   'com.google.antigravity/ui': {
@@ -105,6 +107,7 @@ const server = new McpServer(
     instructions:
       'Agent监管器 (Agent Supervisor) dispatches and supervises local Codex and OpenCode tasks with live progress, ' +
       'unified Diff code review, model/thinking selection, context length monitoring & compaction, and quota tracking. ' +
+      'Use list_models to check user-approved automation settings, open_supervisor with batch for multi-model work in the panel, get_batch_status for scoped results. Never bypass rejected scopes. ' +
       'Use open_supervisor to open the side pane or launch a new scoped task, continue_task to follow up in the same ' +
       'session, steer_task for mid-turn guidance, ask users to approve in the panel, cancel_task to ' +
       'stop a run, get_task_status and get_task_diff to inspect progress and diffs, set_executor to switch between ' +
@@ -223,6 +226,110 @@ server.registerResource(
   }),
 );
 
+// Automation never accepts native sandbox flags or an unvalidated settings object.
+const autoFields = {
+  model: z.string().min(1).max(256).optional().describe('精确模型 ID，OpenCode 含供应商前缀。'),
+  effort: z.string().min(1).max(64).optional().describe('max 表示该模型已知的最高档位，也可用明确支持的档位。'),
+  agent: z.string().min(1).max(128).optional().describe('OpenCode 主 Agent ID，例如 build 或 plan。Codex 仅使用 role。'),
+  role: z.enum(['develop','plan','review','research','test']).optional().describe('计划、审查、研究角色强制只读。'),
+  permission_profile: z.enum(['read-only','workspace-safe','workspace-auto']).optional().describe('受面板授权上限约束，工作区免审批仅支持明确授权的 Codex。'),
+  workspace_mode: z.enum(['auto','worktree','in-place']).optional(),
+};
+const batchIdSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/);
+const memberSchema = z.object({
+  ...autoFields,
+  id: batchIdSchema,
+  executor: z.enum(['codex','opencode']),
+  prompt: z.string().trim().min(1).max(32768),
+  mode: z.enum(['read-only','write']).optional(),
+  depends_on: z.array(batchIdSchema).max(15).optional().describe('同组直接依赖项 ID，成功后继续，前置回复摘录将发送给本项模型。'),
+}).strict();
+const batchScopeFields = { conversation_id:z.string().min(1), cwd:z.string().min(1) };
+const batchSchema = z.object({
+  batch_id:batchIdSchema.describe('新任务组唯一 ID，重试同一请求保持不变。'),
+  title:z.string().trim().min(1).max(256),
+  tasks:z.array(memberSchema).min(1).max(16),
+  notify_parent:z.boolean().optional(),
+}).strict();
+function batchScope(args:{conversation_id?:string;cwd?:string}) {
+  return coordinator.automation.scope(requireScope(args,true));
+}
+function memberInput(task:z.infer<typeof memberSchema>) {
+  const {id,executor,prompt,mode,depends_on,permission_profile,workspace_mode,...options}=task;
+  return {id,executor,prompt,mode,dependsOn:depends_on ?? [],
+    options:{...options,permission:permission_profile,workspace:workspace_mode}};
+}
+async function submitGroup(args:{conversation_id?:string;cwd?:string},request:import('./dispatch-automation.js').BatchRequest) {
+  const scope=batchScope(args);
+  const batch=await coordinator.automation.submit(scope,request);
+  const info=batch.status==='awaiting' ? '等待用户在面板核对整组任务，未启动。' :
+    '以每项状态为准，工作区外仍须本人授权目录。完成后请核实结果，列出分歧和待验证事项。';
+  const snap=await coordinator.buildSnapshot({...scope,inspectExecutor:batch.tasks[0]?.config.executor});
+  return okResult(`任务组 ${batch.batchId}（${batch.status}）${info}\n`+
+    batch.tasks.map(t=>[t.id,t.dispatchId,t.config.executor,t.config.model,t.config.effort||'默认',t.config.permission,t.status].join(' · ')).join('\n'),
+    {...snap,batch});
+}
+
+function submitBatch(scope:{conversation_id?:string;cwd?:string}, batch:z.infer<typeof batchSchema>) {
+  return submitGroup(scope,{batchId:batch.batch_id,title:batch.title,
+    notifyParent:batch.notify_parent!==false,tasks:batch.tasks.map(memberInput)});
+}
+
+addTool('dispatch_batch',{
+  title:'自动调度任务组',
+  description:'按用户授权提交 1–16 个独立模型任务。需要同时打开面板时使用 open_supervisor 的 batch 参数。已提交的任务组仅用 open_supervisor 传原对话和目录查看，不重复派单。',
+  schema:{ ...batchScopeFields, ...batchSchema.shape },
+  meta:MODEL_AND_APP_META,
+},async args=>{
+  try {
+    return await submitBatch(args,args);
+  } catch(err) {return errResult(err);}
+});
+
+addTool('get_batch_status',{
+  title:'查看任务组进度与结果摘要',
+  description:'仅查看当前对话和目录的指定任务组，包含实际配置、状态、依赖、Token 和有限结果摘要。需要完整回复时按 dispatchId 使用 get_task_status。',
+  schema:{...batchScopeFields,batch_id:batchIdSchema},
+  meta:MODEL_AND_APP_META, annotations:{readOnlyHint:true},
+},async args=>{
+  try {
+    const scope=batchScope(args);
+    const batch=coordinator.automation.summarize(scope,coordinator.automation.batches.get(scope,args.batch_id));
+    const summary={...batch,tasks:batch.tasks.map(({prompt,...item})=>item)};
+    return okResult(JSON.stringify(summary),{batch:summary});
+  } catch(err) {return errResult(err);}
+});
+
+addTool('automation_settings',{
+  title:'自动调度授权',description:'仅面板可修改，作用于本机所有对话。保存时校验全局授权版本。',
+  schema:{policy:z.record(z.string(),z.unknown()).optional(),_ui_token:uiTokenField},
+  meta:APP_ONLY_META,
+},async args=>{
+  try{
+    requireUiToken(args._ui_token);
+    const policy=args.policy===undefined ? coordinator.automation.policy() : coordinator.automation.savePolicy(args.policy);
+    return okResult('已核对自动调度授权。',{policy});
+  }catch(err){return errResult(err);}
+});
+
+addTool('batch_control',{
+  title:'管理任务组',description:'仅面板可确认、停止或重试任务组。重试不会重发已成功成员。',
+  schema:{...batchScopeFields,batch_id:batchIdSchema,action:z.enum(['approve','stop','retry','dismiss','status']),
+    revision:z.number().int().nonnegative(),_ui_token:uiTokenField},
+  meta:APP_ONLY_META,
+},async args=>{
+  try {
+    requireUiToken(args._ui_token);
+    const scope=args.action==='stop' || args.action==='dismiss' || args.action==='status'
+      ? coordinator.automation.recordedScope(requireScope(args,true)) : batchScope(args);
+    if (args.action==='status') return okResult('已核对任务组状态。',{
+      batch:coordinator.automation.batches.get(scope,args.batch_id),
+    });
+    const batch=await coordinator.automation.control(scope,args.batch_id,args.action,args.revision);
+    return okResult('任务组状态已更新。',{batch});
+  }catch(err){return errResult(err);}
+});
+
 // ── 1. open_supervisor (Model + App + Side-pane & Global Entrypoint) ─────────
 addTool(
   'open_supervisor',
@@ -230,20 +337,21 @@ addTool(
     title: 'Agent监管器',
     description:
       '打开 Agent监管器 侧边栏面板，或向本机 Codex / OpenCode 派发一个新的任务。' +
-      '没有消息和附件时仅打开/刷新面板；传入消息或附件时派单（若本对话处于“询问”模式且双执行器均可用，将在侧边栏等待用户点选 Codex 或 OpenCode）。' +
-      '新任务请传唯一 dispatch_id；重试同一请求沿用原 dispatch_id。',
+      '未传消息、附件或 batch 时仅打开/刷新面板。用户点名 Codex 或 OpenCode 时在本次派单传 executor，工作区外只需用户确认目录授权。' +
+      '单项请传唯一 dispatch_id。自动调度批量派单先用 list_models 核对授权，再传 batch。重试同一请求沿用原编号。',
     schema: {
       conversation_id: z.string().optional().describe('当前 Antigravity 对话 ID（Hook 会自动注入）。'),
       dispatch_id: z.string().optional().describe('唯一任务 ID；省略时自动生成。重试同一请求请沿用原 ID。'),
       prompt: z.string().optional().describe('派发给执行器的明确任务指令；可单独发送附件。'),
       attachments: attachmentsSchema,
       cwd: z.string().optional().describe('目标工作区绝对路径。'),
+      batch: batchSchema.optional().describe('提交任务组并打开面板。仅与 conversation_id 和 cwd 一起使用。多项写入需独立 Git Worktree，禁止替用户确认或提权。'),
       executor: z.enum(['', 'codex', 'opencode']).optional().describe('显式指定本单执行器（codex 或 opencode）；留空遵循本对话设定。'),
       mode: z.enum(['write', 'read-only']).optional().describe('任务模式：write（写代码）或 read-only（只读审查）。'),
-      model: z.string().optional().describe('仅侧边栏面板内部使用；模型调用方传入会被忽略，始终严格以侧边栏所选模型为准。'),
-      effort: z.string().optional().describe('仅侧边栏面板内部使用；模型调用方传入会被忽略，始终严格以侧边栏滑块所选思考程度为准。'),
-      codex_speed: z.enum(['inherit', 'standard', 'fast']).optional().describe('仅侧边栏面板内部使用；模型调用方传入会被忽略，始终以侧边栏速度档位为准。'),
-      workspace_mode: z.enum(['auto', 'worktree', 'in-place']).optional().describe('仅侧边栏面板内部使用；模型调用方传入会被忽略，始终以侧边栏工作区隔离设置为准。'),
+      ...autoFields,
+      model:autoFields.model.unwrap().or(z.literal('')).optional(),
+      effort:autoFields.effort.unwrap().or(z.literal('')).optional(),
+      codex_speed: z.enum(['inherit','standard','fast']).optional().describe('仅手动面板可切换速度。'),
       notify_parent: z.boolean().optional().describe('任务完成后是否自动推送详细报告到 Antigravity 主对话（默认 true；侧边栏用户手动单独对话时传 false）。'),
       settings_revision: z.number().int().optional().describe('面板已确认的设置版本。'),
       _ui_token: uiTokenField,
@@ -255,12 +363,33 @@ addTool(
     try {
       if (args._ui_token) requireUiToken(args._ui_token);
       const fromUi = isValidUiToken(args._ui_token);
+      if (args.batch) {
+        if (Object.keys(args).some(key=>!['conversation_id','cwd','batch','_ui_token'].includes(key))) {
+          throw new Error('任务组不能混用单项派单参数。请将任务配置放入 batch.tasks。');
+        }
+        return await submitBatch(args,args.batch);
+      }
       const cid = args.conversation_id || '';
       if (args.cwd) {
         const safeCwd = coordinator.assertSafeCwd(args.cwd, cid);
         if (fromUi) coordinator.rememberCwd(cid, safeCwd);
       }
       if (args.prompt?.trim() || args.attachments?.length) {
+        const automatic = !fromUi && coordinator.automation.policy().enabled;
+        if (automatic) {
+          if (args.attachments?.length) throw new Error('自动调度请指定工作区内的文件路径，附件请使用面板手动发送。');
+          if (args.codex_speed) throw new Error('速度只能在面板中选择。');
+          const scope = coordinator.automation.scope({conversationId:cid,cwd:args.cwd});
+          const executor = args.executor || coordinator.store.getChatSettings(cid).executor;
+          if (executor === 'ask') throw new Error('自动调度请为本次派单明确指定执行器。');
+          const task = memberSchema.parse({id:'main',executor,mode:args.mode,prompt:args.prompt,model:args.model||undefined,
+            effort:args.effort||undefined,agent:args.agent,role:args.role,permission_profile:args.permission_profile,workspace_mode:args.workspace_mode});
+          return await submitGroup({conversation_id:cid,cwd:scope.cwd},{single:true,batchId:args.dispatch_id||'single-'+crypto.randomUUID(),
+            title:task.prompt.slice(0,72),notifyParent:args.notify_parent!==false,tasks:[memberInput(task)]});
+        }
+        if (!fromUi && (args.role || args.permission_profile || args.agent || args.model || args.effort || args.workspace_mode)) {
+          throw new Error('自动调度未开启，不能覆盖面板设置。请先在齿轮设置中授权。');
+        }
         const receipt = await coordinator.submitDispatch({
           conversationId: cid,
           dispatchId: args.dispatch_id,
@@ -310,7 +439,7 @@ addTool(
   'continue_task',
   {
     title: '回复并继续任务',
-    description: '在已结束任务的同一原生会话和工作目录中继续多轮追问（模型与思考强度始终严格跟随侧边栏当前选择）。运行中任务请使用 steer_task。',
+    description: '在已结束任务的同一原生会话和工作目录中继续多轮追问（自动任务保留已授权参数，普通任务跟随面板）。运行中任务请使用 steer_task。',
     schema: {
       expected_instance_id: z.string().min(1).max(80).optional(),
       parent_dispatch_id: z.string().describe('已结束的父任务 dispatch_id。'),
@@ -490,6 +619,8 @@ addTool(
       const payload = {
         dispatch_id: rec.dispatchId,
         executor: rec.executor,
+        requested_executor: rec.requestedExecutor,
+        automation: rec.automation, batch_id:rec.batchId,
         status: rec.status,
         mode: rec.mode,
         model: rec.model,
@@ -607,7 +738,17 @@ addTool(
       }
       const scope = args.executor || 'all';
       const dir = coordinator.resolveActiveCwd(callerScope.conversationId || '', callerScope.cwd);
-      const out: Record<string, unknown> = {};
+      const selection=coordinator.store.getChatSettings(callerScope.conversationId!);
+      const out: Record<string, unknown> = {
+        automationPolicy:coordinator.automation.policy(),
+        selection:{
+          executor:selection.executor, workspaceMode:selection.workspaceMode,
+          codexModel:selection.codexPolicy==='custom' ? selection.codexModel : '',
+          opencodeModel:selection.opencodePolicy==='custom' ? selection.opencodeModel : '',
+          codexEffort:selection.codexEffort,opencodeVariant:selection.opencodeVariant,opencodeAgent:selection.opencodeAgent,
+          codexSandbox:selection.codexSandbox,codexApproval:selection.codexApproval,
+        },
+      };
       if (scope === 'all' || scope === 'codex') {
         const cx = await coordinator.codex.inspect(dir, Boolean(args.refresh));
         out.codex = {
@@ -835,8 +976,8 @@ addTool(
 addTool(
   'confirm_pending',
   {
-    title: '确认待派单执行器',
-    description: 'Panel-UI-only: 在侧边栏为等待选择执行器的任务选定 Codex 或 OpenCode 并启动。',
+    title: '确认派单',
+    description: 'Panel-UI-only: 确认目录授权或选择执行器并启动。已指定执行器的任务不能在授权时改派。',
     schema: {
       dispatch_id: z.string(),
       executor: z.enum(['codex', 'opencode']),

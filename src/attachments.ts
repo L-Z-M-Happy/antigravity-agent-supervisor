@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createScratch, removeScratch } from './scratch.js';
-import type { AttachmentUpload } from './types.js';
+import { createScratch, recoverScratch, removeScratch } from './scratch.js';
+import type { AttachmentUpload, DispatchRecord } from './types.js';
 
 type InlineUpload = Extract<AttachmentUpload, { data: string }>;
 // Only the server creates a file-backed upload. A wire argument never carries a path.
@@ -99,9 +99,23 @@ export function decodeAttachments(uploads: InlineUpload[] = []): DecodedAttachme
   return uploads.map(decodeAttachment);
 }
 
-function dispatchDirectory(dataDir: string, dispatchId: string): string {
-  const key = createHash('sha256').update(dispatchId).digest('hex');
-  return path.resolve(dataDir, 'attachments', key);
+type Owner = Pick<DispatchRecord,'dispatchId'|'conversationId'|'instanceId'>;
+
+export function attachmentKey(owner: Owner): string {
+  if (!owner.instanceId) throw new Error('缺少任务实例，无法核对附件归属。');
+  return createHash('sha256').update(JSON.stringify([owner.conversationId, owner.dispatchId, owner.instanceId])).digest('hex');
+}
+
+export function legacyAttachmentKey(dispatchId: string): string {
+  return createHash('sha256').update(dispatchId).digest('hex');
+}
+
+function dispatchDirectory(dataDir: string, owner: Owner): string {
+  return path.resolve(dataDir, 'attachments', attachmentKey(owner));
+}
+
+export function attachmentDigest(files: Array<Pick<StoredAttachment, 'name'> & {digest:string}>): string {
+  return createHash('sha256').update(JSON.stringify(files.map(f => [f.name, f.digest]))).digest('hex');
 }
 
 function detectFileType(bytes: Buffer): { kind: StoredAttachment['kind']; extension?: string } {
@@ -160,7 +174,9 @@ export class AttachmentStager {
   private root?: string;
   private timer?: NodeJS.Timeout;
 
-  constructor(private readonly dataDir: string) {}
+  constructor(private readonly dataDir: string) {
+    recoverScratch(dataDir, 'upload-');
+  }
 
   private drop(id: string): void {
     const part = this.parts.get(id);
@@ -251,27 +267,31 @@ export interface StagedAttachments {
 
 export function stageInitialAttachments(
   dataDir: string,
-  dispatchId: string,
+  owner: Owner,
   uploads: PreparedUpload[] | DecodedAttachment[],
 ): StagedAttachments | undefined {
   if (!uploads.length) return undefined;
-  const root = dispatchDirectory(dataDir, dispatchId);
-  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-  const temporary = fs.mkdtempSync(path.join(root, 'upload-'));
+  const root = dispatchDirectory(dataDir, owner);
+  fs.mkdirSync(path.dirname(root), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(root, { mode: 0o700 });
   const directory = path.join(root, 'initial');
   try {
+    const temporary = fs.mkdtempSync(path.join(root, 'upload-'));
     const files = writeUploads(uploads, temporary, directory);
-    fs.writeFileSync(path.join(temporary, 'manifest.json'), JSON.stringify(files), { mode: 0o600 });
+    const manifest = {
+      dispatchId: owner.dispatchId, conversationId: owner.conversationId, instanceId: owner.instanceId,
+      files,
+    };
+    fs.writeFileSync(path.join(temporary, 'manifest.json'), JSON.stringify(manifest), { mode: 0o600 });
     return { temporary, directory, files };
   } catch (error) {
-    removeAttachments(temporary);
+    removeAttachments(root);
     throw error;
   }
 }
 
 export function commitStagedAttachments(staged: StagedAttachments): { directory: string; files: StoredAttachment[] } {
   try {
-    fs.rmSync(staged.directory, { recursive: true, force: true });
     fs.renameSync(staged.temporary, staged.directory);
     return { directory: staged.directory, files: staged.files };
   } catch (error) {
@@ -282,16 +302,16 @@ export function commitStagedAttachments(staged: StagedAttachments): { directory:
 
 export function saveAttachments(
   dataDir: string,
-  dispatchId: string,
+  owner: Owner,
   uploads: PreparedUpload[] | DecodedAttachment[],
   initial: boolean,
 ): { directory: string; files: StoredAttachment[] } | undefined {
   if (!uploads.length) return undefined;
   if (initial) {
-    const staged = stageInitialAttachments(dataDir, dispatchId, uploads);
+    const staged = stageInitialAttachments(dataDir, owner, uploads);
     return staged ? commitStagedAttachments(staged) : undefined;
   }
-  const root = dispatchDirectory(dataDir, dispatchId);
+  const root = dispatchDirectory(dataDir, owner);
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   const temporary = fs.mkdtempSync(path.join(root, 'steer-'));
   try {
@@ -303,16 +323,73 @@ export function saveAttachments(
   }
 }
 
-export function loadInitialAttachments(dataDir: string, dispatchId: string): StoredAttachment[] {
-  const file = path.join(dispatchDirectory(dataDir, dispatchId), 'initial', 'manifest.json');
-  let manifest: string;
+export function loadInitialAttachments(dataDir: string, rec: DispatchRecord): StoredAttachment[] {
+  const names = rec.attachmentNames ?? [];
+  if (!names.length) return [];
+  const invalid = new Error('无法核对附件归属或内容，请撤销后重新添加附件派单。');
+  const legacy = !rec.requestHash?.startsWith('v2:');
+  const key = legacy ? legacyAttachmentKey(rec.dispatchId) : attachmentKey(rec);
+  const dir = path.resolve(dataDir, 'attachments', key, 'initial');
+  const file = path.join(dir, 'manifest.json');
   try {
-    manifest = fs.readFileSync(file, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw error;
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > 256 * 1024 || fs.realpathSync(file) !== file) throw invalid;
+    const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!legacy && (manifest.dispatchId !== rec.dispatchId || manifest.conversationId !== rec.conversationId ||
+        manifest.instanceId !== rec.instanceId)) throw invalid;
+    const files = legacy ? manifest : manifest.files;
+    if (!Array.isArray(files) || files.length !== names.length || files.length > MAX_ATTACHMENT_COUNT) throw invalid;
+    // Legacy manifests had no owner. Only accept them with the original request's
+    // matching content hash (old inline and chunked encodings used different hashes).
+    const prompts = rec.prompt === '请查看本条消息中的附件。' ? [rec.prompt, ''] : [rec.prompt];
+    const legacyHashes = legacy ? prompts.flatMap(prompt =>
+      [true, false].map(inline => ({ inline, hash: createHash('sha256').update(JSON.stringify([rec.parentDispatchId, prompt])) }))) : [];
+    const result: StoredAttachment[] = [];
+    const verified: Array<{name:string;digest:string}> = [];
+    // A multiple of three keeps the old inline Base64 representation intact
+    // without loading the entire file or building a second copy of it.
+    const buffer = Buffer.allocUnsafe(96 * 1024);
+    let total = 0;
+    for (const [i, entry] of files.entries()) {
+      const { name, path: target } = entry;
+      if (validateUploadName(name) !== names[i] || path.dirname(target) !== dir ||
+          !path.basename(target).startsWith((i + 1) + '-') || fs.realpathSync(target) !== target) throw invalid;
+      const info = fs.lstatSync(target);
+      total += info.size;
+      if (!info.isFile() || info.size > MAX_ATTACHMENT_BYTES || total > MAX_TOTAL_ATTACHMENT_BYTES) throw invalid;
+      const content = createHash('sha256');
+      const fd = fs.openSync(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      let kind: StoredAttachment['kind'] = 'file';
+      const inlineHashes = legacyHashes.filter(h => h.inline || !info.size);
+      try {
+        const opened = fs.fstatSync(fd);
+        if (opened.dev !== info.dev || opened.ino !== info.ino || opened.size !== info.size) throw invalid;
+        for (const {hash} of inlineHashes) hash.update(JSON.stringify([name, 4 * Math.ceil(info.size / 3)]));
+        for (let pos = 0; pos < info.size; pos += buffer.length) {
+          const length = Math.min(buffer.length, info.size - pos);
+          if (fs.readSync(fd, buffer, 0, length, pos) !== length) throw invalid;
+          const chunk = buffer.subarray(0, length);
+          if (!pos) kind = detectFileType(chunk).kind;
+          content.update(chunk);
+          if (inlineHashes.length) {
+            const data = chunk.toString('base64');
+            for (const {hash} of inlineHashes) hash.update(data);
+          }
+        }
+      } finally { fs.closeSync(fd); }
+      const digest = content.digest('hex');
+      for (const {inline,hash} of legacyHashes) {
+        if (!inline && info.size) hash.update(JSON.stringify([name, info.size, digest]));
+      }
+      verified.push({name,digest});
+      result.push({ name, path: target, kind });
+    }
+    if (legacy && !legacyHashes.some(({hash}) => hash.digest('hex') === rec.requestHash)) throw invalid;
+    if (!legacy && !rec.requestHash?.endsWith(':' + attachmentDigest(verified))) throw invalid;
+    return result;
+  } catch {
+    throw invalid;
   }
-  return JSON.parse(manifest) as StoredAttachment[];
 }
 
 export function removeAttachments(directory: string): void {
@@ -323,8 +400,11 @@ export function removeAttachments(directory: string): void {
   }
 }
 
-export function removeDispatchAttachments(dataDir: string, dispatchId: string): void {
-  removeAttachments(dispatchDirectory(dataDir, dispatchId));
+export function removeDispatchAttachments(dataDir: string, key: string): void {
+  if (!/^[a-f0-9]{64}$/.test(key)) throw new Error('附件目录标识无效。');
+  const root = path.resolve(dataDir, 'attachments');
+  if (fs.existsSync(root) && fs.realpathSync(root) !== root) throw new Error('附件目录已变化。');
+  fs.rmSync(path.join(root, key), { recursive: true, force: true });
 }
 
 export function appendFileReferences(text: string, files: StoredAttachment[]): string {

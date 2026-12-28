@@ -80,7 +80,7 @@ async function launch(t, options = {}, { thread = {}, start } = {}) {
       write({ id: msg.id, result: {} });
     }
   });
-  const log = { ready: [], events: [], diffs: [], questions: [], resolved: [], text: [], done: [] };
+  const log = { ready: [], events: [], diffs: [], questions: [], resolved: [], text: [], plans: [], done: [] };
   const handle = server.bridge.startTurn({
     dispatchId: 'test', prompt: 'test', workdir: tmp, mode: 'write', ...options,
   }, {
@@ -89,6 +89,7 @@ async function launch(t, options = {}, { thread = {}, start } = {}) {
     onDiffs: diffs => log.diffs.push(...diffs),
     onUsage() {}, onCompaction() {},
     onTextDelta: text => log.text.push(text),
+    onPlanUpdate: steps => log.plans.push(steps),
     onQuestion: q => log.questions.push(q),
     onQuestionResolved: id => log.resolved.push(id),
     onDone: (status, text, error) => log.done.push({ status, text, error, ready: log.ready.length }),
@@ -96,6 +97,18 @@ async function launch(t, options = {}, { thread = {}, start } = {}) {
   await tick();
   return { ...server, handle, ...log };
 }
+
+test('Codex keeps live text immediate and reads fallback plans from the terminal snapshot', async t => {
+  const f = await launch(t);
+  const text = '- [x] review\n- [ ] test';
+  f.write(notification('item/agentMessage/delta', { itemId: 'one', delta: 'early' }),
+    notification('item/agentMessage/delta', { itemId: 'one', delta: ' text' }),
+    completed(text));
+  await tick();
+  assert.deepEqual(f.text, ['early', 'early text']);
+  assert.equal(f.done[0].text, text);
+  assert.deepEqual(f.plans, [[{step:'review',status:'completed'}, {step:'test',status:'pending'}]]);
+});
 
 test('a missing list of supported reasoning levels remains unknown', async () => {
   const bridge = new CodexBridge();

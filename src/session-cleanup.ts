@@ -83,6 +83,7 @@ export async function executeCleanup(
   let deletedCodexNative = 0;
   let deletedOpenCodeNative = 0;
   let deletedDispatches = local.length;
+  const deletedInstanceIds = local.map(row => row.instanceId!);
   const targets = new Set(rows.map(row => row.dispatchId));
   const protectedNative = new Set<string>();
   try {
@@ -104,6 +105,7 @@ export async function executeCleanup(
           store.releaseSession(token);
         });
         deletedDispatches += group.length;
+        for (const row of group) deletedInstanceIds.push(row.instanceId!);
         for (const row of group) cleanFiles(row);
       } catch (err) {
         // A lost HTTP response or a failed local commit cannot prove that
@@ -123,5 +125,7 @@ export async function executeCleanup(
   if (deletedOpenCodeNative) parts.push(`${deletedOpenCodeNative} 条对应 OpenCode 原生会话`);
   if (skipped) parts.push(`已跳过 ${skipped} 条运行中任务及关联记录`);
   if (failed.length) parts.push(`${failed.length} 个会话清理未完成，已保留记录以便核对和重试。 ${failed.slice(0,3).join('、')}`);
-  return {deletedDispatches,deletedCodexNative,deletedOpenCodeNative,skippedRunning:skipped,failed,message:parts.join('，') + '。'};
+  const pendingAttachments = store.retryAttachmentCleanup();
+  if (pendingAttachments) parts.push(`${pendingAttachments} 个附件目录清理未完成，下次清理或重启时重试`);
+  return {deletedDispatches,deletedInstanceIds,deletedCodexNative,deletedOpenCodeNative,skippedRunning:skipped,failed,message:parts.join('，') + '。'};
 }

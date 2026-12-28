@@ -287,6 +287,60 @@ export function extractPlanUpdateFromText(text: string, currentSteps: PlanStep[]
   return changed ? next : null;
 }
 
+// Only fallback plan extraction is batched. Live text and native plans still
+// reach the panel immediately. Keep just the latest snapshot per active item.
+export function createPlanTracker(onUpdate?: (steps: PlanStep[], explanation?: string) => void) {
+  let native = false;
+  let signature = '';
+  let current: PlanStep[] = [];
+  let pendingText = '';
+  let pendingItem = '';
+  let timer: NodeJS.Timeout | undefined;
+  let nextScan = 0;
+
+  function clearPending() {
+    clearTimeout(timer);
+    timer = undefined;
+    pendingText = pendingItem = '';
+  }
+
+  function publish(steps: PlanStep[], explanation?: string) {
+    const sig = JSON.stringify({ steps, explanation: explanation || '' });
+    if (signature === sig) return;
+    signature = sig;
+    current = steps;
+    onUpdate?.(steps, explanation);
+  }
+
+  function flush() {
+    const text = pendingText;
+    clearPending();
+    if (!text || native) return;
+    const steps = extractPlanUpdateFromText(text, current);
+    nextScan = performance.now() + 200;
+    if (steps) publish(steps);
+  }
+
+  return {
+    text(text: string, item = '', complete = false) {
+      if (!onUpdate || native) return;
+      if (pendingText && item !== pendingItem) flush();
+      pendingText = text;
+      pendingItem = item;
+      const wait = nextScan - performance.now();
+      if (complete || wait <= 0) flush();
+      else timer ??= setTimeout(flush, Math.ceil(wait)).unref();
+    },
+    plan(steps: PlanStep[], isNative: boolean, explanation?: string) {
+      if (!steps.length || (!isNative && native)) return;
+      clearPending();
+      if (isNative) native = true;
+      publish(steps, explanation);
+    },
+    flush,
+  };
+}
+
 const TRIVIAL_CHAT_RE =
   /^(?:你好|您好|嗨|哈喽|早上好|下午好|晚上好|谢谢|多谢|感谢|好的|好哒|收到|明白|了解|知道了|ok|okay|hi|hello|hey|thanks|thank you|ping|继续|嗯|哦|哈哈)[！!。.?？\s]*$/i;
 

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import type { DiffFile, TaskMode, WorkspaceKind, WorkspaceMode } from './types.js';
 import { gitEnvironment, inspectGitDiff, startGitReview } from './git-review.js';
+import { worktreeIdentity } from './project-identity.js';
 
 function hasParentTraversal(relPath: string): boolean {
   return relPath.split(/[\\/]/).includes('..');
@@ -107,6 +108,7 @@ export interface WorkspacePlan {
   sourceCwd: string;
   workdir: string;
   workspaceKind: WorkspaceKind;
+  worktreeIdentity?: string;
   baseCommit: string;
 }
 
@@ -279,6 +281,7 @@ export function planWorkspace(opts: {
     sourceCwd,
     workdir: finalWorkdir,
     workspaceKind: 'worktree',
+    worktreeIdentity: worktreeIdentity(sourceCwd,finalWorkdir),
     baseCommit: effectiveBaseCommit,
   };
 }

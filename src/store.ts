@@ -4,7 +4,8 @@ import { alive, birth, liveGroup, RuntimeOwnership, type Recovery } from './owne
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { removeDispatchAttachments } from './attachments.js';
+import { BatchStore } from './batches.js';
+import { attachmentKey, legacyAttachmentKey, removeDispatchAttachments } from './attachments.js';
 import type { UpdateComponent, UpdateJob } from './update-types.js';
 import type {
   ChatSettings,
@@ -53,6 +54,7 @@ export const DEFAULT_GLOBAL_SETTINGS: GlobalDefaults = {
 /** Scalar fields for history and cleanup. Never load prompts, events or patches for every turn. */
 export type DispatchSummary = Pick<DispatchRecord,
   | 'dispatchId' | 'instanceId' | 'conversationId' | 'parentDispatchId' | 'executor' | 'status' | 'title'
+  | 'requestedExecutor' | 'needsWorkspaceConfirmation'
   | 'sourceCwd' | 'workdir' | 'workspaceKind' | 'nativeSessionId' | 'nativeOwned'
   | 'compactingState' | 'createdMs' | 'updatedMs'
 >;
@@ -71,8 +73,10 @@ export class SupervisorStore {
   readonly dbPath: string;
   private db: DatabaseSync;
   private closed = false;
+  get isClosed(): boolean { return this.closed; }
   private inWrite = false;
   readonly ownership: RuntimeOwnership;
+  readonly batchRows: BatchStore;
 
   constructor(dataDir?: string) {
     this.dataDir = dataDir || resolveDataDir();
@@ -84,6 +88,7 @@ export class SupervisorStore {
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.initSchema();
     this.ownership = new RuntimeOwnership(this.db);
+    this.batchRows = new BatchStore(this.db);
   }
 
   private initSchema(): void {
@@ -99,6 +104,9 @@ export class SupervisorStore {
         data_json TEXT NOT NULL,
         updated_ms INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS attachment_cleanup (
+        directory_key TEXT PRIMARY KEY
+      );
 
       CREATE TABLE IF NOT EXISTS dispatches (
         dispatch_id TEXT PRIMARY KEY,
@@ -110,12 +118,16 @@ export class SupervisorStore {
         diff_warning TEXT NOT NULL DEFAULT '',
         request_hash TEXT NOT NULL DEFAULT '',
         needs_workspace_confirmation INTEGER NOT NULL DEFAULT 0,
+        requested_executor TEXT NOT NULL DEFAULT '',
+        automation_json TEXT NOT NULL DEFAULT '',
+        batch_id TEXT NOT NULL DEFAULT '',
         mode TEXT NOT NULL DEFAULT 'write',
         prompt TEXT NOT NULL,
         title TEXT NOT NULL,
         source_cwd TEXT NOT NULL DEFAULT '',
         workdir TEXT NOT NULL DEFAULT '',
         workspace_kind TEXT NOT NULL DEFAULT 'in-place',
+        worktree_identity TEXT NOT NULL DEFAULT '',
         workspace_mode_requested TEXT NOT NULL DEFAULT '',
         base_commit TEXT NOT NULL DEFAULT '',
         model TEXT NOT NULL DEFAULT '',
@@ -195,6 +207,12 @@ export class SupervisorStore {
 
       CREATE INDEX IF NOT EXISTS idx_notifications_pending ON notifications(status, created_ms ASC);
       CREATE INDEX IF NOT EXISTS idx_notifications_dispatch ON notifications(dispatch_id);
+      CREATE TABLE IF NOT EXISTS batch_notification_members (
+        notification_id TEXT NOT NULL REFERENCES notifications(id) ON DELETE CASCADE,
+        instance_id TEXT NOT NULL,
+        PRIMARY KEY(instance_id, notification_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_batch_notification_id ON batch_notification_members(notification_id);
 
       CREATE TABLE IF NOT EXISTS managed_workers (
         owner_pid INTEGER NOT NULL, owner_birth TEXT NOT NULL, pid INTEGER PRIMARY KEY,
@@ -283,6 +301,10 @@ export class SupervisorStore {
       addColIfMissing(dCols, 'diff_warning', "ALTER TABLE dispatches ADD COLUMN diff_warning TEXT NOT NULL DEFAULT ''");
       addColIfMissing(dCols, 'request_hash', "ALTER TABLE dispatches ADD COLUMN request_hash TEXT NOT NULL DEFAULT ''");
       addColIfMissing(dCols, 'needs_workspace_confirmation', 'ALTER TABLE dispatches ADD COLUMN needs_workspace_confirmation INTEGER NOT NULL DEFAULT 0');
+      addColIfMissing(dCols, 'requested_executor', "ALTER TABLE dispatches ADD COLUMN requested_executor TEXT NOT NULL DEFAULT ''");
+      addColIfMissing(dCols, 'automation_json', "ALTER TABLE dispatches ADD COLUMN automation_json TEXT NOT NULL DEFAULT ''");
+      addColIfMissing(dCols, 'worktree_identity', "ALTER TABLE dispatches ADD COLUMN worktree_identity TEXT NOT NULL DEFAULT ''");
+      addColIfMissing(dCols, 'batch_id', "ALTER TABLE dispatches ADD COLUMN batch_id TEXT NOT NULL DEFAULT ''");
       addColIfMissing(dCols, 'stop_requested', 'ALTER TABLE dispatches ADD COLUMN stop_requested INTEGER NOT NULL DEFAULT 0');
       const needCountBackfill = !dCols.has('event_count') || !dCols.has('diff_count');
       addColIfMissing(dCols, 'notify_parent', 'ALTER TABLE dispatches ADD COLUMN notify_parent INTEGER NOT NULL DEFAULT 1');
@@ -294,6 +316,8 @@ export class SupervisorStore {
       addColIfMissing(dCols, 'event_count', 'ALTER TABLE dispatches ADD COLUMN event_count INTEGER NOT NULL DEFAULT 0');
       addColIfMissing(dCols, 'diff_count', 'ALTER TABLE dispatches ADD COLUMN diff_count INTEGER NOT NULL DEFAULT 0');
       addColIfMissing(dCols, 'attachments_json', "ALTER TABLE dispatches ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'");
+
+      if (tableCols('task_batches').has('snapshot')) this.migrateBatchNotifications();
 
       if (needCountBackfill) {
         this.db.exec(`
@@ -394,6 +418,8 @@ export class SupervisorStore {
 
   private mapDispatchRow(row: Record<string, unknown>): DispatchRecord {
     return {
+      automation: row.automation_json ? JSON.parse(String(row.automation_json)) : undefined,
+      batchId: String(row.batch_id || '') || undefined,
       instanceId: String(row.instance_id),
       dispatchId: String(row.dispatch_id),
       conversationId: String(row.conversation_id),
@@ -404,11 +430,13 @@ export class SupervisorStore {
       prompt: String(row.prompt || ''),
       attachmentNames: safeJson<string[]>(row.attachments_json, []),
       needsWorkspaceConfirmation: Boolean(row.needs_workspace_confirmation),
+      requestedExecutor: (row.requested_executor as Executor) || undefined,
       diffWarning: String(row.diff_warning || ''),
       title: String(row.title || ''),
       sourceCwd: String(row.source_cwd || ''),
       workdir: String(row.workdir || ''),
       workspaceKind: (row.workspace_kind as WorkspaceKind) || 'in-place',
+      worktreeIdentity: row.worktree_identity ? String(row.worktree_identity) : undefined,
       workspaceModeRequested: (row.workspace_mode_requested as WorkspaceMode | '') || '',
       baseCommit: String(row.base_commit || ''),
       model: String(row.model || ''),
@@ -479,8 +507,8 @@ export class SupervisorStore {
     }
   }
 
-  createDispatch(rec: DispatchRecord): DispatchRecord {
-    const instanceId = randomUUID();
+  createDispatch(rec: DispatchRecord, instanceId = randomUUID()): DispatchRecord {
+    this.batchRows.checkReservation(rec.dispatchId, instanceId);
     this.db
       .prepare(
         `INSERT INTO dispatches (
@@ -491,7 +519,8 @@ export class SupervisorStore {
           events_json, plan_json, plan_explanation, diffs_json, context_json, tokens_json,
           final_message, error, compacting_state, compacting_error,
           created_ms, started_ms, ended_ms, updated_ms, revision, notify_parent,
-          event_count, diff_count, attachments_json, owner_pid, owner_birth, diff_warning, request_hash, needs_workspace_confirmation
+          event_count, diff_count, attachments_json, owner_pid, owner_birth, diff_warning, request_hash, needs_workspace_confirmation, requested_executor,
+          automation_json, batch_id, worktree_identity
         ) VALUES (
           ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
@@ -500,7 +529,7 @@ export class SupervisorStore {
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?, ?, ?, ?
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         )`,
       )
       .run(
@@ -551,6 +580,10 @@ export class SupervisorStore {
         rec.diffWarning || '',
         rec.requestHash || '',
         rec.needsWorkspaceConfirmation ? 1 : 0,
+        rec.requestedExecutor || '',
+        rec.automation ? JSON.stringify(rec.automation) : '',
+        rec.batchId || '',
+        rec.worktreeIdentity || '',
       );
     rec.instanceId = instanceId;
     return rec;
@@ -579,6 +612,7 @@ export class SupervisorStore {
   // Read again inside the same BEGIN IMMEDIATE that reserves the updater.
   // Pending approvals and operations in *any* window protect their CLI.
   updateBlock(component: UpdateComponent): string | undefined {
+    if (this.batchRows.isBusy()) return '有任务组正在运行或等待确认，请先完成或停止任务组。';
     const all = component === 'supervisor';
     const where = all ? '' : ' AND executor=?';
     const args = all ? [] : [component];
@@ -689,14 +723,15 @@ export class SupervisorStore {
       .all().map(r => r.executor + ':' + r.native_session_id));
   }
 
-  dispatchVersion(id: string): Pick<DispatchRecord, 'instanceId' | 'conversationId' | 'sourceCwd' | 'workdir' | 'workspaceKind' | 'revision' | 'status' | 'executor'> | null {
+  dispatchVersion(id: string): Pick<DispatchRecord, 'instanceId' | 'conversationId' | 'sourceCwd' | 'workdir' | 'workspaceKind' | 'revision' | 'status' | 'executor' | 'requestedExecutor'> | null {
     if (this.closed) return null;
     const row = this.db.prepare(
-      'SELECT instance_id, conversation_id, source_cwd, workdir, workspace_kind, revision, status, executor FROM dispatches WHERE dispatch_id = ?',
+      'SELECT instance_id, conversation_id, source_cwd, workdir, workspace_kind, revision, status, executor, requested_executor FROM dispatches WHERE dispatch_id = ?',
     ).get(id);
     return row ? {
       instanceId: String(row.instance_id), conversationId: String(row.conversation_id), sourceCwd: String(row.source_cwd),
       executor: (row.executor as Executor | '') || '',
+      requestedExecutor: (row.requested_executor as Executor) || undefined,
       workspaceKind: row.workspace_kind as WorkspaceKind,
       workdir: String(row.workdir), revision: Number(row.revision), status: row.status as TaskStatus,
     } : null;
@@ -744,6 +779,7 @@ export class SupervisorStore {
           final_message = ?, error = ?, compacting_state = ?, compacting_error = ?,
           started_ms = ?, ended_ms = ?, updated_ms = ?, revision = ?,
           event_count = ?, diff_count = ?, attachments_json = ?, diff_warning = ?, needs_workspace_confirmation = ?,
+          worktree_identity = CASE WHEN status = 'pending' AND ? = 'running' THEN ? ELSE worktree_identity END,
           owner_birth = CASE WHEN status = 'pending' AND ? = 'running' THEN ? ELSE owner_birth END,
           owner_pid = CASE WHEN status = 'pending' AND ? = 'running' THEN ? ELSE owner_pid END
         WHERE dispatch_id = ?`,
@@ -783,6 +819,8 @@ export class SupervisorStore {
         current.diffWarning || '',
         current.needsWorkspaceConfirmation ? 1 : 0,
         current.status,
+        current.worktreeIdentity || '',
+        current.status,
         birth,
         current.status,
         process.pid,
@@ -793,6 +831,8 @@ export class SupervisorStore {
 
   private mapDispatchSummaryRow(row: Record<string, unknown>): DispatchRecord {
     return {
+      automation: row.automation_json ? JSON.parse(String(row.automation_json)) : undefined,
+      batchId: String(row.batch_id || '') || undefined,
       instanceId: String(row.instance_id),
       dispatchId: String(row.dispatch_id),
       conversationId: String(row.conversation_id),
@@ -803,6 +843,7 @@ export class SupervisorStore {
       prompt: String(row.prompt || ''),
       attachmentNames: safeJson<string[]>(row.attachments_json, []),
       needsWorkspaceConfirmation: Boolean(row.needs_workspace_confirmation),
+      requestedExecutor: (row.requested_executor as Executor) || undefined,
       diffWarning: String(row.diff_warning || ''),
       title: String(row.title || ''),
       sourceCwd: String(row.source_cwd || ''),
@@ -923,9 +964,9 @@ export class SupervisorStore {
     const summary = Boolean(opts.summary);
     const includeFullIds = opts.includeFullIds;
     const needsFullScan = Boolean(q || opts.filter || opts.noLimit || opts.priorityOnly);
-    const summaryCols = `dispatch_id, instance_id, conversation_id, parent_dispatch_id, executor, status, mode,
+    const summaryCols = `dispatch_id, instance_id, conversation_id, parent_dispatch_id, executor, status, mode, automation_json, batch_id,
       CASE WHEN status = 'pending' THEN prompt ELSE substr(prompt, 1, 400) END AS prompt,
-      attachments_json, diff_warning, needs_workspace_confirmation, title, source_cwd, workdir, workspace_kind, workspace_mode_requested,
+      attachments_json, diff_warning, needs_workspace_confirmation, requested_executor, title, source_cwd, workdir, workspace_kind, workspace_mode_requested,
       base_commit, model, effort, codex_speed, codex_sandbox, codex_approval,
       opencode_agent, native_session_id, native_turn_id, native_owned, native_owned_verified,
       compacting_state, compacting_error, error, created_ms, started_ms, ended_ms,
@@ -1070,6 +1111,7 @@ export class SupervisorStore {
     const rows = this.db
       .prepare(
         `SELECT dispatch_id, instance_id, conversation_id, parent_dispatch_id, executor, status, title,
+                requested_executor, needs_workspace_confirmation,
                 source_cwd, workdir, workspace_kind, native_session_id, native_owned,
                 native_owned_verified, compacting_state, created_ms, updated_ms
          FROM dispatches ${session ? 'WHERE executor=? AND native_session_id=?' : conversationId ? 'WHERE conversation_id = ?' : ''}
@@ -1082,6 +1124,8 @@ export class SupervisorStore {
       conversationId: String(r.conversation_id || ''),
       parentDispatchId: String(r.parent_dispatch_id || ''),
       executor: (r.executor || '') as Executor | '',
+      requestedExecutor: (r.requested_executor as Executor) || undefined,
+      needsWorkspaceConfirmation: Boolean(r.needs_workspace_confirmation),
       status: r.status as TaskStatus,
       title: String(r.title || ''),
       sourceCwd: String(r.source_cwd || ''),
@@ -1093,6 +1137,14 @@ export class SupervisorStore {
       createdMs: Number(r.created_ms || 0),
       updatedMs: Number(r.updated_ms || 0),
     }));
+  }
+
+  batchResult(conversationId: string, cwd: string, batchId: string, dispatchId: string, instanceId: string, limit: number): string | undefined {
+    // Read only the bounded result, never the full event or patch payload.
+    const row = this.db.prepare(`SELECT substr(final_message, 1, ?) AS result FROM dispatches
+      WHERE conversation_id=? AND source_cwd=? AND batch_id=? AND dispatch_id=? AND instance_id=? AND status='completed'`)
+      .get(limit, conversationId, cwd, batchId, dispatchId, instanceId);
+    return row && String(row.result ?? '');
   }
 
   listRunningDispatches() {
@@ -1171,20 +1223,60 @@ export class SupervisorStore {
       verify?.();
       return this.deleteRows(ids);
     });
-    for (const id of deleted) removeDispatchAttachments(this.dataDir, id);
+    this.retryAttachmentCleanup();
     return deleted.length;
+  }
+
+  // Queue in the same transaction as cancellation or deletion. A crash after
+  // commit must leave enough information to clean only this instance later.
+  queueAttachmentCleanup(row: Pick<DispatchRecord,'dispatchId'|'instanceId'|'conversationId'|'requestHash'>): void {
+    const keys = [attachmentKey(row)];
+    if (!row.requestHash?.startsWith('v2:')) keys.push(legacyAttachmentKey(row.dispatchId));
+    for (const key of keys) {
+      try {
+        if (!fs.lstatSync(path.join(this.dataDir, 'attachments', key), {throwIfNoEntry:false})) continue;
+      } catch { /* Permission failures also need a durable retry. */ }
+      this.db.prepare('INSERT OR IGNORE INTO attachment_cleanup VALUES (?)').run(key);
+    }
+  }
+
+  retryAttachmentCleanup(): number {
+    const rows = this.db.prepare('SELECT directory_key FROM attachment_cleanup').all();
+    const finished: string[] = [];
+    for (const {directory_key} of rows) {
+      const key = String(directory_key);
+      try {
+        removeDispatchAttachments(this.dataDir, key);
+        finished.push(key);
+      } catch { /* Remain queued for the next cleanup or restart. */ }
+    }
+    if (finished.length) this.tryWrite(() => {
+      const drop = this.db.prepare('DELETE FROM attachment_cleanup WHERE directory_key=?');
+      for (const key of finished) drop.run(key);
+    });
+    return rows.length - finished.length;
   }
 
   /** Caller holds the write lock. File cleanup must wait until the commit succeeds. */
   deleteRows(ids: string[]): string[] {
     const questions = this.db.prepare('DELETE FROM questions WHERE dispatch_id = ?');
     const notifications = this.db.prepare('DELETE FROM notifications WHERE dispatch_id = ?');
-    const dispatch = this.db.prepare('DELETE FROM dispatches WHERE dispatch_id = ?');
+    const summaries = this.db.prepare(`DELETE FROM notifications WHERE id IN
+      (SELECT notification_id FROM batch_notification_members WHERE instance_id=?)`);
+    const dispatch = this.db.prepare('DELETE FROM dispatches WHERE dispatch_id = ? RETURNING conversation_id, instance_id, request_hash');
     const deleted: string[] = [];
     for (const id of ids) {
       questions.run(id);
       notifications.run(id);
-      if (dispatch.run(id).changes) deleted.push(id);
+      const row = dispatch.get(id);
+      if (row) {
+        // The group history may already have aged out. Its outbox still
+        // contains an excerpt from this precise instance until retired.
+        summaries.run(row.instance_id);
+        this.queueAttachmentCleanup({ dispatchId:id, conversationId:String(row.conversation_id),
+          instanceId:String(row.instance_id), requestHash:String(row.request_hash || '') });
+        deleted.push(id);
+      }
     }
     return deleted;
   }
@@ -1337,6 +1429,55 @@ export class SupervisorStore {
     return { value, updatedMs: Number(row.updated_ms) };
   }
 
+  // Older task groups attached the report to one arbitrary dispatch. Only
+  // migrate a pending report if its revision and every member still match.
+  private migrateBatchNotifications(): void {
+    const pending = this.db.prepare(`SELECT id, conversation_id FROM notifications WHERE status='pending'
+      AND id GLOB 'batch:*' AND dispatch_id NOT GLOB '@batch:*'`).all();
+    if (!pending.length) return;
+    const group = this.db.prepare(`SELECT snapshot FROM task_batches
+      WHERE batch_id=? AND conversation_id=? AND active=0`);
+    const member = this.db.prepare(`SELECT 1 FROM dispatches
+      WHERE dispatch_id=? AND instance_id=? AND batch_id=? AND conversation_id=?`);
+    for (const row of pending) {
+      const id = String(row.id);
+      const batchId = id.slice('batch:'.length, id.lastIndexOf(':'));
+      const snapshot = group.get(batchId, row.conversation_id)?.snapshot;
+      const g = safeJson<{ revision:number; tasks:{dispatchId:string; instanceId?:string}[] } | null>(snapshot, null);
+      if (!g || id !== 'batch:' + batchId + ':' + g.revision || !Array.isArray(g.tasks) || !g.tasks.length ||
+          g.tasks.some(t => !t || typeof t.dispatchId !== 'string' || (t.instanceId != null &&
+            (typeof t.instanceId !== 'string' || !member.get(t.dispatchId,t.instanceId,batchId,row.conversation_id))))) {
+        this.db.prepare('DELETE FROM notifications WHERE id=?').run(id);
+        continue;
+      }
+      this.db.prepare('UPDATE notifications SET dispatch_id=? WHERE id=?').run('@batch:' + batchId,id);
+      this.linkBatchNotification(id, g.tasks.flatMap(t => t.instanceId ? [t.instanceId] : []));
+    }
+  }
+
+  private linkBatchNotification(id: string, instances: string[]): void {
+    const add = this.db.prepare(`INSERT OR IGNORE INTO batch_notification_members
+      (notification_id,instance_id) VALUES (?,?)`);
+    for (const instance of instances) add.run(id, instance);
+  }
+
+  // Called inside the transaction that commits the terminal batch snapshot.
+  enqueueBatchNotification(entry: {
+    batchId: string; revision: number; instances: string[];
+    conversationId: string; kind: 'completed' | 'failed'; message: string;
+  }): void {
+    if (!this.inWrite) throw new Error('任务组通知必须与任务组状态在同一事务中保存。');
+    const id = 'batch:' + entry.batchId + ':' + entry.revision;
+    // '@' cannot occur in a dispatch ID, even when group and task names match.
+    this.enqueueNotification({ id, dispatchId:'@batch:' + entry.batchId, conversationId:entry.conversationId,
+      kind:entry.kind, message:entry.message });
+    this.linkBatchNotification(id, entry.instances);
+  }
+
+  withdrawBatchNotification(batchId: string, revision: number): void {
+    this.db.prepare("DELETE FROM notifications WHERE status='pending' AND id=?").run('batch:' + batchId + ':' + revision);
+  }
+
   enqueueNotification(entry: {
     id: string;
     dispatchId: string;
@@ -1410,6 +1551,11 @@ export class SupervisorStore {
       WHERE id=? AND status='pending' AND attempted_ms=? AND lease_until_ms<=?`)
       .run(now, token, now + 90_000, id, expectedAttemptedMs, now);
     return Number(res.changes) === 1 ? token : null;
+  }
+
+  notificationClaimActive(id: string, token: string): boolean {
+    return !this.closed && !!this.db.prepare(`SELECT 1 FROM notifications
+      WHERE id=? AND status='pending' AND lease_token=?`).get(id,token);
   }
 
   markNotificationDelivered(id: string, token: string): boolean {

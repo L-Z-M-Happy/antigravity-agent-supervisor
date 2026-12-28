@@ -14,6 +14,8 @@ import { DatabaseSync } from 'node:sqlite';
 // delete_task / confirm_pending / compact_context / fork_session / run_opencode_action / poll_state / stream_task /
 // get_session_history / list_dispatch_conversations / ui_handshake / resource_monitor / manage_updates / stage_attachment) are explicitly DENIED if a model attempts to invoke them via call_mcp_tool or direct tool call.
 const TOOL_NAMES = new Set([
+  'dispatch_batch',
+  'get_batch_status',
   'open_supervisor',
   'continue_task',
   'steer_task',
@@ -26,6 +28,8 @@ const TOOL_NAMES = new Set([
 
 // Tools whose server schema accepts a cwd scope field.
 const CWD_TOOL_NAMES = new Set([
+  'dispatch_batch',
+  'get_batch_status',
   'open_supervisor',
   'continue_task',
   'steer_task',
@@ -98,8 +102,8 @@ function readStdinJson() {
 
 function resolveDataDir() {
   return (
-    process.env.PLUGIN_DATA ||
     process.env.AGENT_SUPERVISOR_DATA_DIR ||
+    process.env.PLUGIN_DATA ||
     path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'agent-supervisor')
   );
 }
@@ -169,24 +173,43 @@ function recordActiveContext(event, hierarchy) {
     const dataDir = resolveDataDir();
     fs.mkdirSync(dataDir, { recursive: true });
     const file = path.join(dataDir, 'active-context.json');
+    // Keep explicit workspace changes across interleaved windows. A partial
+    // hook carries no new authority and must not overwrite a newer snapshot.
+    const scoped = cid ? path.join(dataDir, 'workspace-contexts', cid + '.json') : '';
+    const supplied = Array.isArray(event.workspacePaths);
     let prev = {};
     try {
-      if (fs.existsSync(file)) prev = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const prior = scoped && fs.existsSync(scoped) ? scoped : file;
+      if (fs.existsSync(prior)) prev = JSON.parse(fs.readFileSync(prior, 'utf8'));
     } catch {
       prev = {};
     }
     const sameChat = cid && prev.conversationId === cid;
+    const paths = supplied
+      ? event.workspacePaths.filter(p => typeof p === 'string' && p.trim()).map(p => path.resolve(p.trim()))
+      : sameChat && Array.isArray(prev.workspacePaths) ? prev.workspacePaths : [];
+    const workspaceKnown = supplied || Boolean(sameChat && prev.workspaceKnown);
+    const current = cwd || (!supplied && sameChat && prev.workspaceKnown !== undefined ? prev.cwd : '') || '';
     const next = {
       conversationId: cid,
-      cwd: cwd || (sameChat ? prev.cwd : '') || '',
-      workspacePaths: Array.isArray(event.workspacePaths) ? event.workspacePaths : (sameChat && (!cwd || cwd === prev.cwd) && prev.workspacePaths) || [],
+      cwd: workspaceKnown && !paths.some(p => isSameOrSub(current, p)) ? paths[0] || '' : current,
+      workspacePaths: paths,
+      workspaceKnown,
       updatedMs: Date.now(),
     };
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(next), 'utf8');
-    fs.renameSync(tmp, file);
+    const publish = target => {
+      const tmp = `${target}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(next), {mode:0o600});
+      fs.renameSync(tmp, target);
+    };
+    if (scoped && supplied) {
+      fs.mkdirSync(path.dirname(scoped), {recursive:true, mode:0o700});
+      publish(scoped);
+    }
+    publish(file);
+    return true;
   } catch {
-    // ignore context write errors
+    return false;
   }
 }
 
@@ -258,7 +281,10 @@ function stripUiTokenKeys(obj) {
 function handlePreTool(event) {
   const rawCid = typeof event.conversationId === 'string' ? event.conversationId.trim() : '';
   const hierarchy = resolveConversationHierarchy(rawCid, event.parentConversationId);
-  recordActiveContext(event, hierarchy);
+  const recorded = recordActiveContext(event, hierarchy);
+  const needsWorkspace = tool => recorded === false && Array.isArray(event.workspacePaths) &&
+    ['open_supervisor','continue_task','steer_task','get_task_diff','dispatch_batch'].includes(tool);
+  const denyStaleWorkspace = {decision:'deny', reason:'未能保存当前工作区，请检查插件数据目录后重试。'};
   const cid = hierarchy.callCid;
   const eventCwd = extractEventCwd(event);
   const wsPaths = [
@@ -305,6 +331,7 @@ function handlePreTool(event) {
       return { decision: 'allow' };
     }
     const cleanTool = typeof tool.value === 'string' ? tool.value.trim().replace(/^["']|["']$/g, '').trim() : '';
+    if (needsWorkspace(cleanTool)) return denyStaleWorkspace;
     if (!TOOL_NAMES.has(cleanTool)) {
       return {
         decision: 'deny',
@@ -359,6 +386,7 @@ function handlePreTool(event) {
     return { decision: 'allow' };
   }
   const directTool = hubPrefixMatch[1];
+  if (needsWorkspace(directTool)) return denyStaleWorkspace;
   if (!TOOL_NAMES.has(directTool)) {
     return {
       decision: 'deny',

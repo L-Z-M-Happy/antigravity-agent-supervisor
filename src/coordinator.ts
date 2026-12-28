@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import { AutomationService, automationPrompt } from './dispatch-automation.js';
+import { assertWorktreeIdentity } from './project-identity.js';
+import type { ResolvedAutomation } from './automation-types.js';
 import dgram from 'node:dgram';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -9,7 +12,7 @@ import {
   commitStagedAttachments,
   loadInitialAttachments,
   removeAttachments,
-  removeDispatchAttachments,
+  attachmentDigest,
   saveAttachments,
   stageInitialAttachments,
   validateAttachments,
@@ -69,6 +72,9 @@ export interface CallScope {
 }
 
 export interface SubmitDispatchInput {
+  /** Only the validated batch scheduler sets these. Never spread MCP arguments here. */
+  automation?: ResolvedAutomation;
+  batchId?: string;
   conversationId: string;
   dispatchId?: string;
   prompt: string;
@@ -95,6 +101,7 @@ export interface DispatchReceipt {
   dispatchId: string;
   conversationId: string;
   executor: Executor | '';
+  requestedExecutor?: Executor;
   status: DispatchRecord['status'];
   replayed: boolean;
   workdir: string;
@@ -121,6 +128,19 @@ function receiptFileName(dispatchId: string): string {
   return `supervisor-receipt-${h}.json`;
 }
 
+function directoryAuthorizationMessage(id: string, cwd: string, requested?: Executor): string {
+  const action = requested
+    ? `已指定 ${requested === 'codex' ? 'Codex' : 'OpenCode'}，只需在 Agent监管器 侧边栏授权本次目录访问即可启动。`
+    : '请在 Agent监管器 侧边栏选择执行器并授权目录。';
+  return `派单 ${id} 的目标目录（${cwd}）位于工作区外，尚未启动。${action}`;
+}
+
+function checkRequestedExecutor(rec: DispatchRecord, executor: Executor): void {
+  if (rec.requestedExecutor && rec.requestedExecutor !== executor) {
+    throw new Error('本单已指定其他执行器，目录授权不能更换执行器。请撤销后重新派单。');
+  }
+}
+
 function normalizeOpenCodeAgent(executor: Executor | '', mode: TaskMode, agent: string): string {
   const cleaned = (agent || '').trim();
   if (executor === 'opencode' && mode === 'read-only') {
@@ -137,13 +157,24 @@ function enforceReadOnly(record: DispatchRecord): void {
   }
 }
 
-function requestHash(parentId: string, prompt: string, attachments: PreparedUpload[] = []): string {
+function legacyRequestHash(parentId: string, prompt: string, attachments: PreparedUpload[] = []): string {
   const hash = crypto.createHash('sha256').update(JSON.stringify([parentId, prompt]));
   for (const file of attachments) {
     if ('data' in file) hash.update(JSON.stringify([file.name, file.data.length])).update(file.data);
     else hash.update(JSON.stringify([file.name, file.size, file.digest]));
   }
   return hash.digest('hex');
+}
+
+// Bind retries to what the caller requested, before defaults or enforced
+// read-only mode can change the effective execution settings.
+function requestHash(intent: unknown[], prompt: string, attachments: PreparedUpload[] = []): string {
+  const files = attachments.map(file => ({
+    name: file.name,
+    digest: 'data' in file ? crypto.createHash('sha256').update(file.data, 'base64').digest('hex') : file.digest,
+  }));
+  const hash = crypto.createHash('sha256').update(JSON.stringify([intent, prompt]));
+  return 'v2:' + hash.digest('hex') + ':' + attachmentDigest(files);
 }
 
 function checkInstance(actual?: string, expected?: string): void {
@@ -288,18 +319,12 @@ export class SupervisorCoordinator {
   private lastRecovery = -Infinity;
   private heldWorkers: import('./ownership.js').Worker[] = [];
   private agConvCache: { cid: string; data?: RawAntigravityConv; ts: number } | null = null;
-  private hookCtxCache: {
-    data: {
-      conversationId: string;
-      cwd: string;
-      workspacePaths: string[];
-    } | null;
-    ts: number;
-    mtimeMs: number;
-  } | null = null;
+  readonly automation: AutomationService;
 
   constructor(store?: SupervisorStore) {
     this.store = store || new SupervisorStore();
+    this.automation = new AutomationService(this, () => this.resourceMode, () => this.notifySidecar());
+    this.store.retryAttachmentCleanup();
     this.codex = new CodexBridge(this.store.dataDir);
     this.opencode = new OpenCodeBridge(this.store.dataDir);
     for (const manager of [this.codex.processes, this.opencode.processes]) {
@@ -357,6 +382,7 @@ export class SupervisorCoordinator {
   shutdown(): Promise<void> {
     if (this.shutdownJob) return this.shutdownJob;
     this.closing = true;
+    this.automation.batches.shutdown();
     clearTimeout(this.recoveryTimer);
     this.shutdownJob = this.drain();
     return this.shutdownJob;
@@ -441,21 +467,24 @@ export class SupervisorCoordinator {
 
   private getAuthorizedWorkspaceRoots(conversationId: string): string[] {
     const roots = new Set<string>();
-    const hookCtx = this.readActiveHookContext();
-    if (hookCtx && hookCtx.conversationId === conversationId) {
-      for (const wp of hookCtx.workspacePaths || []) {
-        if (isExistingDir(wp)) roots.add(normalizeDirPath(wp));
+    const hookCtx = this.readActiveHookContext(conversationId);
+    const sameChat = hookCtx?.conversationId === conversationId;
+    if (sameChat) {
+      for (const wp of hookCtx.workspacePaths) {
+        if (isExistingDir(wp) && !isOverbroadOrSystemDir(wp)) roots.add(normalizeDirPath(wp));
       }
-      if (isExistingDir(hookCtx.cwd)) {
+      if (!hookCtx.workspaceKnown && isExistingDir(hookCtx.cwd) && !isOverbroadOrSystemDir(hookCtx.cwd)) {
         roots.add(normalizeDirPath(hookCtx.cwd));
       }
     }
     if (conversationId && conversationId !== '_global') {
-      const agConv = this.readConversation(conversationId);
-      if (agConv?.cwd && isExistingDir(agConv.cwd)) roots.add(normalizeDirPath(agConv.cwd));
-      // Use MCP roots only when the host hasn't provided conversation-specific roots.
-      if (!roots.size && (!hookCtx?.conversationId || hookCtx.conversationId === conversationId)) {
-        for (const r of this.workspaceRoots) if (isExistingDir(r)) roots.add(normalizeDirPath(r));
+      // An explicit list, including [], supersedes stale host and MCP roots.
+      if (!sameChat || !hookCtx.workspaceKnown) {
+        const agConv = this.readConversation(conversationId);
+        if (agConv?.cwd && isExistingDir(agConv.cwd) && !isOverbroadOrSystemDir(agConv.cwd)) roots.add(normalizeDirPath(agConv.cwd));
+        if (!roots.size && (!hookCtx?.conversationId || sameChat)) {
+          for (const r of this.workspaceRoots) if (isExistingDir(r)) roots.add(normalizeDirPath(r));
+        }
       }
       // Old implicit grants cannot establish a deliberate opt-in.
       const userApproved = this.store.getKV<string[]>(`explicit_workspace_grants_v2:${conversationId}`)?.value || [];
@@ -564,43 +593,29 @@ export class SupervisorCoordinator {
     this.workspaceRoots = valid.filter((r) => !isOverbroadOrSystemDir(r));
   }
 
-  private readActiveHookContext(force = false): {
-    conversationId: string;
-    cwd: string;
-    workspacePaths: string[];
-  } | null {
-    const now = Date.now();
-    const file = path.join(this.store.dataDir, 'active-context.json');
-    let mtimeMs = -1;
-    try {
-      mtimeMs = fs.statSync(file).mtimeMs;
-    } catch {
-      mtimeMs = -1;
+  private readActiveHookContext(cid: string) {
+    const scoped = isValidConversationId(cid) && cid !== '_global'
+      ? path.join(this.store.dataDir, 'workspace-contexts', cid + '.json') : '';
+    // Read atomically published snapshots directly. Files can be replaced
+    // twice in one timestamp tick, including when a project is closed.
+    const empty = { conversationId: cid, cwd: '', workspacePaths: [] as string[], workspaceKnown: true };
+    for (const file of [scoped, path.join(this.store.dataDir, 'active-context.json')]) {
+      if (!file) continue;
+      try {
+        const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (file === scoped && (raw.conversationId !== cid || raw.workspaceKnown !== true)) return empty;
+        return {
+          conversationId: isValidConversationId(raw.conversationId) ? raw.conversationId : '',
+          cwd: typeof raw.cwd === 'string' ? raw.cwd.trim() : '',
+          workspacePaths: Array.isArray(raw.workspacePaths)
+            ? raw.workspacePaths.filter((p: unknown): p is string => typeof p === 'string' && !!p.trim()) : [],
+          workspaceKnown: raw.workspaceKnown === true,
+        };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return empty;
+      }
     }
-    if (!force && this.hookCtxCache && this.hookCtxCache.mtimeMs === mtimeMs && now - this.hookCtxCache.ts < 1200) {
-      return this.hookCtxCache.data;
-    }
-    if (mtimeMs < 0) {
-      this.hookCtxCache = { data: null, ts: now, mtimeMs: -1 };
-      return null;
-    }
-    try {
-      const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as {
-        conversationId?: string;
-        cwd?: string;
-        workspacePaths?: string[];
-      };
-      const rawCid = typeof raw.conversationId === 'string' ? raw.conversationId.trim() : '';
-      const result = {
-        conversationId: isValidConversationId(rawCid) ? rawCid : '',
-        cwd: typeof raw.cwd === 'string' ? raw.cwd.trim() : '',
-        workspacePaths: Array.isArray(raw.workspacePaths) ? raw.workspacePaths.filter((x) => typeof x === 'string') : [],
-      };
-      this.hookCtxCache = { data: result, ts: now, mtimeMs };
-      return result;
-    } catch {
-      return this.hookCtxCache?.data ?? null;
-    }
+    return null;
   }
 
   private readConversation(cid: string): RawAntigravityConv | undefined {
@@ -681,7 +696,7 @@ export class SupervisorCoordinator {
       if (opts.remember) this.rememberCwd(cid, resolved);
       return resolved;
     }
-    const hookCtx = this.readActiveHookContext();
+    const hookCtx = this.readActiveHookContext(cid);
     if (hookCtx && ((cid !== '_global' && hookCtx.conversationId === cid) || (cid === '_global' && !hookCtx.conversationId))) {
       const hookDir = hookCtx.cwd || hookCtx.workspacePaths[0] || '';
       if (isExistingDir(hookDir)) return normalizeDirPath(hookDir);
@@ -745,6 +760,7 @@ export class SupervisorCoordinator {
         dispatch_id: rec.dispatchId,
         conversation_id: rec.conversationId,
         executor: rec.executor,
+        requested_executor: rec.requestedExecutor,
         status: rec.status,
         mode: rec.mode,
         model: rec.model,
@@ -782,6 +798,10 @@ export class SupervisorCoordinator {
     this.reconcileExitedOwners(true);
     const conversationId = this.resolveConversationId(input.conversationId);
     if (conversationId === '_global') throw new Error('尚未绑定当前反重力对话，请在目标对话中打开监管器后再派单。');
+    const auto = input.automation;
+    if (auto && (!input.batchId || auto.executor !== input.executor || input.fromUi || auto.mode !== input.mode)) {
+      throw new Error('自动调度配置与任务不匹配。');
+    }
     const dispatchId =
       input.dispatchId !== undefined
         ? assertValidDispatchId(input.dispatchId)
@@ -812,17 +832,31 @@ export class SupervisorCoordinator {
     }
 
     // Idempotent replay check (strictly scoped to caller's conversation & directory to prevent cross-chat leaks)
-    const requestKey = requestHash(input.parentDispatchId || '', input.prompt, input.attachments);
+    const mode: TaskMode = input.mode === 'read-only' ? 'read-only' : 'write';
+    const requestKey = requestHash([
+      ...(auto ? ['batch', input.batchId, auto] : []),
+      'submit', conversationId, activeCwd, input.parentDispatchId || '', input.executor || '', mode,
+      input.resumeSessionId?.trim() || '', input.notifyParent !== false,
+      ...(input.fromUi ? [input.model, input.effort, input.codexSpeed, input.codexSandbox,
+        input.codexApproval, input.opencodeAgent, input.workspaceMode] : []),
+    ], input.prompt, input.attachments);
     const existing = this.store.getDispatch(dispatchId);
     if (existing) {
-      if (existing.requestHash && existing.requestHash !== requestKey) throw new Error('派单 ID 已用于不同的请求。');
-      if (!this.matchesConversationAndDir(existing, conversationId, activeCwd)) {
+      if (existing.conversationId !== conversationId || existing.sourceCwd !== activeCwd) {
         throw new Error('该 dispatch_id 已被其他对话或工作目录占用，已拒绝跨范围重放。');
       }
+      const awaitingDirectory = existing.status === 'pending' && existing.needsWorkspaceConfirmation;
+      if (awaitingDirectory && input.executor) checkRequestedExecutor(existing, input.executor);
+      const matching = existing.requestHash?.startsWith('v2:')
+        ? existing.requestHash === requestKey
+        : existing.requestHash === legacyRequestHash(input.parentDispatchId || '', input.prompt, input.attachments) &&
+          existing.mode === mode && (!input.executor || input.executor === (existing.requestedExecutor || existing.executor));
+      if (!matching) throw new Error('派单 ID 已用于不同的请求，请使用新的派单 ID。');
       return {
         dispatchId: existing.dispatchId,
         conversationId: existing.conversationId,
         executor: existing.executor,
+        requestedExecutor: existing.requestedExecutor,
         status: existing.status,
         replayed: true,
         workdir: existing.workdir,
@@ -831,13 +865,16 @@ export class SupervisorCoordinator {
         effort: existing.effort,
         nativeSessionId: existing.nativeSessionId,
         receiptFile: receiptFileName(existing.dispatchId),
-        message: `找到已有派单 ${existing.dispatchId}（${existing.executor || '待选执行器'} · ${existing.status}），未重复启动。`,
+        message: awaitingDirectory
+          ? directoryAuthorizationMessage(dispatchId, existing.sourceCwd, existing.requestedExecutor)
+          : `找到已有派单 ${existing.dispatchId}（${existing.executor || '待选执行器'} · ${existing.status}），未重复启动。`,
       };
     }
 
     const uploads = input.attachments || [];
     const prompt = input.prompt.trim() ? input.prompt : '请查看本条消息中的附件。';
     const settings = this.store.getChatSettings(conversationId);
+    if (auto) await this.automation.checkLaunch(auto, activeCwd, settings);
     checkSettings(settings, input.settingsRevision);
 
     let executor: Executor | '' = input.executor || '';
@@ -886,6 +923,7 @@ export class SupervisorCoordinator {
 
     if (this.closing) throw new Error('监管器正在关闭。');
     // CLI discovery yields to the event loop. An identical request may already have started.
+    if (auto) this.automation.check(auto, {conversationId,cwd:activeCwd});
     if (this.store.getDispatch(dispatchId)) return this.submitDispatch({ ...input, conversationId, dispatchId });
     checkSettings(this.store.getChatSettings(conversationId), settings.updatedMs);
     if (!input.fromUi && !this.isDirAuthorized(activeCwd, conversationId, Boolean(input.strictWorkspace))) {
@@ -910,33 +948,24 @@ export class SupervisorCoordinator {
           .some((d) => d.nativeOwned !== false)
       : true;
 
-    const mode: TaskMode = input.mode === 'read-only' ? 'read-only' : 'write';
-    if (outOfWorkspaceNeedsConfirm) {
-      // Force pending user confirmation in side pane before launching any executor outside authorized workspace roots.
-      executor = '';
-    }
-    // All execution details (workspace mode, model, effort, Codex speed/sandbox/approval, OpenCode agent)
-    // strictly follow the user's current side-pane settings on model-initiated dispatches.
-    const effectiveWsMode: WorkspaceMode =
-      input.fromUi && input.workspaceMode
-        ? input.workspaceMode
-        : settings.workspaceMode || 'auto';
-
-    const model =
-      input.fromUi && input.model !== undefined
-        ? input.model.trim()
-        : this.resolveModel(executor, settings);
-    const effort =
-      input.fromUi && input.effort !== undefined
-        ? input.effort.trim()
-        : this.resolveEffort(executor, settings);
+    // A named executor is a constraint, not authorization to start or resume.
+    // Keep executor empty until approval so pending tasks cannot be continued.
+    const requestedExecutor = outOfWorkspaceNeedsConfirm && input.executor ? input.executor : undefined;
+    if (outOfWorkspaceNeedsConfirm) executor = '';
+    // The scheduler supplies a validated single-task configuration. Legacy
+    // tools continue to inherit the panel's chat settings.
+    const effectiveWsMode = auto?.workspace ?? ((input.fromUi && input.workspaceMode) || settings.workspaceMode || 'auto');
+    const model = auto?.model ?? (input.fromUi && input.model !== undefined
+      ? input.model.trim() : this.resolveModel(executor, settings));
+    const effort = auto?.effort ?? (input.fromUi && input.effort !== undefined
+      ? input.effort.trim() : this.resolveEffort(executor, settings));
     const codexSpeed: CodexSpeed =
       (input.fromUi ? input.codexSpeed : undefined) || settings.codexSpeed || 'inherit';
     const codexSandbox: CodexSandbox =
-      (input.fromUi ? input.codexSandbox : undefined) || settings.codexSandbox || 'inherit';
+      auto?.codexSandbox || (input.fromUi ? input.codexSandbox : undefined) || settings.codexSandbox || 'inherit';
     const codexApproval: CodexApproval =
-      (input.fromUi ? input.codexApproval : undefined) || settings.codexApproval || 'inherit';
-    const opencodeAgent = normalizeOpenCodeAgent(
+      auto?.codexApproval || (input.fromUi ? input.codexApproval : undefined) || settings.codexApproval || 'inherit';
+    const opencodeAgent = auto?.agent ?? normalizeOpenCodeAgent(
       executor,
       mode,
       (input.fromUi ? input.opencodeAgent : undefined) || settings.opencodeAgent || '',
@@ -944,11 +973,12 @@ export class SupervisorCoordinator {
 
     const now = Date.now();
     const record: DispatchRecord = {
-      dispatchId,
+      dispatchId, automation:auto, batchId:input.batchId,
       conversationId,
       parentDispatchId: input.parentDispatchId || '',
       requestHash: requestKey,
       needsWorkspaceConfirmation: outOfWorkspaceNeedsConfirm,
+      requestedExecutor,
       executor,
       status: executor ? 'running' : 'pending',
       mode,
@@ -958,7 +988,7 @@ export class SupervisorCoordinator {
       sourceCwd: activeCwd,
       workdir: activeCwd,
       workspaceKind: 'in-place',
-      workspaceModeRequested: input.workspaceMode || '',
+      workspaceModeRequested: auto?.workspace || input.workspaceMode || '',
       baseCommit: '',
       model,
       effort,
@@ -994,6 +1024,7 @@ export class SupervisorCoordinator {
         dispatchId,
         conversationId,
         executor: '',
+        requestedExecutor,
         status: 'pending',
         replayed: false,
         workdir: activeCwd,
@@ -1003,7 +1034,7 @@ export class SupervisorCoordinator {
         nativeSessionId: '',
         receiptFile: receiptFileName(dispatchId),
         message: outOfWorkspaceNeedsConfirm
-          ? `派单 ${dispatchId} 目标目录（${activeCwd}）位于当前工作区之外，已暂停等待用户在 Agent监管器 侧边栏点击确认执行器后启动。`
+          ? directoryAuthorizationMessage(dispatchId, activeCwd, requestedExecutor)
           : `派单 ${dispatchId} 已创建，等待用户在 Agent监管器 侧边栏选择 Codex 或 OpenCode 后启动。`,
       };
     }
@@ -1027,6 +1058,7 @@ export class SupervisorCoordinator {
       record.sourceCwd = plan.sourceCwd;
       record.workdir = plan.workdir;
       record.workspaceKind = plan.workspaceKind;
+      record.worktreeIdentity = plan.worktreeIdentity;
       record.baseCommit = plan.baseCommit;
       createdWorktree = plan.workspaceKind === 'worktree';
     }
@@ -1036,6 +1068,7 @@ export class SupervisorCoordinator {
       attachments = this.createDispatchWithAttachments(record, uploads, settings);
     } catch (error) {
       if (createdWorktree) {
+        assertWorktreeIdentity(record);
         removeWorktreeIfManaged(this.store.dataDir, record.workdir, record.sourceCwd);
       }
       throw error;
@@ -1090,6 +1123,7 @@ export class SupervisorCoordinator {
       };
     }
 
+    checkRequestedExecutor(rec, executor);
     const safeSourceCwd = rec.sourceCwd ? this.assertSafeCwd(rec.sourceCwd, rec.conversationId) : '';
     if (!safeSourceCwd || safeSourceCwd !== rec.sourceCwd || !isExistingDir(safeSourceCwd)) {
       throw new Error('待确认的工作目录已变化，请重新派单。');
@@ -1098,10 +1132,12 @@ export class SupervisorCoordinator {
       this.store.updateDispatch(did, d => { d.needsWorkspaceConfirmation = true; });
       throw new Error('工作目录已不在当前授权范围，请核对面板中的目录后重新确认。');
     }
-    const attachments = loadInitialAttachments(this.store.dataDir, did);
     const settings = this.store.getChatSettings(rec.conversationId);
     checkSettings(settings, settingsRevision);
-    const effectiveWsMode: WorkspaceMode = settings.workspaceMode || 'auto';
+    const auto = rec.automation;
+    if (auto) await this.automation.checkLaunch(auto, safeSourceCwd, settings);
+    const attachments = loadInitialAttachments(this.store.dataDir, rec);
+    const effectiveWsMode: WorkspaceMode = auto?.workspace || settings.workspaceMode || 'auto';
     const activeWriteDirs = this.store
       .listRunningDispatches()
       .filter((d) => d.mode === 'write')
@@ -1116,10 +1152,9 @@ export class SupervisorCoordinator {
       activeWriteDirs,
     });
 
-    // Always resolve model & effort from the user's CURRENT side-pane settings when confirming.
-    const model = this.resolveModel(executor, settings);
-    const effort = this.resolveEffort(executor, settings);
-    const opencodeAgent = normalizeOpenCodeAgent(executor, rec.mode, settings.opencodeAgent);
+    const model = auto?.model ?? this.resolveModel(executor, settings);
+    const effort = auto?.effort ?? this.resolveEffort(executor, settings);
+    const opencodeAgent = auto?.agent ?? normalizeOpenCodeAgent(executor, rec.mode, settings.opencodeAgent);
 
     let updated: DispatchRecord;
     try {
@@ -1127,22 +1162,22 @@ export class SupervisorCoordinator {
         const result = this.store.updateDispatch(did, d => {
           checkInstance(d.instanceId, rec.instanceId);
           if (d.status !== 'pending') throw new Error('此派单已被处理，请刷新面板。');
+          checkRequestedExecutor(d, executor);
           checkSettings(this.store.getChatSettings(rec.conversationId), settings.updatedMs);
+          if (d.batchId) this.automation.batches.assertCanLaunch(did, d.batchId, d.instanceId!);
           d.executor = executor;
           d.status = 'running';
           d.sourceCwd = plan.sourceCwd;
           d.workdir = plan.workdir;
           d.workspaceKind = plan.workspaceKind;
+          d.worktreeIdentity = plan.worktreeIdentity;
           d.baseCommit = plan.baseCommit;
           d.model = model;
           d.effort = effort;
           d.codexSpeed = settings.codexSpeed;
-          d.codexSandbox = settings.codexSandbox;
-          d.codexApproval = settings.codexApproval;
+          d.codexSandbox = auto?.codexSandbox ?? settings.codexSandbox;
+          d.codexApproval = auto?.codexApproval ?? settings.codexApproval;
           d.opencodeAgent = opencodeAgent;
-          if (!d.attachmentNames?.length && attachments.length > 0) {
-            d.attachmentNames = attachments.map((a) => a.name);
-          }
           d.startedMs = Date.now();
           d.nativeOwned = true;
           d.needsWorkspaceConfirmation = false;
@@ -1150,14 +1185,19 @@ export class SupervisorCoordinator {
           this.checkWriteConflict(d);
         });
         if (!result) throw new Error('待确认任务已不存在。');
-        this.store.saveChatSettings(rec.conversationId, { executor });
+        if (!rec.requestedExecutor && !this.automation.policy().enabled) {
+          this.store.saveChatSettings(rec.conversationId, { executor });
+        }
         if (rememberDirectory && scope?.fromUi && rec.needsWorkspaceConfirmation) {
           this.authorizeUserDir(rec.conversationId, safeSourceCwd);
         }
         return result;
       });
     } catch (error) {
-      if (plan.workspaceKind === 'worktree') removeWorktreeIfManaged(this.store.dataDir, plan.workdir, plan.sourceCwd);
+      if (plan.workspaceKind === 'worktree') {
+        assertWorktreeIdentity(plan);
+        removeWorktreeIfManaged(this.store.dataDir, plan.workdir, plan.sourceCwd);
+      }
       throw error;
     }
     this.launchExecutor(updated, attachments);
@@ -1227,14 +1267,24 @@ export class SupervisorCoordinator {
       opts.dispatchId !== undefined
         ? assertValidDispatchId(opts.dispatchId)
         : `task-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
-    const requestKey = requestHash(parentId, opts.reply, opts.attachments);
+    const requestKey = requestHash([
+      'continue', callerScope.conversationId, callerCwd, parentId, initialParent.instanceId,
+      initialParent.executor, initialParent.mode, opts.slashCommand?.name, opts.slashCommand?.text,
+      opts.notifyParent !== false,
+      ...(opts.fromUi ? [opts.model, opts.effort, opts.codexSpeed, opts.codexSandbox,
+        opts.codexApproval, opts.opencodeAgent] : []),
+    ], opts.reply, opts.attachments);
     const existing = this.store.getDispatch(childId);
     if (existing) {
       if (!this.matchesConversationAndDir(existing, callerScope.conversationId, callerCwd)) {
         throw new Error('该 dispatch_id 已被其他对话或工作目录占用，已拒绝跨范围重放。');
       }
-      if (!existing.parentDispatchId || (existing.requestHash ? existing.requestHash !== requestKey :
-          existing.parentDispatchId !== parentId || existing.prompt !== opts.reply || opts.attachments?.length)) {
+      const matching = existing.requestHash?.startsWith('v2:')
+        ? existing.requestHash === requestKey
+        : existing.sourceCwd === callerCwd && existing.executor === initialParent.executor &&
+          existing.nativeSessionId === initialParent.nativeSessionId &&
+          existing.requestHash === legacyRequestHash(parentId, opts.reply, opts.attachments);
+      if (!existing.parentDispatchId || !matching) {
         throw new Error('续跑 ID 已用于不同的请求。');
       }
       return {
@@ -1254,19 +1304,33 @@ export class SupervisorCoordinator {
     }
 
     if (parent.status === 'running') throw new Error('该会话仍在运行，请使用 steer_task 进行中途插队。');
+    if (!initialParent.nativeSessionId || !parent.nativeSessionId) {
+      throw new Error('原生会话尚未建立，无法续跑。请核对任务后新建派单。');
+    }
     if (initialParent.workspaceKind === 'discarded' || parent.workspaceKind === 'discarded') {
       throw new Error('原 Worktree 已清理。请核对目标目录后新建会话。');
     }
+    assertWorktreeIdentity(parent);
     if (parent.compactingState === 'running' || this.compactingInFlight.has(parent.dispatchId)) {
       throw new Error('该会话正在压缩，请等待完成后再续跑。');
     }
     const conversationId = parent.conversationId;
     const settings = this.store.getChatSettings(conversationId);
     checkSettings(settings, opts.settingsRevision);
+    const auto = parent.automation;
+    if (!opts.fromUi && !auto && this.automation.policy().enabled) {
+      throw new Error('该原生会话由手动设置创建，请在面板中继续或新建受限任务组。');
+    }
+    if (auto) {
+      this.automation.check(auto, {conversationId,cwd:parent.sourceCwd});
+      if (!opts.fromUi && this.automation.policy().confirmEach) throw new Error('已启用逐组确认，请在面板中续聊或新建任务组。');
+      if (opts.slashCommand) throw new Error('自动任务不能切换到斜杠命令，请另建会话。');
+    }
     const sourceCwd = parent.sourceCwd;
     if (!opts.fromUi && !this.isDirAuthorized(sourceCwd, conversationId, true)) {
       throw new Error('原任务的目录不在当前授权范围内。请在面板中继续，或重新派单并确认目录。');
     }
+    if (auto) await this.automation.checkLaunch(auto, sourceCwd, settings);
     const workdir = parent.workdir || sourceCwd;
     if (!isExistingDir(workdir) || normalizeDirPath(workdir) !== workdir) {
       throw new Error('原会话工作目录已删除或已变化，请在正确目录中重新派单。');
@@ -1291,6 +1355,7 @@ export class SupervisorCoordinator {
       sourceCwd,
       workdir,
       workspaceKind,
+      worktreeIdentity: parent.worktreeIdentity,
       workspaceModeRequested: '',
       baseCommit,
       model: opts.fromUi && opts.model !== undefined ? opts.model.trim() : this.resolveModel(executor, settings),
@@ -1328,6 +1393,15 @@ export class SupervisorCoordinator {
       notifyParent: opts.notifyParent !== false,
     };
 
+    if (auto) {
+      child.automation = auto;
+      child.model = auto.model;
+      child.effort = auto.effort;
+      child.codexSpeed = parent.codexSpeed;
+      child.codexSandbox = auto.codexSandbox;
+      child.codexApproval = auto.codexApproval;
+      child.opencodeAgent = auto.agent;
+    }
     enforceReadOnly(child);
     // Old releases rewrote discarded worktree records as in-place sessions.
     // The native session cannot be safely moved to another working directory.
@@ -1337,7 +1411,7 @@ export class SupervisorCoordinator {
     const attachments = this.createDispatchWithAttachments(child, uploads, settings, {
       original: initialParent, latest: parent, automatic: opts.automatic,
     });
-    this.launchExecutor(child, attachments, parent.nativeSessionId || undefined, opts.slashCommand);
+    this.launchExecutor(child, attachments, parent.nativeSessionId, opts.slashCommand);
     this.writeReceiptArtifact(child);
 
     const notifierReady = Boolean(this.store.getActiveNotifierListener());
@@ -1381,6 +1455,13 @@ export class SupervisorCoordinator {
     this.assertRecordScope(rec, { conversationId: opts.conversationId, cwd: opts.cwd, fromUi: opts.fromUi });
     if (!opts.message?.trim() && !opts.attachments?.length) throw new Error('请输入消息或添加附件。');
     validateAttachments(opts.attachments);
+    if (!opts.fromUi && !rec.automation && this.automation.policy().enabled) {
+      throw new Error('该会话未使用自动调度授权，请在面板中追加消息。');
+    }
+    if (rec.automation) {
+      this.automation.check(rec.automation, {conversationId:rec.conversationId,cwd:rec.sourceCwd});
+      if (!opts.fromUi && this.automation.policy().confirmEach) throw new Error('已启用逐组确认，请在面板中追加消息。');
+    }
     const settings = this.store.getChatSettings(rec.conversationId);
     checkSettings(settings, opts.settingsRevision);
     if (rec.status === 'running' && rec.executor === 'codex' && rec.mode === 'write' && settings.codexSandbox === 'read-only') {
@@ -1395,7 +1476,8 @@ export class SupervisorCoordinator {
       const codex = this.activeCodex.get(did);
       const openCode = this.activeOpenCode.get(did);
       if (!codex && !openCode) throw new Error('当前执行器尚未就绪，请稍后重试。');
-      const batch = saveAttachments(this.store.dataDir, rec.dispatchId, uploads, false);
+      assertWorktreeIdentity(rec);
+      const batch = saveAttachments(this.store.dataDir, rec, uploads, false);
       const message = opts.message.trim() || !uploads.length ? opts.message : '请查看本条消息中的附件。';
       const mode = openCode && opts.deliveryMode === 'queue' ? 'queue' : 'steer';
       const res = codex
@@ -1445,16 +1527,26 @@ export class SupervisorCoordinator {
     dispatchId: string,
     reason = '',
     scope?: CallScope,
+    expectedBatchId?: string,
   ): Promise<{ ok: boolean; status: string; stopping?: boolean }> {
     const did = assertValidDispatchId(dispatchId);
     this.requireScope(scope);
     const rec = this.liveTasks.get(did) || this.store.getDispatch(did);
     if (!rec) throw new Error(`找不到派单：${did}`);
-    this.assertRecordScope(rec, scope);
+    if (expectedBatchId !== undefined) {
+      // A registered group can still be stopped after its directory moves.
+      // Only the scheduler supplies this binding; it grants no file access.
+      if (!scope?.expectedInstanceId || rec.batchId !== expectedBatchId ||
+          rec.conversationId !== scope.conversationId || rec.sourceCwd !== scope.cwd) {
+        throw new Error('任务组成员或所属目录已变化，未停止其他任务。');
+      }
+    } else this.assertRecordScope(rec, scope);
+    checkInstance(rec.instanceId, scope?.expectedInstanceId);
     if (rec.status === 'pending') {
       const cancelled = this.store.withWriteLock(() => this.store.updateDispatch(did, (d) => {
         checkInstance(d.instanceId, rec.instanceId);
         if (d.status !== 'pending') throw new Error('派单已启动，请刷新后再停止。');
+        this.store.queueAttachmentCleanup(d);
         d.status = 'aborted';
         d.endedMs = Date.now();
         d.error = reason || '用户撤销了待派任务';
@@ -1462,7 +1554,7 @@ export class SupervisorCoordinator {
       if (cancelled) this.writeReceiptArtifact(cancelled);
       this.store.expireQuestionsForDispatch(did);
       this.store.cancelPendingNotificationsForDispatch(did);
-      removeDispatchAttachments(this.store.dataDir, did);
+      this.store.retryAttachmentCleanup();
       return { ok: true, status: 'aborted', stopping: false };
     }
     if (rec.status !== 'running') {
@@ -1525,6 +1617,9 @@ export class SupervisorCoordinator {
     }
     const active = q.executor === 'codex' ? this.activeCodex.get(q.dispatchId) : this.activeOpenCode.get(q.dispatchId);
     if (!active) throw new Error('请在发起任务的窗口中处理此审批或提问。');
+    if (dispatchRec && answers !== 'decline' && answers !== 'reject' && answers !== 'cancel') {
+      assertWorktreeIdentity(dispatchRec);
+    }
     this.answering.add(questionId);
     try {
       if (!await active.answerQuestion(questionId, answers)) {
@@ -1637,6 +1732,7 @@ export class SupervisorCoordinator {
       if (this.compactingInFlight.has(did) || latest.compactingState === 'running') {
         return {state:'running',message:'该会话正在压缩上下文，请稍候。'};
       }
+      assertWorktreeIdentity(latest);
       this.store.assertSessionsFree([latest]);
       if (active && latest.executor === 'codex') {
         this.queuedCompactions.add(did);
@@ -1726,6 +1822,7 @@ export class SupervisorCoordinator {
       if (!rec?.nativeSessionId || !rec.executor) throw new Error('找不到可分叉的原生会话。');
       this.assertRecordScope(rec,scope);
       if (rec.workspaceKind === 'discarded') throw new Error('原 Worktree 已清理，无法分叉，请新建会话。');
+      assertWorktreeIdentity(rec);
       return {rec,token:this.store.claimSession(rec,'fork')};
     });
     try {
@@ -1737,9 +1834,9 @@ export class SupervisorCoordinator {
       const now = Date.now();
       this.store.createDispatch({
         dispatchId:newDispatchId, parentDispatchId:did, conversationId:rec.conversationId,
-        executor:rec.executor, mode:rec.mode, sourceCwd:rec.sourceCwd, workdir:rec.workdir,
+        executor:rec.executor, automation:rec.automation, mode:rec.mode, sourceCwd:rec.sourceCwd, workdir:rec.workdir,
         workspaceKind:rec.workspaceKind, workspaceModeRequested:rec.workspaceModeRequested,
-        baseCommit:rec.baseCommit, model:rec.model, effort:rec.effort, codexSandbox:rec.codexSandbox,
+        worktreeIdentity:rec.worktreeIdentity, baseCommit:rec.baseCommit, model:rec.model, effort:rec.effort, codexSandbox:rec.codexSandbox,
         codexApproval:rec.codexApproval, codexSpeed:rec.codexSpeed, opencodeAgent:rec.opencodeAgent,
         status:'completed', title:('[分叉] ' + rec.title).slice(0,72), prompt:'分叉会话',
         nativeSessionId:newSessionId, nativeTurnId:'', nativeOwned:true, notifyParent:false,
@@ -1790,6 +1887,7 @@ export class SupervisorCoordinator {
       return { ok: true, childDispatchId: child.dispatchId, message: child.message };
     }
     if (rec.mode === 'read-only') throw new Error('只读会话不能执行文件回滚。');
+    if (rec.worktreeIdentity) assertWorktreeIdentity(rec);
     const action = opts.action === 'revert_preview' ? 'preview' : opts.action === 'revert_stage' ? 'stage'
       : opts.action === 'revert_commit' ? 'commit' : 'clear';
     const target = rec.nativeTurnId;
@@ -1815,6 +1913,7 @@ export class SupervisorCoordinator {
     });
     try {
       const authorize = (view: RevertState) => {
+        if (rec.worktreeIdentity) assertWorktreeIdentity(rec);
         const held = this.store.pendingRevert(sid);
         if (view.staged !== Boolean(held) || view.messageId !== target ||
             (!view.changes.length && action !== 'clear')) throw new Error('回滚目标已变化，请重新核对。');
@@ -1988,6 +2087,8 @@ export class SupervisorCoordinator {
     if (rec.workspaceKind !== 'worktree') {
       return { ok: false, appliedFiles: [], message: '该任务并非运行在隔离 Worktree 中。' };
     }
+    // Older records can still use the independent Git checks and signed preview.
+    if (rec.worktreeIdentity) assertWorktreeIdentity(rec);
     // Protect running child turns sharing this worktree or nativeSessionId lineage!
     const runningAll = [
       ...this.store.listRunningDispatches(),
@@ -2078,9 +2179,11 @@ export class SupervisorCoordinator {
       return row.executor === 'codex' ? this.codex.deleteNativeSession(row.nativeSessionId)
         : this.opencode.deleteNativeSession(row.nativeSessionId, eligible);
     }, row => {
-      removeDispatchAttachments(this.store.dataDir, row.dispatchId);
       this.removeReceiptArtifact(row);
       this.clearTaskRuntime(row.dispatchId);
+    }).then(result => {
+      this.automation.batches.prune(result.deletedInstanceIds);
+      return result;
     });
   }
 
@@ -2105,7 +2208,7 @@ export class SupervisorCoordinator {
   }
 
   async deleteTask(dispatchId: string, _cleanupWorktree = false, deleteNative = false, scope?: CallScope,
-    previewFingerprint?: string): Promise<{ ok: boolean; deletedNative: boolean; message: string }> {
+    previewFingerprint?: string): Promise<{ ok: boolean; deletedNative: boolean; deletedInstanceIds: string[]; message: string }> {
     const did = assertValidDispatchId(dispatchId);
     const required = this.requireScope(scope);
     const result = await this.runCleanup(() => {
@@ -2126,7 +2229,8 @@ export class SupervisorCoordinator {
       return { ...preview.plan, rows };
     },deleteNative);
     if (result.failed.length) throw new Error(result.message);
-    return { ok: true, deletedNative: Boolean(result.deletedCodexNative || result.deletedOpenCodeNative), message:result.message };
+    return { ok: true, deletedNative: Boolean(result.deletedCodexNative || result.deletedOpenCodeNative),
+      deletedInstanceIds: result.deletedInstanceIds, message:result.message };
   }
 
   // A preview belongs to one server and one panel scope. Streamed text/timestamps can
@@ -2187,6 +2291,8 @@ export class SupervisorCoordinator {
       const session = {
         dispatchId: t.dispatchId,
         executor: t.executor,
+        ...(t.status === 'pending' && t.needsWorkspaceConfirmation
+          ? { needsWorkspaceConfirmation:true, requestedExecutor:t.requestedExecutor } : {}),
         title: t.title,
         cwd: t.sourceCwd || t.workdir,
         status: t.status,
@@ -2210,6 +2316,7 @@ export class SupervisorCoordinator {
     cleanupWorktrees?: boolean;
   }): Promise<{
     deletedDispatches: number;
+    deletedInstanceIds: string[];
     deletedCodexNative: number;
     deletedOpenCodeNative: number;
     skippedRunning: number;
@@ -2326,10 +2433,10 @@ export class SupervisorCoordinator {
     const focus = !opts.inspectExecutor && focusId && conversationId !== '_global'
       ? this.liveTasks.get(focusId) ?? this.store.dispatchVersion(focusId)
       : null;
-    const inspectedExecutor = opts.inspectExecutor ?? (
-      focus?.executor && this.matchesConversationAndDir(focus, conversationId, activeCwd)
-        ? focus.executor : settings.executor
-    );
+    const focusedExecutor = focus && this.matchesConversationAndDir(focus, conversationId, activeCwd)
+      ? focus.executor || (focus.status === 'pending' ? focus.requestedExecutor : undefined)
+      : undefined;
+    const inspectedExecutor = opts.inspectExecutor ?? focusedExecutor ?? settings.executor;
     const activeExec: Executor = inspectedExecutor === 'opencode' ? 'opencode' : 'codex';
 
     // Active-executor-first inspect: never spawn a ~500MB OpenCode daemon when the user is on Codex
@@ -2352,9 +2459,13 @@ export class SupervisorCoordinator {
       if (this.liveTasks.get(write.dispatchId)?.conversationId === conversationId) write.save();
     }
     const notifierActive = Boolean(this.store.getActiveNotifierListener());
+    const automationPolicy = this.automation.policy();
+    const scope = { conversationId, cwd: activeCwd };
+    const groups = conversationId === '_global' ? [] : this.automation.batches.list(scope);
     // Check a lightweight connection-specific stamp before reading any history.
     // It also invalidates on commits by another process sharing the SQLite DB.
     const fingerprint = crypto.createHmac('sha256', this.previewKey).update(JSON.stringify([
+      automationPolicy.revision, groups.map(group => [group.batchId,group.revision,group.status]),
       conversationId, activeCwd, query, focusId, historyLimit, inspectedExecutor, this.store.changeStamp(conversationId),
       [...this.liveTasks.values()].filter(t => this.matchesConversationAndDir(t,conversationId,activeCwd))
         .map(t => [t.dispatchId,t.revision]),
@@ -2365,6 +2476,7 @@ export class SupervisorCoordinator {
     if (!forceRefresh && opts.lastFingerprint === fingerprint && this.snapshotFocus.has(fingerprint)) {
       return {
         changed: false,
+        automationPolicy, batches: [],
         fingerprint,
         serverTimeMs: Date.now(),
         conversationId,
@@ -2448,6 +2560,8 @@ export class SupervisorCoordinator {
 
     return {
       changed: true,
+      automationPolicy,
+      batches: groups.map(group => this.automation.summarize(scope,group, Math.floor(12000 / groups.length))),
       hasMore,
       fingerprint,
       serverTimeMs: Date.now(),
@@ -2518,7 +2632,7 @@ export class SupervisorCoordinator {
 
   private enqueueCompletionNotification(rec: DispatchRecord): void {
     // Only notify Antigravity when Antigravity itself delegated the task (never interrupt for direct user-to-agent chats)
-    if (rec.notifyParent === false) return;
+    if (rec.notifyParent === false || rec.batchId) return;
     if (!rec.conversationId || rec.conversationId === '_global') return;
     // Never send a callback notification to Antigravity when a task was aborted/stopped by the user.
     if (rec.status === 'aborted') return;
@@ -2854,6 +2968,11 @@ export class SupervisorCoordinator {
   }
 
   private checkWriteConflict(rec: DispatchRecord): void {
+    assertWorktreeIdentity(rec);
+    if (rec.automation) {
+      this.automation.check(rec.automation, {conversationId:rec.conversationId,cwd:rec.sourceCwd});
+      if (!rec.batchId) this.automation.batches.assertCapacity(this.automation.policy());
+    }
     if (rec.status !== 'running') return;
     this.store.assertUpdateIdle(rec.executor);
     this.store.assertSessionsFree([rec]);
@@ -2879,8 +2998,10 @@ export class SupervisorCoordinator {
     target?: {original: DispatchRecord; latest: DispatchRecord; automatic?:boolean},
   ): StoredAttachment[] {
     if (this.closing) throw new Error('监管器正在关闭。');
-    const staged = stageInitialAttachments(this.store.dataDir, rec.dispatchId, uploads);
-    let committed = false;
+    const instanceId = crypto.randomUUID();
+    const staged = stageInitialAttachments(this.store.dataDir, {
+      conversationId: rec.conversationId, dispatchId: rec.dispatchId, instanceId,
+    }, uploads);
     try {
       this.store.withWriteLock(() => {
         // Another window can commit a permission change while we stage files,
@@ -2895,21 +3016,21 @@ export class SupervisorCoordinator {
             throw new Error('原会话已变化，未自动续跑。');
           }
         }
+        if (rec.batchId) this.automation.batches.assertCanLaunch(rec.dispatchId,rec.batchId,instanceId);
         this.checkWriteConflict(rec);
-        this.store.createDispatch(rec);
-        if (!rec.parentDispatchId && rec.executor && settings.executor === 'ask') {
+        this.store.createDispatch(rec, instanceId);
+        if (!rec.automation && !rec.parentDispatchId && rec.executor && settings.executor === 'ask' &&
+            !this.automation.policy().enabled) {
           this.store.saveChatSettings(rec.conversationId, { executor: rec.executor });
         }
         // Only rename staged files inside the transaction. A second window
         // must never see a pending dispatch with an incomplete manifest.
-        if (staged) {
-          commitStagedAttachments(staged);
-          committed = true;
-        }
+        if (staged) commitStagedAttachments(staged);
       });
       return staged?.files || [];
     } catch (error) {
-      if (staged) removeAttachments(committed ? staged.directory : staged.temporary);
+      // No other dispatch, even a concurrent retry, shares this instance directory.
+      if (staged) removeAttachments(path.dirname(staged.directory));
       throw error;
     }
   }
@@ -2986,7 +3107,8 @@ export class SupervisorCoordinator {
       this.clearTaskRuntime(did);
       this.queuedCompactions.delete(did);
       this.writeReceiptArtifact(updated);
-      if (updated.notifyParent !== false && status !== 'aborted') this.notifySidecar();
+      if (!this.closing && (updated.batchId || this.store.batchRows.isBusy())) this.automation.batches.wake();
+      if (!updated.batchId && updated.notifyParent !== false && status !== 'aborted') this.notifySidecar();
       if (queued) {
         void this.compactContext(did, 'start', { conversationId: rec.conversationId, cwd: rec.sourceCwd || rec.workdir })
           .catch(err => console.error('[agent-supervisor] 排队的压缩未启动',String(err)));
@@ -3019,6 +3141,13 @@ export class SupervisorCoordinator {
     slashCommand?: { name: string; text: string },
   ): void {
     const did = rec.dispatchId;
+    // CLI initialization can take seconds. Recheck the original grant after
+    // that asynchronous handshake, just before handing over the prompt.
+    const auto = rec.automation;
+    const assertBeforePrompt = auto || rec.workspaceKind === 'worktree' ? () => {
+      assertWorktreeIdentity(rec);
+      if (auto) this.automation.check(auto,{conversationId:rec.conversationId,cwd:rec.sourceCwd});
+    } : undefined;
     this.liveTasks.set(did, structuredClone(rec));
     if (rec.workspaceKind !== 'plain') this.gitReviews.set(did, startGitReview(rec.workdir));
     this.initStreamVersions(did);
@@ -3067,7 +3196,7 @@ export class SupervisorCoordinator {
     if (rec.executor === 'codex') {
       const dispatchedPrompt = buildDispatchedPrompt({
         executor: 'codex',
-        prompt: rec.prompt,
+        prompt: automationPrompt(rec.prompt,rec.automation),
         mode: rec.mode,
         notifyParent: rec.notifyParent,
       });
@@ -3075,6 +3204,10 @@ export class SupervisorCoordinator {
         {
           dispatchId: did,
           prompt: dispatchedPrompt,
+          permissionProfile: rec.automation?.permission,
+          assertBeforePrompt,
+          inheritedPermissions: rec.automation ? this.store.getChatSettings(rec.conversationId) : undefined,
+          permissionCwd: rec.automation ? rec.sourceCwd : undefined,
           gitReview: this.gitReviews.has(did),
           attachments,
           workdir: rec.workdir,
@@ -3172,7 +3305,7 @@ export class SupervisorCoordinator {
     if (rec.executor === 'opencode') {
       const dispatchedPrompt = buildDispatchedPrompt({
         executor: 'opencode',
-        prompt: rec.prompt,
+        prompt: automationPrompt(rec.prompt,rec.automation),
         mode: rec.mode,
         notifyParent: rec.notifyParent,
       });
@@ -3180,6 +3313,8 @@ export class SupervisorCoordinator {
         {
           dispatchId: did,
           prompt: dispatchedPrompt,
+          permissionProfile: rec.automation?.permission,
+          assertBeforePrompt,
           gitReview: this.gitReviews.has(did),
           attachments,
           title: rec.title,

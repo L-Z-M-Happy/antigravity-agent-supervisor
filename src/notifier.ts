@@ -1,7 +1,7 @@
 /**
  * Agent监管器 Event-Driven Completion Notifier Sidecar.
  * Wakes the originating Antigravity conversation ONLY when a Codex or OpenCode
- * task completes, fails, aborts, or requires user approval/input — zero polling tokens!
+ * task completes, fails, or requires user approval/input — zero polling tokens!
  */
 import { ProcessManager } from './process-manager.js';
 import dgram from 'node:dgram';
@@ -131,8 +131,9 @@ async function processQueue(): Promise<void> {
         cursor = { createdMs: last.createdMs, id: last.id };
         for (const item of pending) {
           if (shuttingDown || deliveredThisTick >= maxDeliveriesPerTick) break;
-          // Never notify Antigravity about aborted/stopped tasks (including already-queued notifications).
-          if (item.kind === 'aborted' || store.getDispatchStatus(item.dispatchId) === 'aborted') {
+          // A stopped member does not invalidate its siblings' results.
+          const group = item.id.startsWith('batch:');
+          if (item.kind === 'aborted' || (!group && store.getDispatchStatus(item.dispatchId) === 'aborted')) {
             store.cancelNotification(item.id);
             idleSince.delete(item.conversationId);
             continue;
@@ -173,9 +174,11 @@ async function processQueue(): Promise<void> {
           if (!lease) {
             continue;
           }
+          // Cleanup or retry can withdraw an already claimed report.
+          if (group && !store.notificationClaimActive(item.id, lease)) continue;
           if (
             item.kind === 'aborted' ||
-            store.getDispatchStatus(item.dispatchId) === 'aborted' ||
+            (!group && store.getDispatchStatus(item.dispatchId) === 'aborted') ||
             (item.id.startsWith('q:') && !store.isQuestionOpen(item.id.slice(2)))
           ) {
             store.cancelNotification(item.id);

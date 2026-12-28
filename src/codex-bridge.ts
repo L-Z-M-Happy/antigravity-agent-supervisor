@@ -10,11 +10,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { countPatchStats, resolveExecutable, resolveExecutableAsync } from './workspace.js';
 import { appendFileReferences, type StoredAttachment } from './attachments.js';
 import {
-  extractPlanUpdateFromText,
+  createPlanTracker,
   normalizePlanSteps,
 } from './plan-utils.js';
 import { isValidCodexThreadId } from './validation.js';
+import type { PermissionProfile } from './automation-types.js';
+import { assertCodexWriteDefaults, specialCodexMode } from './automation.js';
 import type {
+  ChatSettings,
   CodexApproval,
   CodexQuota,
   CodexSandbox,
@@ -71,6 +74,10 @@ export interface CodexTurnOptions {
   speed?: CodexSpeed;
   sandbox?: CodexSandbox;
   approval?: CodexApproval;
+  permissionProfile?: PermissionProfile;
+  assertBeforePrompt?: () => void;
+  inheritedPermissions?: Pick<ChatSettings, 'codexSandbox' | 'codexApproval'>;
+  permissionCwd?: string;
   resumeSessionId?: string;
   gitReview?: boolean;
 }
@@ -173,6 +180,22 @@ function effectiveConfigSetting(config: Record<string, unknown>, key: string): s
   return typeof val === 'string' && val.trim() ? val.trim() : null;
 }
 
+type RpcCall = (method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<unknown>;
+
+async function readConfig(call: RpcCall, cwd: string): Promise<Record<string, unknown> | undefined> {
+  const raw = await call('config/read', { cwd, includeLayers: false }, 12_000) as { config?: Record<string, unknown> };
+  const config = raw?.config;
+  return config && typeof config === 'object' && !Array.isArray(config) ? config : undefined;
+}
+
+function permissionDefaults(config?: Record<string, unknown>) {
+  return {
+    codexConfigVerified: !!config,
+    defaultSandbox: config ? effectiveConfigSetting(config, 'sandbox_mode') : null,
+    defaultApproval: config ? effectiveConfigSetting(config, 'approval_policy') : null,
+  };
+}
+
 function resolveSandboxPolicy(opts: CodexTurnOptions) {
   // Read-only is an upper bound, including when resuming a writable thread.
   if (opts.mode === 'read-only' || opts.sandbox === 'read-only') {
@@ -182,6 +205,61 @@ function resolveSandboxPolicy(opts: CodexTurnOptions) {
   // Sandbox and approval are independent. Omit inherited policies so Codex resolves them.
   const approvalPolicy = opts.approval === 'inherit' ? undefined : opts.approval;
   return { sandbox, approvalPolicy };
+}
+
+// Apply per-thread restrictions only; never edit the user's CLI configuration.
+// In particular, the CLI can otherwise inherit automatic approval review and
+// writable roots outside of the supervised checkout, including temporary dirs.
+const automatedThreadConfig = {
+  'features.multi_agent': false,
+  'features.apps': false,
+  'features.plugins': false,
+  'sandbox_workspace_write.exclude_tmpdir_env_var': true,
+  'sandbox_workspace_write.exclude_slash_tmp': true,
+  'sandbox_workspace_write.network_access': false,
+  'sandbox_workspace_write.writable_roots': [],
+};
+
+interface ThreadAck {
+  thread: { id: string };
+  cwd?: string;
+  model?: string;
+  reasoningEffort?: string | null;
+  approvalPolicy?: unknown;
+  approvalsReviewer?: string;
+  sandbox?: {
+    type: string;
+    networkAccess?: boolean;
+    writableRoots?: string[];
+    excludeTmpdirEnvVar?: boolean;
+    excludeSlashTmp?: boolean;
+  };
+}
+
+function verifyAutomatedThread(opts: CodexTurnOptions, response: ThreadAck): void {
+  if (specialCodexMode(opts.effort || response.reasoningEffort || '')) {
+    throw new Error('Codex 自动调度不能启用 ultra 或 persistent，请改用普通推理档。');
+  }
+  if (opts.effort && response.reasoningEffort !== opts.effort) {
+    throw new Error('Codex 未确认自动任务的思考强度，已阻止发送。');
+  }
+  const sandbox = response.sandbox;
+  const readOnly = opts.permissionProfile === 'read-only';
+  const auto = opts.permissionProfile === 'workspace-auto';
+  const validApproval = readOnly || auto
+    ? opts.approval === 'never'
+    : opts.permissionProfile === 'workspace-safe' && (opts.approval === 'on-request' || opts.approval === 'untrusted');
+  if (!validApproval || response.approvalPolicy !== opts.approval || response.approvalsReviewer !== 'user' ||
+      opts.mode !== (readOnly ? 'read-only' : 'write') || opts.sandbox !== (readOnly ? 'read-only' : 'workspace-write') ||
+      sandbox?.networkAccess !== false || (readOnly ? sandbox.type !== 'readOnly' :
+        sandbox.type !== 'workspaceWrite' || !Array.isArray(sandbox.writableRoots) || sandbox.writableRoots.length ||
+        !sandbox.excludeSlashTmp || !sandbox.excludeTmpdirEnvVar)) {
+    throw new Error('Codex 未确认自动任务的沙盒或审批策略，已阻止发送。');
+  }
+  if (!opts.model || response.model !== opts.model || !response.cwd ||
+      fs.realpathSync(response.cwd) !== fs.realpathSync(opts.workdir)) {
+    throw new Error('Codex 未确认指定模型或工作目录，已阻止发送。');
+  }
 }
 
 type CodexPendingQuestion =
@@ -449,6 +527,12 @@ export class CodexBridge {
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as CodexInspectResult;
       if (!parsed || typeof parsed !== 'object' || !parsed.status || !Array.isArray(parsed.models)) return;
       if (!('directory' in parsed) || parsed.directory !== this.inspectDirectory) return;
+      if (parsed.status.codexConfigVerified !== true) {
+        // Refresh legacy catalogs promptly, while retaining their model list
+        // for the first paint and preventing fallback values from authorizing writes.
+        if (parsed.status.codexConfigVerified === undefined) parsed.fetchedAtMs = 0;
+        Object.assign(parsed.status, permissionDefaults());
+      }
       if (typeof parsed.fetchedAtMs !== 'number') parsed.fetchedAtMs = 0;
       this.cachedInspect = parsed;
       if (parsed.quota && (!this.cachedQuota || parsed.quota.updatedMs > this.cachedQuota.updatedMs)) this.cachedQuota = parsed.quota;
@@ -656,6 +740,16 @@ export class CodexBridge {
       fn();
     }, delayMs);
     this.deferredBgTimer.unref?.();
+  }
+
+  /** Fresh, scoped check for inherited automation permissions. No quota or model list. */
+  async readPermissionDefaults(cwd: string): Promise<Pick<ExecutorStatus, 'defaultSandbox' | 'defaultApproval' | 'codexConfigVerified'>> {
+    if (!cwd || !fs.existsSync(cwd)) throw new Error('Codex 工作目录不可用，无法核实默认权限。');
+    try {
+      return await this.withRpcSession(cwd, async call => permissionDefaults(await readConfig(call, cwd)));
+    } catch {
+      throw new Error('无法读取 Codex 默认权限，已阻止自动写入。请检查本机 CLI 配置。');
+    }
   }
 
   async inspect(
@@ -884,12 +978,7 @@ export class CodexBridge {
           }
           return models;
         })();
-        const configPromise = (
-          call('config/read', {
-            cwd: cwd && fs.existsSync(cwd) ? cwd : os.homedir(),
-            includeLayers: false,
-          }) as Promise<{ config?: Record<string, unknown> }>
-        ).catch(() => ({ config: {} as Record<string, unknown> }));
+        const configPromise = readConfig(call, cwd || os.homedir()).catch(() => undefined);
 
         // Reuse the SAME codex app-server session to fetch quota in parallel (avoiding a 2nd child spawn!),
         // bounded by a short grace wait after models/config finish so slow networks never stall inspect().
@@ -915,15 +1004,13 @@ export class CodexBridge {
           this.quotaLastAttemptMs = Date.now();
         }
         if (shouldFetchQuota && !freshQuota) onMissingQuota();
-        const config: Record<string, unknown> = cfgRes?.config || {};
+        const config = cfgRes ?? {};
 
         const defaultModel =
           effectiveConfigSetting(config, 'model') || models.find((m) => m.isDefault)?.id || models[0]?.id || null;
         const defaultEffort = effectiveConfigSetting(config, 'model_reasoning_effort') || 'medium';
         const rawTier = effectiveConfigSetting(config, 'service_tier');
         const defaultSpeed = rawTier === 'fast' || rawTier === 'priority' ? 'fast' : 'standard';
-        const defaultSandbox = effectiveConfigSetting(config, 'sandbox_mode') || 'workspace-write';
-        const defaultApproval = effectiveConfigSetting(config, 'approval_policy') || 'on-request';
 
         return {
           status: {
@@ -933,8 +1020,7 @@ export class CodexBridge {
             defaultModel,
             defaultEffort,
             defaultSpeed,
-            defaultSandbox,
-            defaultApproval,
+            ...permissionDefaults(cfgRes),
           } satisfies ExecutorStatus,
           models,
           quota: freshQuota || this.cachedQuota,
@@ -1001,20 +1087,7 @@ export class CodexBridge {
     };
     let stderrBuf = '';
     let interruptTimer: NodeJS.Timeout | null = null;
-    let hasNativePlan = false;
-    let lastPlanSig = '';
-    let currentPlanSteps: PlanStep[] = [];
-
-    const emitPlan = (steps: PlanStep[], isNative: boolean, explanation?: string) => {
-      if (!steps.length) return;
-      if (!isNative && hasNativePlan) return;
-      if (isNative) hasNativePlan = true;
-      const sig = JSON.stringify({ steps, explanation: explanation || '' });
-      if (sig === lastPlanSig) return;
-      lastPlanSig = sig;
-      currentPlanSteps = steps;
-      callbacks.onPlanUpdate?.(steps, explanation);
-    };
+    const plans = createPlanTracker(callbacks.onPlanUpdate);
 
     const send = (msg: Record<string, unknown>): boolean => {
       if (!finished && child.stdin.writable) {
@@ -1075,6 +1148,7 @@ export class CodexBridge {
     const finish = (status: 'completed' | 'aborted' | 'failed', errMsg = '') => {
       if (finished) return;
       finished = true;
+      plans.flush();
       // A rejected request or interrupted process may end without item/completed.
       // Never keep a running action or infer a successful write from item/started.
       for (const key of itemStartMs.keys()) {
@@ -1235,21 +1309,10 @@ export class CodexBridge {
         return;
       }
 
-      if (kind === 'plan') {
+      if (kind === 'plan' || kind === 'agentMessage') {
         const text = String(merged.text || '');
-        if (!hasNativePlan && text) {
-          const steps = extractPlanUpdateFromText(text, currentPlanSteps);
-          if (steps && steps.length >= 2) emitPlan(steps, false);
-        }
-        return;
-      }
-
-      if (kind === 'agentMessage') {
-        const text = String(merged.text || '');
-        if (!hasNativePlan && text) {
-          const steps = extractPlanUpdateFromText(text, currentPlanSteps);
-          if (steps && steps.length >= 2) emitPlan(steps, false);
-        }
+        plans.text(text, key, done);
+        if (kind === 'plan') return;
         if (merged.phase === 'commentary') {
           callbacks.onEvent({
             id: key,
@@ -1269,7 +1332,7 @@ export class CodexBridge {
     const warnedUnsupported = new Set<string>();
     const approvalOptions = [
       { label: '允许本次 (Accept)', value: 'accept', description: '仅允许当前操作' },
-      { label: '本会话始终允许', value: 'acceptForSession', description: '本会话内同类操作自动放行' },
+      ...(opts.permissionProfile ? [] : [{ label: '本会话始终允许', value: 'acceptForSession', description: '本会话内同类操作自动放行' }]),
       { label: '拒绝 (Decline)', value: 'decline', description: '拒绝该操作' },
     ];
 
@@ -1382,7 +1445,7 @@ export class CodexBridge {
           details: params,
           options: [
             { label: '允许本次 (turn)', value: 'turn', description: '仅本轮允许所请求的额外权限' },
-            { label: '本会话始终允许 (session)', value: 'session', description: '本会话内允许所请求的额外权限' },
+            ...(opts.permissionProfile ? [] : [{ label: '本会话始终允许 (session)', value: 'session', description: '本会话内允许所请求的额外权限' }]),
             { label: '拒绝 (decline)', value: 'decline', description: '不授予任何额外权限' },
           ],
           allowFreeText: false,
@@ -1579,7 +1642,7 @@ export class CodexBridge {
       } else if (method === 'turn/plan/updated') {
         const steps = normalizePlanSteps(params.plan);
         const explanation = typeof params.explanation === 'string' ? params.explanation : undefined;
-        if (steps.length > 0) emitPlan(steps, true, explanation);
+        plans.plan(steps, true, explanation);
       } else if (method === 'item/plan/delta') {
         const itemId = String(params.itemId || `plan-${Date.now()}`);
         const existing = items.get(itemId) || { id: itemId, type: 'plan', text: '' };
@@ -1625,6 +1688,7 @@ export class CodexBridge {
           for (let i = turnItems.length - 1; i >= 0; i--) {
             const it = turnItems[i];
             if (it.type === 'agentMessage' && it.phase !== 'commentary' && typeof it.text === 'string' && it.text.length > 0) {
+              if (it.text !== finalMessage) plans.text(it.text, String(it.id || ''), true);
               finalMessage = it.text;
               break;
             }
@@ -1694,21 +1758,43 @@ export class CodexBridge {
         }
         send({ method: 'initialized' });
 
+        // Check before supplying thread overrides. The thread response only
+        // confirms our overrides and cannot tell us what defaults they replaced.
+        const source = opts.inheritedPermissions;
+        if (opts.permissionProfile && opts.mode === 'write' && source &&
+            (source.codexSandbox === 'inherit' || source.codexApproval === 'inherit')) {
+          // The original project and its isolated worktree can load different policies.
+          for (const cwd of new Set([opts.permissionCwd || opts.workdir, opts.workdir])) {
+            const config = await readConfig(call, cwd).catch(() => undefined);
+            if (interrupted || finished || this.processes.closing) {
+              finish('aborted');
+              return;
+            }
+            assertCodexWriteDefaults(source, permissionDefaults(config), {
+              mode: opts.mode, codexSandbox: opts.sandbox ?? 'inherit', codexApproval: opts.approval ?? 'inherit',
+            });
+          }
+        }
+
         const threadParams: Record<string, unknown> = {
           cwd: opts.workdir,
         };
         if (sandbox) threadParams.sandbox = sandbox;
         if (approvalPolicy) threadParams.approvalPolicy = approvalPolicy;
         if (opts.model) threadParams.model = opts.model;
+        if (opts.permissionProfile) {
+          threadParams.approvalsReviewer = 'user';
+          threadParams.config = opts.effort
+            ? {...automatedThreadConfig, model_reasoning_effort:opts.effort}
+            : automatedThreadConfig;
+        }
         const effectiveServiceTier =
           opts.speed === 'fast' ? 'fast' : opts.speed === 'standard' ? 'default' : undefined;
         if (effectiveServiceTier) threadParams.serviceTier = effectiveServiceTier;
 
         if (opts.resumeSessionId) threadParams.threadId = opts.resumeSessionId;
         else threadParams.ephemeral = false;
-        const threadRes = await call(opts.resumeSessionId ? 'thread/resume' : 'thread/start', threadParams) as {
-          thread: { id: string }; sandbox?: { type: string }; approvalPolicy?: unknown;
-        };
+        const threadRes = await call(opts.resumeSessionId ? 'thread/resume' : 'thread/start', threadParams) as ThreadAck;
         if (interrupted || finished || this.processes.closing) {
           finish('aborted');
           return;
@@ -1716,6 +1802,7 @@ export class CodexBridge {
         if (!threadRes.thread?.id || (threadId && threadRes.thread.id !== threadId)) {
           throw new Error('Codex 未返回匹配的原生会话 ID。');
         }
+        if (opts.permissionProfile) verifyAutomatedThread(opts, threadRes);
         if (readOnly && ((threadRes.sandbox && threadRes.sandbox.type !== 'readOnly') ||
             (threadRes.approvalPolicy != null && threadRes.approvalPolicy !== 'never'))) {
           throw new Error('Codex 返回的权限与只读保护不符，已阻止启动。');
@@ -1730,7 +1817,11 @@ export class CodexBridge {
         if (opts.effort) turnParams.effort = opts.effort;
         if (approvalPolicy) turnParams.approvalPolicy = approvalPolicy;
         if (readOnly) turnParams.sandboxPolicy = { type: 'readOnly', networkAccess: false };
+        else if (opts.permissionProfile) turnParams.sandboxPolicy = {
+          type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true,
+        };
         if (effectiveServiceTier) turnParams.serviceTier = effectiveServiceTier;
+        opts.assertBeforePrompt?.();
         earlyMessages = [];
         const turnRes = (await call('turn/start', turnParams)) as { turn: { id: string } };
         if (interrupted || finished || this.processes.closing) {
@@ -1822,6 +1913,7 @@ export class CodexBridge {
         if (entry.kind === 'approval') {
           const token = extractSingleAnswerToken(answers);
           const decision = normalizeCodexApprovalDecision(token);
+          if (opts.permissionProfile && decision === 'acceptForSession') throw new Error('自动任务仅支持批准本次操作。');
           if (entry.approvalFormat === 'legacy') {
             result = {
               decision:
@@ -1836,6 +1928,7 @@ export class CodexBridge {
           }
         } else if (entry.kind === 'permission') {
           const decision = normalizeCodexPermissionDecision(extractSingleAnswerToken(answers));
+          if (opts.permissionProfile && decision === 'session') throw new Error('自动任务仅支持批准本轮权限。');
           if (decision === 'decline') {
             result = { permissions: {}, scope: 'turn' };
           } else {

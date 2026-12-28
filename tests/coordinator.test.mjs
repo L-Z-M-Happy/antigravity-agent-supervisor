@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -189,6 +190,57 @@ test('old settings and stale roots do not launch; external authorization must be
   store.saveChatSettings('_global', { codexSandbox: 'workspace-write' });
   const result = c.saveSettings({ scope: 'global', conversationId: '_global', patch: { codexSandbox: 'read-only' } });
   assert.equal(result.settings.codexSandbox, 'read-only');
+});
+
+test('directory approval binds the named CLI across polls and retries without selecting a new default', async t => {
+  const { c, store, other, scope, submit, turns, done, save, receipt } = fixture(t);
+  for (const executor of ['codex', 'opencode']) {
+    const opposite = executor === 'codex' ? 'opencode' : 'codex';
+    const settings = save({ executor: opposite, codexSandbox: 'workspace-write', workspaceMode: 'in-place' });
+    const id = 'dir-' + executor;
+    const options = { executor, cwd: other, mode: 'read-only' };
+    const request = await submit(id, options);
+    const record = store.getDispatch(id);
+    const panel = { ...scope, cwd: other, fromUi: true, expectedInstanceId: record.instanceId };
+    assert.equal(request.status, 'pending');
+    assert.equal(request.requestedExecutor, executor);
+    assert.equal(receipt(request).requested_executor, executor);
+    assert.equal(record.executor, '');
+    assert.equal(record.startedMs, null);
+    assert.equal(record.needsWorkspaceConfirmation, true);
+    assert.equal(store.dispatchVersion(id).requestedExecutor, executor);
+    assert.equal(store.listDispatches({ summary: true }).find(d => d.dispatchId === id).requestedExecutor, executor);
+    const snap = await c.buildSnapshot({ ...panel, focusDispatchId: id });
+    assert.equal(snap.tasks.find(d => d.dispatchId === id).requestedExecutor, executor);
+    const retry = await submit(id, options);
+    assert.ok(retry.replayed && retry.message.includes('授权'));
+    assert.equal(retry.requestedExecutor, executor);
+    await assert.rejects(submit(id, { ...options, executor: opposite }), /不能更换执行器/);
+    await assert.rejects(c.continueDispatch({ ...panel, parentDispatchId: id, reply: 'wait' }), /无法续跑/);
+    await assert.rejects(c.confirmPendingDispatch(id, opposite, panel, true), /不能更换执行器/);
+    assert.equal(store.getDispatch(id).status, 'pending');
+    assert.ok(!turns.has(id));
+    assert.equal(store.getChatSettings(scope.conversationId).updatedMs, settings.updatedMs);
+    const started = await c.confirmPendingDispatch(id, executor, panel, false, settings.updatedMs);
+    assert.equal(started.executor, executor);
+    assert.equal(turns.get(id).opts.mode, 'read-only');
+    assert.deepEqual(store.getChatSettings(scope.conversationId), settings);
+    assert.ok((await c.confirmPendingDispatch(id, executor, panel)).replayed);
+    done(id);
+  }
+});
+
+test('an external dispatch without an explicit CLI keeps the original directory and executor choice', async t => {
+  const { c, store, other, scope, submit, done, save } = fixture(t);
+  save({ executor: 'codex' });
+  const grant = await submit('no-name', { executor: '', cwd: other });
+  assert.equal(grant.status, 'pending');
+  assert.equal(grant.requestedExecutor, undefined);
+  const panel = { ...scope, cwd: other, fromUi: true, expectedInstanceId: store.getDispatch('no-name').instanceId };
+  const started = await c.confirmPendingDispatch('no-name', 'opencode', panel);
+  assert.equal(started.executor, 'opencode');
+  assert.equal(store.getChatSettings(scope.conversationId).executor, 'opencode');
+  done('no-name');
 });
 
 test('first host dispatch uses confirmed defaults and respects an explicit executor and chat overrides', async t => {
@@ -911,4 +963,645 @@ test('reuse of a deleted dispatch ID cannot retarget an old follow-up or pending
   await c.confirmPendingDispatch('choice','codex',{...scope,fromUi:true,
     expectedInstanceId:store.getDispatch('choice').instanceId});
   done('choice');
+});
+
+test('clearing a workspace revokes old implicit roots across hooks and windows but preserves explicit directory grants', async t => {
+  const { c, store, scope, cwd, other, submit, turns, done } = fixture(t);
+  const event = (changes, conversationId=scope.conversationId) => {
+    execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/hook.mjs', import.meta.url)), 'record-context'], {
+      input: JSON.stringify({conversationId,...changes}), env: {...process.env,PLUGIN_DATA:store.dataDir,AGENT_SUPERVISOR_DATA_DIR:store.dataDir},
+    });
+  };
+  event({workspacePaths:[cwd]});
+  event({});
+  assert.equal((await submit('in-project')).status,'running');
+  done('in-project');
+  // A stale summary or MCP root must not override an explicit close event.
+  c.readConversation=()=>({cwd});
+  event({workspacePaths:[]});
+  event({});
+  const ctx=JSON.parse(fs.readFileSync(path.join(store.dataDir,'active-context.json'),'utf8'));
+  assert.equal(ctx.cwd,'');
+  assert.deepEqual(ctx.workspacePaths,[]);
+  const old=await submit('closed');
+  assert.equal(old.status,'pending');
+  assert.equal(turns.has('closed'),false);
+  const card=c.listDispatchConversations(scope,'current_chat').conversations[0].sessions.find(s=>s.dispatchId==='closed');
+  assert.equal(card.requestedExecutor,'codex');
+  assert.equal(card.needsWorkspaceConfirmation,true);
+  await c.cancelDispatch('closed','',scope);
+  event({workspacePaths:[cwd]},'another-window');
+  const wait=await submit('closed-other');
+  assert.equal(wait.status,'pending');
+  await c.confirmPendingDispatch('closed-other','codex',{...scope,fromUi:true},true);
+  done('closed-other');
+  event({workspacePaths:[]});
+  assert.equal((await submit('granted')).status,'running');
+  done('granted');
+  assert.equal((await submit('not-granted',{cwd:other})).status,'pending');
+  await c.cancelDispatch('not-granted','',{...scope,cwd:other});
+  event({workspacePaths:[other]});
+  assert.equal((await submit('new-root',{cwd:other})).status,'running');
+  done('new-root');
+});
+
+test('startup failure or early stop cannot become a new task through continue_task', async t => {
+  const { c, store, scope, submit, follow, turns } = fixture(t);
+  for (const executor of ['codex','opencode']) {
+    const original=c[executor].startTurn;
+    for (const status of ['aborted','failed']) {
+      const id=executor+'-'+status;
+      c[executor].startTurn=(_,cb)=>{
+        if(status==='failed') queueMicrotask(()=>cb.onDone('failed','','start failed'));
+        return {interrupt:async()=>cb.onDone('aborted','','cancelled')};
+      };
+      await submit(id,{executor});
+      if(status==='aborted') await c.cancelDispatch(id,'stop',scope);
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.equal(store.getDispatch(id).status,status);
+      assert.equal(store.getDispatch(id).nativeSessionId,'');
+      c[executor].startTurn=original;
+      await assert.rejects(follow(id,id+'-next'),/原生会话尚未建立/);
+      assert.equal(store.getDispatch(id+'-next'),null);
+      assert.equal(turns.size,0);
+    }
+  }
+});
+
+test('dispatch replay checks exact directory, mode, executor, and file contents independently',async t=>{
+  const { submit, pkg, cwd, scope, turns, done, c }=fixture(t);
+  const original={cwd:pkg,mode:'write',executor:'codex',attachments:[{name:'a.txt',data:'QQ=='}]};
+  await submit('replay',original);
+  assert.equal((await submit('replay',original)).replayed,true);
+  for(const change of [{cwd},{mode:'read-only'},{executor:'opencode'},{executor:''},
+      {attachments:[{name:'a.txt',data:'Qg=='}]},{notifyParent:false}]) {
+    await assert.rejects(submit('replay',{...original,...change}),/不同的请求|跨范围重放/);
+  }
+  assert.equal(turns.size,1);
+  done('replay');
+  const request={...scope,cwd:pkg,dispatchId:'reply',parentDispatchId:'replay',reply:'follow',fromUi:true,model:'cx-one'};
+  await c.continueDispatch(request);
+  assert.equal((await c.continueDispatch(request)).replayed,true);
+  await assert.rejects(c.continueDispatch({...request,model:'cx-two'}),/不同的请求/);
+  await assert.rejects(c.continueDispatch({...request,cwd}),/不同的请求/);
+  done('reply');
+});
+
+test('a failed disk cleanup is reported, retried, and can never supply attachments to a reused ID',async t=>{
+  const { scope,c,store,turns,submit,done,other }=fixture(t);
+  const id='reusable';
+  await submit(id,{attachments:[{name:'old.txt',data:'QQ=='}]});
+  const old=store.getDispatch(id);
+  const file=turns.get(id).opts.attachments[0].path;
+  done(id);
+  const rm=fs.rmSync;
+  try {
+    fs.rmSync=(f,...args)=>{
+      if (f===path.dirname(path.dirname(file))) throw new Error('disk unavailable');
+      return rm(f,...args);
+    };
+    const deleted=await c.deleteTask(id,false,false,scope,c.previewDeleteTask(id,scope).fingerprint);
+    assert.deepEqual(deleted.deletedInstanceIds,[old.instanceId]);
+    assert.match(deleted.message,/附件目录清理未完成/);
+    assert.ok(fs.existsSync(file));
+  } finally {fs.rmSync=rm;}
+  turns.delete(id);
+  const target={conversationId:'another',cwd:other};
+  await submit(id,{...target,executor:'opencode',mode:'read-only'});
+  const rec=store.getDispatch(id);
+  assert.equal(rec.status,'pending');
+  assert.notEqual(rec.instanceId,old.instanceId);
+  assert.deepEqual(rec.attachmentNames,[]);
+  await c.confirmPendingDispatch(id,'opencode',{...target,fromUi:true,expectedInstanceId:rec.instanceId});
+  assert.deepEqual(turns.get(id).opts.attachments,[]);
+  done(id);
+  assert.equal(store.retryAttachmentCleanup(),0);
+  assert.ok(!fs.existsSync(file));
+});
+
+test('pending attachments must still match the confirmed manifest, contents and instance',async t=>{
+  const { c,scope,other,store,submit,turns,done }=fixture(t);
+  const panel={...scope,cwd:other,fromUi:true};
+  await submit('manifest',{cwd:other,attachments:[{name:'note.txt',data:'QQ=='}]});
+  const root=path.join(store.dataDir,'attachments');
+  const directory=path.join(root,fs.readdirSync(root)[0],'initial');
+  const file=path.join(directory,'manifest.json');
+  const manifest=JSON.parse(fs.readFileSync(file,'utf8'));
+  const item=manifest.files[0];
+  const check=async()=>{
+    await assert.rejects(c.confirmPendingDispatch('manifest','codex',panel,true),/附件/);
+    assert.equal(store.getDispatch('manifest').status,'pending');
+    assert.equal(turns.size,0);
+  };
+  fs.unlinkSync(file);
+  await check();
+  for(const invalid of [{...manifest,conversationId:'other'},{...manifest,instanceId:'other'},
+      {...manifest,files:[]},{...manifest,files:[{...item,name:'other.txt'}]}]){
+    fs.writeFileSync(file,JSON.stringify(invalid));
+    await check();
+  }
+  fs.writeFileSync(file,JSON.stringify(manifest));
+  fs.writeFileSync(item.path,'B');
+  await check();
+  fs.writeFileSync(item.path,'A');
+  await c.confirmPendingDispatch('manifest','codex',panel);
+  assert.equal(turns.get('manifest').opts.attachments[0].name,'note.txt');
+  done('manifest');
+});
+
+test('pending attachment integrity survives restart and cleanup retries cannot delete newer files', async t => {
+  const {c,store,scope,other,submit,turns,done}=fixture(t);
+  const file = Buffer.alloc(512*1024+7, 65);
+  const name='test.txt', stagedPath=path.join(store.dataDir,name);
+  fs.writeFileSync(stagedPath,file);
+  const digest=createHash('sha256').update(file).digest('hex');
+  const first=await submit('old-id',{attachments:[{name,data:'QQ=='}]});
+  const oldPath=turns.get(first.dispatchId).opts.attachments[0].path;
+  done(first.dispatchId);
+  // Simulate process death between the SQLite commit and directory cleanup.
+  store.withWriteLock(()=>store.deleteRows([first.dispatchId]));
+  turns.delete(first.dispatchId);
+  const newOrder=await submit(first.dispatchId,{cwd:other,attachments:[{name,size:file.length,stagedPath,digest}]});
+  assert.equal(newOrder.status,'pending');
+  const replay=await submit(first.dispatchId,{cwd:other,attachments:[{name,data:file.toString('base64')}]});
+  assert.equal(replay.replayed,true);
+  const restarted=new SupervisorCoordinator(new SupervisorStore(store.dataDir));
+  t.after(()=>{restarted.closeReviews();restarted.store.close();});
+  assert.ok(!fs.existsSync(oldPath));
+  await c.confirmPendingDispatch(first.dispatchId,'codex',{...scope,cwd:other,fromUi:true});
+  const newPath=turns.get(first.dispatchId).opts.attachments[0].path;
+  assert.notEqual(newPath,oldPath);
+  assert.deepEqual(fs.readFileSync(newPath),file);
+  done(first.dispatchId);
+});
+
+test('pre-upgrade pending attachments require a matching legacy request and exact filenames',async t=>{
+  const { c,scope,store,other,submit,turns,done }=fixture(t);
+  const sha = value=>createHash('sha256').update(value).digest('hex');
+  const bytes=Buffer.alloc(113011,65);
+  const name='old.txt';
+  for(const inline of [true,false]){
+    const id=inline?'legacy-inline':'legacy-chunk';
+    await submit(id,{cwd:other,prompt:'old task'});
+    const folder=path.join(store.dataDir,'attachments',sha(id),'initial');
+    fs.mkdirSync(folder,{recursive:true});
+    const target=path.join(folder,'1-old.txt');
+    fs.writeFileSync(target,bytes);
+    fs.writeFileSync(path.join(folder,'manifest.json'),JSON.stringify([{name,path:target,kind:'file'}]));
+    const data=bytes.toString('base64');
+    const hash=sha(JSON.stringify(['','old task'])+(inline?JSON.stringify([name,data.length])+data:JSON.stringify([name,bytes.length,sha(bytes)])));
+    store.db.prepare('UPDATE dispatches SET attachments_json=?, request_hash=? WHERE dispatch_id=?').run(JSON.stringify([name]),hash,id);
+    const panel={...scope,cwd:other,fromUi:true};
+    fs.writeFileSync(target,'changed');
+    await assert.rejects(c.confirmPendingDispatch(id,'codex',panel),/附件/);
+    fs.writeFileSync(target,bytes);
+    await c.confirmPendingDispatch(id,'codex',panel);
+    assert.equal(turns.get(id).opts.attachments[0].path,target);
+    done(id);
+  }
+});
+
+test('workspace switches reject stale roots, and failed context writes cannot authorize a new dispatch',async t=>{
+  const { c,scope,cwd,other,store,submit,turns,done }=fixture(t);
+  const event=(workspacePaths,dir=store.dataDir,tool='open_supervisor')=>JSON.parse(execFileSync(process.execPath,[
+    fileURLToPath(new URL('../scripts/hook.mjs',import.meta.url)), 'pre-tool',
+  ],{input:JSON.stringify({conversationId:scope.conversationId,workspacePaths,cwd,
+    toolCall:{name:'mcp_agent-supervisor_hub_'+tool,args:{}}}),
+    env:{...process.env,AGENT_SUPERVISOR_DATA_DIR:dir,PLUGIN_DATA:dir}}));
+  event([cwd]);
+  c.readConversation=()=>({cwd});
+  await submit('active-root');
+  done('active-root');
+  event([other]);
+  const old=await submit('previous-root');
+  assert.equal(old.status,'pending');
+  assert.ok(!turns.has('previous-root'));
+  assert.equal((await submit('after-switch',{cwd:other})).status,'running');
+  done('after-switch');
+  event([]);
+  assert.equal((await submit('cleared-root',{cwd:other})).status,'pending');
+  const notDirectory=path.join(cwd,'main.txt');
+  assert.equal(event([],notDirectory).decision,'deny');
+  assert.notEqual(event([],notDirectory,'cancel_task').decision,'deny');
+});
+
+function automationFixture(t, {confirmEach = true, count = 1, write = false, maxConcurrent = 1, notifyParent = false} = {}) {
+  const f = fixture(t);
+  const { c, scope } = f;
+  const defaults = {defaultSandbox:'workspace-write', defaultApproval:'on-request', codexConfigVerified:true};
+  c.codex.inspect = async () => ({
+    status:{available:true, defaultModel:'demo', ...defaults}, models:[{id:'demo',efforts:['high']}], fetchedAtMs:1,
+  });
+  c.codex.readPermissionDefaults = async () => ({...defaults});
+  c.automation.savePolicy({...c.automation.policy(),enabled:true,confirmEach,allowModel:true,allowPermission:true,
+    maxPermission:'workspace-safe',models:{codex:['demo'],opencode:[]},maxConcurrent,minFreeMiB:0});
+  const start = (batchId='review',target=scope) => c.automation.submit(target,{
+    batchId,title:'review',notifyParent,tasks:Array.from({length:count},(_,i)=>({
+      id:String(i),executor:'codex',prompt:'test',mode:write?'write':'read-only',dependsOn:[],options:{model:'demo'},
+    })),
+  });
+  const wait = async predicate => {
+    for (let i=0;i<250;i++) {
+      if (predicate()) return;
+      await new Promise(resolve=>setTimeout(resolve,10));
+    }
+    assert.fail('batch state did not settle');
+  };
+  return {...f,defaults,start,wait};
+}
+
+test('an approval is bound to directory and repository identity, not mutable files or just a path', async t=>{
+  for (const replacement of ['folder','git','edit']) {
+    const {c,scope,cwd,start,turns,wait,done}=automationFixture(t);
+    const batch=await start();
+    const pathToChange=replacement==='git'?path.join(cwd,'.git'):cwd;
+    if (replacement==='edit') fs.writeFileSync(path.join(cwd,'changes.txt'),'normal edit');
+    else {
+      fs.renameSync(pathToChange,pathToChange+'-moved');
+      fs.mkdirSync(pathToChange);
+    }
+    const approve=()=>c.automation.control(scope,batch.batchId,'approve',batch.revision);
+    if (replacement==='edit') {
+      await approve();
+      await wait(()=>turns.size===1);
+      done(batch.tasks[0].dispatchId);
+    } else {
+      await assert.rejects(approve,/项目目录/);
+      assert.equal(turns.size,0);
+    }
+  }
+});
+
+test('a queued task cannot follow a new project into the approved path when capacity opens', async t=>{
+  const {c,cwd,scope,submit,done,turns,start,wait,store}=automationFixture(t);
+  await submit('busy',{mode:'read-only',fromUi:true});
+  const group=await start();
+  await c.automation.control(scope,group.batchId,'approve',group.revision);
+  const current=()=>c.automation.batches.get(scope,group.batchId);
+  await wait(()=>current().message?.includes('并发'));
+  fs.renameSync(cwd,cwd+'-old');fs.mkdirSync(cwd);
+  done('busy');
+  await wait(()=>current().status==='aborted');
+  assert.match(current().message,/项目目录/);
+  assert.equal(turns.size,1);
+  assert.equal(store.getDispatch(group.tasks[0].dispatchId),null);
+});
+
+test('a directory swap during asynchronous model inspection is rejected before reservation', async t=>{
+  const {c,scope,cwd,start,turns}=automationFixture(t);
+  const inspect=c.codex.inspect;
+  c.codex.inspect=async()=>{
+    fs.renameSync(cwd,cwd+'-original');fs.mkdirSync(cwd);
+    return inspect();
+  };
+  await assert.rejects(start(),/项目目录/);
+  assert.deepEqual(c.automation.batches.list(scope),[]);
+  assert.equal(turns.size,0);
+});
+
+test('moving the project does not strand live members or allow another chat to stop them', async t=>{
+  const {c,scope,cwd,start,wait,store}=automationFixture(t,{confirmEach:false});
+  let interruptions=0;
+  c.codex.startTurn=(_,cb)=>({
+    interrupt:async()=>{interruptions++;cb.onDone('aborted','','user stop');},
+    answerQuestion:async()=>true,
+  });
+  const b=await start();
+  const id=b.tasks[0].dispatchId;
+  const current=()=>c.automation.batches.get(scope,b.batchId);
+  await wait(()=>current().tasks[0].status==='running');
+  fs.renameSync(cwd,cwd+'-moved');
+  const original=c.automation.recordedScope(scope);
+  await assert.rejects(c.automation.control({...scope,conversationId:'other'},b.batchId,'stop',current().revision));
+  await assert.rejects(c.cancelDispatch(id,'',{...original,expectedInstanceId:'wrong'},b.batchId));
+  assert.equal(interruptions,0);
+  await c.automation.control(original,b.batchId,'stop',current().revision);
+  await wait(()=>current().status==='aborted');
+  assert.equal(interruptions,1);
+  assert.equal(store.getDispatchStatus(id),'aborted');
+  assert.equal(store.updateBlock('supervisor'),undefined);
+});
+
+test('first manual dispatch in ask mode does not change the revision or cancel queued jobs',async t=>{
+  const {c,scope,submit,done,turns,start,wait,store}=automationFixture(t,{confirmEach:false,count:2});
+  const before=store.getChatSettings(scope.conversationId);
+  assert.equal(before.executor,'ask');
+  const b=await start();
+  const [a,z]=b.tasks.map(task=>task.dispatchId);
+  await wait(()=>turns.has(a));
+  await submit('manual',{fromUi:true,executor:'opencode',mode:'read-only'});
+  assert.deepEqual(store.getChatSettings(scope.conversationId),before);
+  done('manual');done(a);
+  await wait(()=>turns.has(z));
+  done(z);
+  await wait(()=>c.automation.batches.get(scope,b.batchId).status==='completed');
+  assert.deepEqual(store.getChatSettings(scope.conversationId),before);
+});
+
+test('Codex inherited limits are checked at approval, after queuing, directory confirmation and follow-up',async t=>{
+  const {c,scope,submit,turns,start,wait,store,other,defaults,done}=automationFixture(t,{write:true});
+  const approve=b=>c.automation.control(scope,b.batchId,'approve',b.revision);
+  const first=await start('changed');
+  defaults.defaultSandbox='read-only';
+  await assert.rejects(approve(first),/核实|收紧/);
+  assert.equal(turns.size,0);
+  defaults.defaultSandbox='workspace-write';
+  await submit('slot',{fromUi:true,mode:'read-only'});
+  await approve(first);
+  defaults.defaultApproval='untrusted';
+  done('slot');
+  await wait(()=>c.automation.batches.get(scope,'changed').status==='failed');
+  assert.ok(!turns.has(first.tasks[0].dispatchId));
+  defaults.defaultApproval='on-request';
+  const panel={...scope,cwd:other};
+  const outside=await start('external',panel);
+  await c.automation.control(panel,'external','approve',outside.revision);
+  const id=outside.tasks[0].dispatchId;
+  await wait(()=>store.getDispatch(id)?.status==='pending');
+  defaults.codexConfigVerified=false;
+  await assert.rejects(c.confirmPendingDispatch(id,'codex',{...panel,fromUi:true},true),/核实/);
+  assert.equal(store.getDispatch(id).status,'pending');
+  assert.ok(!turns.has(id));
+  defaults.codexConfigVerified=true;
+  await c.confirmPendingDispatch(id,'codex',{...panel,fromUi:true});
+  done(id);
+  defaults.defaultSandbox='read-only';
+  await assert.rejects(c.continueDispatch({...panel,fromUi:true,parentDispatchId:id,dispatchId:'unsafe',reply:'more'}),/核实|收紧/);
+  assert.equal(store.getDispatch('unsafe'),null);
+});
+
+async function notifyingGroup(t, options={}) {
+  const f=automationFixture(t,{confirmEach:false,count:2,maxConcurrent:2,notifyParent:true,...options});
+  const {c,store,scope,start,turns,wait}=f;
+  const wakes=[];
+  c.notifySidecar=()=>wakes.push(store.listPendingNotifications().map(n=>n.id));
+  const batch=await start('review:group');
+  const [a,b]=batch.tasks.map(task=>task.dispatchId);
+  const current=()=>c.automation.batches.get(scope,batch.batchId);
+  const control=action=>c.automation.control(scope,batch.batchId,action,current().revision);
+  if (!options.confirmEach) await wait(()=>turns.size===2);
+  return {...f,a,b,current,control,wakes};
+}
+
+for (const result of ['completed','failed']) test('stopping one member preserves the '+result+' group report',async t=>{
+  const {a,b,turns,current,store,wait,wakes}=await notifyingGroup(t);
+  turns.get(a).cb.onDone('aborted','','stopped');
+  turns.get(b).cb.onDone(result,'success detail','failure detail');
+  await wait(()=>current().status===(result==='failed'?'failed':'aborted'));
+  const pending=store.listPendingNotifications();
+  assert.equal(pending.length,1);
+  const [report]=pending;
+  assert.equal(report.kind,result);
+  assert.equal(store.getDispatchStatus(report.dispatchId),null);
+  assert.match(report.message,/aborted/);
+  assert.match(report.message,result==='failed'?/failure detail/:/success detail/);
+  assert.deepEqual(wakes,[[report.id]]);
+});
+
+test('a stop for the whole group stays silent even when one member has already finished',async t=>{
+  const {a,b,done,turns,current,control,store,wait,wakes}=await notifyingGroup(t);
+  done(a);
+  await wait(()=>current().tasks[0].status==='completed');
+  await control('stop');
+  turns.get(b).cb.onDone('aborted','','stopped');
+  await wait(()=>current().status==='aborted');
+  assert.deepEqual(store.listPendingNotifications(),[]);
+  assert.deepEqual(wakes,[]);
+});
+
+test('withdrawing authorization while awaiting group approval does not notify',async t=>{
+  const {c,turns,current,store,wait,wakes}=await notifyingGroup(t,{confirmEach:true});
+  c.automation.savePolicy({...c.automation.policy(),enabled:false});
+  await wait(()=>current().status==='aborted');
+  assert.equal(turns.size,0);
+  assert.deepEqual(store.listPendingNotifications(),[]);
+  assert.deepEqual(wakes,[]);
+});
+
+test('retry supersedes only the previous pending report and invalidates its lease',async t=>{
+  const {a,b,done,turns,current,control,store,wait}=await notifyingGroup(t);
+  done(a,'unchanged peer');
+  turns.get(b).cb.onDone('failed','','old failure');
+  await wait(()=>current().status==='failed');
+  const [previous]=store.listPendingNotifications();
+  assert.match(previous.message,/old failure/);
+  const lease=store.claimNotification(previous.id,0);
+  assert.ok(lease);
+  const retry=await control('retry');
+  assert.ok(!store.notificationClaimActive(previous.id,lease));
+  assert.deepEqual(store.listPendingNotifications(),[]);
+  const newId=retry.tasks[1].dispatchId;
+  await wait(()=>turns.has(newId));
+  done(newId,'retry result');
+  await wait(()=>current().status==='completed');
+  const pending=store.listPendingNotifications();
+  assert.deepEqual(pending.map(n=>n.kind),['completed']);
+  assert.doesNotMatch(pending[0].message,/old failure/);
+  assert.match(pending[0].message,/unchanged peer/);
+  assert.match(pending[0].message,/retry result/);
+  assert.equal(turns.size,3);
+});
+
+for(const first of [true,false]) test('cleaning the '+(first?'first':'last')+' member erases its queued group excerpt',async t=>{
+  const {a,b,done,c,current,scope,store,wait}=await notifyingGroup(t);
+  done(a,'report A'); done(b,'report B');
+  await wait(()=>current().status==='completed');
+  const [report]=store.listPendingNotifications();
+  assert.match(report.message,/report A/);
+  assert.match(report.message,/report B/);
+  const id=first?a:b;
+  await c.deleteTask(id,false,false,scope,c.previewDeleteTask(id,scope).fingerprint);
+  assert.deepEqual(store.listPendingNotifications(),[]);
+  assert.equal(store.claimNotification(report.id,0),null);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM batch_notification_members').get().n,0);
+});
+
+test('a transient report write failure retries only the terminal transaction and sends one wake',async t=>{
+  const {a,b,done,turns,current,store,wait,wakes}=await notifyingGroup(t);
+  const enqueue=store.enqueueNotification.bind(store);
+  let attempts=0;
+  store.enqueueNotification=item=>{
+    enqueue(item);
+    if (++attempts===1) throw Object.assign(new Error('synthetic busy'),{errcode:5});
+  };
+  done(a,'first');done(b,'second');
+  await wait(()=>current().status==='completed');
+  assert.equal(attempts,2);
+  assert.equal(turns.size,2);
+  const reports=store.listPendingNotifications();
+  assert.equal(reports.length,1);
+  assert.deepEqual(wakes,[[reports[0].id]]);
+  assert.equal(store.updateBlock('supervisor'),undefined);
+});
+
+test('upgrading a legacy group report verifies its revision and binds all retained instances',async t=>{
+  const {a,b,done,current,store,wait,scope}=await notifyingGroup(t);
+  done(a);done(b);
+  await wait(()=>current().status==='completed');
+  const [report]=store.listPendingNotifications();
+  store.db.exec('DROP TABLE batch_notification_members');
+  store.db.prepare('UPDATE notifications SET dispatch_id=? WHERE id=?').run(a,report.id);
+  store.enqueueNotification({...report,id:'batch:review:group:1',dispatchId:a,conversationId:scope.conversationId});
+  const migrated=new SupervisorStore(store.dataDir);
+  t.after(()=>migrated.close());
+  assert.deepEqual(migrated.listPendingNotifications().map(n=>n.id),[report.id]);
+  assert.equal(migrated.listPendingNotifications()[0].dispatchId,report.dispatchId);
+  // History can be evicted independently of notification retention.
+  migrated.batchRows.remove(current().batchId);
+  migrated.deleteDispatch(b);
+  assert.deepEqual(migrated.listPendingNotifications(),[]);
+});
+
+for (const result of ['completed','failed','completed-before-withdrawal','stopped-by-user']) {
+  test('revoking queued work keeps the correct summary when the first member is '+result,async t=>{
+    const {c,scope,start,turns,wait,store,done}=automationFixture(t,{confirmEach:false,count:2,maxConcurrent:1,notifyParent:true});
+    const wakes=[];
+    c.notifySidecar=()=>wakes.push(store.listPendingNotifications().map(n=>n.id));
+    const group=await start();
+    const [first,second]=group.tasks.map(task=>task.dispatchId);
+    const current=()=>c.automation.batches.get(scope,group.batchId);
+    await wait(()=>current().tasks[0].status==='running' && current().tasks[1].status==='queued');
+    // A CLI result and a policy edit can arrive before the same scheduler pass.
+    if (result==='completed-before-withdrawal') done(first,'kept result');
+    c.automation.savePolicy({...c.automation.policy(),minFreeMiB:100});
+    await wait(()=>current().tasks[1].status==='aborted');
+    if (result!=='completed-before-withdrawal') {
+      assert.equal(current().tasks[0].status,'running');
+      assert.deepEqual(store.listPendingNotifications(),[]);
+      if (result==='stopped-by-user') await c.automation.control(scope,group.batchId,'stop',current().revision);
+      if (result==='failed') turns.get(first).cb.onDone('failed','','kept failure');
+      else done(first,'kept result');
+    }
+    await wait(()=>current().status==='aborted');
+    assert.equal(turns.size,1);
+    assert.equal(store.getDispatch(second),null);
+    const reports=store.listPendingNotifications();
+    if (result==='stopped-by-user') {
+      assert.deepEqual(reports,[]);
+      assert.deepEqual(wakes,[]);
+      return;
+    }
+    assert.match(current().message,/授权或对话配置已改变/);
+    assert.equal(reports.length,1);
+    assert.equal(reports[0].kind,result==='failed'?'failed':'completed');
+    assert.match(reports[0].message,/部分中止/);
+    assert.match(reports[0].message,result==='failed'?/kept failure/:/kept result/);
+    assert.deepEqual(wakes,[[reports[0].id]]);
+  });
+}
+
+test('revoking a fully queued group before any member starts stays silent',async t=>{
+  const {c,scope,submit,start,turns,wait,store,done}=automationFixture(t,{confirmEach:false,notifyParent:true});
+  await submit('busy',{mode:'read-only',fromUi:true,notifyParent:false});
+  const group=await start();
+  const current=()=>c.automation.batches.get(scope,group.batchId);
+  await wait(()=>current().message?.includes('并发'));
+  c.automation.savePolicy({...c.automation.policy(),minFreeMiB:100});
+  await wait(()=>current().status==='aborted');
+  done('busy');
+  assert.deepEqual([...turns.keys()],['busy']);
+  assert.deepEqual(store.listPendingNotifications(),[]);
+});
+
+test('automated worktree follow-ups require the original checkout even when its Git marker is copied',async t=>{
+  const {c,store,scope,save,start,wait,turns,done,follow}=automationFixture(t,{confirmEach:false,write:true});
+  save({workspaceMode:'worktree'});
+  const batch=await start();
+  const id=batch.tasks[0].dispatchId;
+  await wait(()=>turns.has(id));
+  done(id);
+  await wait(()=>c.automation.batches.get(scope,batch.batchId).status==='completed');
+  const rec=store.getDispatch(id);
+  assert.equal(rec.workspaceKind,'worktree');
+  const wt=rec.workdir;
+  fs.renameSync(wt,wt+'-original');
+  fs.mkdirSync(wt);
+  fs.copyFileSync(path.join(wt+'-original','.git'),path.join(wt,'.git'));
+  await assert.rejects(follow(id,'replaced'),/Worktree/);
+  assert.equal(store.getDispatch('replaced'),null);
+  assert.equal(turns.size,1);
+  fs.renameSync(wt,wt+'-copy');
+  fs.renameSync(wt+'-original',wt);
+  fs.writeFileSync(path.join(wt,'main.txt'),'normal edit');
+  git(wt,'commit','-qam','normal commit');
+  await follow(id,'restored');
+  assert.match(rec.worktreeIdentity,/^[a-f0-9]{64}$/);
+  assert.equal(store.getDispatch('restored').worktreeIdentity,rec.worktreeIdentity);
+  done('restored');
+});
+
+test('worktree registration persists through pending confirmation, a second store and a fork',async t=>{
+  const {c,store,scope,save,submit,done,follow}=fixture(t);
+  save({workspaceMode:'worktree'});
+  assert.equal((await submit('pending-wt',{executor:''})).status,'pending');
+  const {workdir}=await c.confirmPendingDispatch('pending-wt','opencode',{...scope,fromUi:true});
+  done('pending-wt');
+  const second=new SupervisorStore(store.dataDir);
+  t.after(()=>second.close());
+  const original=second.getDispatch('pending-wt');
+  assert.equal(original.workspaceKind,'worktree');
+  assert.match(original.worktreeIdentity,/^[a-f0-9]{64}$/);
+  c.opencode.forkSession=async()=> 'new-fork';
+  const fork=await c.forkSession('pending-wt',scope);
+  assert.equal(second.getDispatch(fork.newDispatchId).worktreeIdentity,original.worktreeIdentity);
+  fs.renameSync(workdir,workdir+'-old');
+  fs.mkdirSync(workdir);
+  await assert.rejects(follow(fork.newDispatchId,'changed-fork'),/Worktree/);
+  await assert.rejects(c.forkSession('pending-wt',scope),/Worktree/);
+  assert.equal(second.getDispatch('changed-fork'),null);
+});
+
+test('a replaced worktree subdirectory cannot receive prompts, approvals or steering while stop remains available',async t=>{
+  const {c,pkg,scope,submit,save,turns,store}=fixture(t);
+  save({workspaceMode:'worktree'});
+  const panel={...scope,cwd:pkg,fromUi:true};
+  const id='live-wt';
+  const {workdir}=await submit(id,{cwd:pkg});
+  const {opts,cb}=turns.get(id);
+  opts.assertBeforePrompt();
+  cb.onQuestion({questionId:'wt-approve',kind:'approval',title:'approve',prompt:'test',options:[]});
+  const handle=c.activeCodex.get(id);
+  let sent=0;
+  handle.steer=async()=>{sent++;return {ok:true};};
+  handle.answerQuestion=async()=>{sent++;return true;};
+  handle.interrupt=async()=>cb.onDone('aborted','','stopped');
+  fs.renameSync(workdir,workdir+'-old');
+  fs.mkdirSync(workdir);
+  assert.throws(()=>opts.assertBeforePrompt(),/Worktree/);
+  await assert.rejects(c.steerDispatch({...panel,dispatchId:id,message:'test'}),/Worktree/);
+  await assert.rejects(c.replyQuestion('wt-approve','accept',panel),/Worktree/);
+  assert.equal(sent,0);
+  await c.cancelDispatch(id,'stop',panel);
+  assert.equal(store.getDispatchStatus(id),'aborted');
+});
+
+test('a pre-upgrade worktree with no saved identity remains reviewable but cannot be resumed by path',async t=>{
+  const {c,scope,submit,save,done,store,follow}=fixture(t);
+  save({workspaceMode:'worktree'});
+  await submit('old-wt');
+  done('old-wt','saved result');
+  store.db.prepare("UPDATE dispatches SET worktree_identity='' WHERE dispatch_id=?").run('old-wt');
+  await assert.rejects(follow('old-wt','cannot-rebind'),/缺少 Worktree/);
+  assert.equal(store.getDispatch('old-wt').finalMessage,'saved result');
+  assert.ok(c.applyWorktreeChanges('old-wt','preview_discard',scope).ok);
+});
+
+test('worktree is checked again after an asynchronous Codex permission read',async t=>{
+  const {c,scope,save,start,wait,turns,done,follow,store}=automationFixture(t,{confirmEach:false,write:true});
+  save({workspaceMode:'worktree'});
+  const batch=await start();
+  const id=batch.tasks[0].dispatchId;
+  await wait(()=>turns.has(id));
+  done(id);
+  await wait(()=>c.automation.batches.get(scope,batch.batchId).status==='completed');
+  const wt=store.getDispatch(id).workdir;
+  const read=c.codex.readPermissionDefaults;
+  c.codex.readPermissionDefaults=async(...args)=>{
+    fs.renameSync(wt,wt+'-old');
+    fs.mkdirSync(wt);
+    return read(...args);
+  };
+  await assert.rejects(follow(id,'swap-during-read'),/Worktree/);
+  assert.equal(turns.size,1);
+  assert.equal(store.getDispatch('swap-during-read'),null);
 });

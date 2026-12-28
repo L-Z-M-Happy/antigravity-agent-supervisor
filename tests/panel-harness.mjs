@@ -80,8 +80,10 @@ async function exercise(html, scenario, serverVersion) {
     const {name,arguments:args} = params;
     calls.push({...args,name});
     if (name === 'ui_handshake') ok({uiToken:'test-token',serverVersion});
-    else if (name === 'poll_state') ok(state);
-    else if (!onTool?.(name,args,ok,fail)) ok(name === 'stream_task' ? {changed:false} : {});
+    else if (!onTool?.(name,args,ok,fail)) {
+      if (name === 'poll_state') ok(state);
+      else ok(name === 'stream_task' ? {changed:false} : {});
+    }
   });
   frame.srcdoc = html;
   await wait(() => $('#conv-bind-label')?.textContent === 'Title-A', 'initial snapshot');

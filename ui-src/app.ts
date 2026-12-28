@@ -5,6 +5,7 @@ import {
 } from './mcp-app-client.js';
 import { closeWorktreeDialog, reviewWorktree } from './worktree.js';
 import { wireResourceMonitor } from './resource-monitor.js';
+import { taskPolicyLabel, wireAutomationPanel } from './automation-panel.js';
 import { relatedSettings } from '../src/settings.js';
 import { wireUpdates } from './updates.js';
 import type { UpdateSnapshot } from '../src/update-types.js';
@@ -96,11 +97,12 @@ let pinnedCwd = '';
 let hostContextId = '';
 let awaitingExplicitBinding = false;
 let scopeEpoch = 0;
+let automationPanel: ReturnType<typeof wireAutomationPanel>;
 // Host focus is a view choice, not a change to the user's saved executor.
 let focusedExecutor: Executor | null = null;
 interface ComposerDraft {
   target: {
-    key: string; scope: string; exec: Executor; id?: string; session?: string;
+    key: string; scope: string; exec: Executor; id?: string; instanceId?: string; session?: string;
     workdir?: string; kind?: DispatchRecord['workspaceKind']; mode?: DispatchRecord['mode'];
     title: string; policy: string;
   };
@@ -122,7 +124,9 @@ const HISTORY_MAX = 100_000;
 let historyLimit = HISTORY_PAGE_SIZE;
 let historyLoading = false;
 let diffFilter = '';
-let diffExpandAll = true;
+let diffExpandAll: boolean | null = null;
+let diffViewKey = '';
+const diffCardFiles = new WeakMap<HTMLElement, DiffFile>();
 let openPopover: PopoverKind = 'none';
 // An unbound panel can only edit defaults. Require an explicit save there.
 let globalPermissionDraft: {
@@ -184,7 +188,9 @@ let armedRevertTimer: number | null = null;
 let composerAttachments: File[] = [];
 let clearingSessions = false;
 const deletingTaskIds = new Set<string>();
-const stoppingTaskIds = new Set<string>();
+// A dispatch ID is reusable after cleanup. Never let an old stop response
+// clear or disable the controls for the replacement instance.
+const stoppingTasks = new Map<string, string>();
 const questionErrors = new Map<string, string>();
 let panelErrorTimer: number | null = null;
 interface DiffResult {
@@ -273,19 +279,23 @@ function clearActionError(): void {
   if (bar) bar.hidden = true;
 }
 
+function codexCliPermissions(sandbox?: string | null, approval?: string | null): string {
+  return sandbox || approval ? `${sandbox || '沙盒未确认'} · ${approval || '审批未确认'}` : 'CLI 未确认';
+}
+
 function describeCodexPermission(
   sandbox: CodexSandbox = 'inherit',
   approval: CodexApproval = 'inherit',
   defaultSandbox?: string | null,
   defaultApproval?: string | null,
 ): { label: string; tone: string; summary: string; presetId: string } {
-  const defSb = defaultSandbox || 'workspace-write';
-  const defAp = defaultApproval || 'on-request';
+  const defSb = defaultSandbox || 'CLI 未确认';
+  const defAp = defaultApproval || 'CLI 未确认';
   if (sandbox === 'inherit' && approval === 'inherit') {
     return {
       label: '默认权限',
       tone: '',
-      summary: `跟随 CLI 默认 (${defSb} · ${defAp})`,
+      summary: `跟随 CLI 默认 (${codexCliPermissions(defaultSandbox, defaultApproval)})`,
       presetId: 'inherit',
     };
   }
@@ -342,7 +352,7 @@ function describeCodexPermission(
       label: '完全访问',
       tone: 'tone-full',
       summary: approval === 'inherit'
-        ? `无沙盒 · 跟随 CLI 默认审批${defaultApproval ? ' (' + defaultApproval + ')' : ''}`
+        ? `无沙盒 · 跟随 CLI 默认审批 (${defAp})`
         : `无沙盒 · 审批 ${approval}`,
       presetId: 'custom',
     };
@@ -389,6 +399,19 @@ function activeExecutor(): Executor {
   if (s?.executor === 'codex' || s?.executor === 'opencode') return s.executor;
   if (state?.executors.codex.available) return 'codex';
   return 'opencode';
+}
+
+function previewExecutorOnly(): boolean {
+  // Browsing a live group must not invalidate settings pinned to queued members.
+  return !!state && (state.automationPolicy?.enabled ||
+    state.batches?.some(b => ['awaiting','queued','running','stopping'].includes(b.status)) ||
+    state.tasks.some(t => t.automation && !TERMINAL_STATUSES.has(t.status)));
+}
+
+function directoryExecutor(task: DispatchRecord): Executor | undefined {
+  const requested = task.requestedExecutor;
+  return task.status === 'pending' && task.needsWorkspaceConfirmation &&
+    (requested === 'codex' || requested === 'opencode') ? requested : undefined;
 }
 
 function getSelectedId(exec: Executor = activeExecutor()): string {
@@ -676,6 +699,8 @@ function effortDisplay(level: string): string {
 
 function currentModelId(exec: Executor): string {
   if (!state) return '';
+  const bound = automaticTurn();
+  if (bound?.executor === exec) return bound.model;
   const st = state.settings;
   const custom = exec === 'codex'
     ? st.codexPolicy === 'custom' && st.codexModel
@@ -1013,7 +1038,7 @@ function applyStreamDelta(task: DispatchRecord, d: StreamPayload): boolean {
   if (typeof d.revision === 'number') task.revision = Math.max(task.revision, d.revision);
   if (d.status && d.status !== 'missing') {
     task.status = d.status;
-    if (d.status !== 'running') stoppingTaskIds.delete(task.dispatchId);
+    if (d.status !== 'running' && taskStopping(task)) stoppingTasks.delete(task.dispatchId);
   }
   if (d.events) {
     task.events = d.events;
@@ -1397,10 +1422,11 @@ function renderHeaderAndBar(): void {
   }
 
   const grouped = groupedVisibleTasks(exec);
-  const runningCnt = state.tasks.filter(
-    (t) => (t.executor === exec && t.status === 'running') || t.status === 'pending',
-  ).length;
-  $('#badge-tasks').textContent = runningCnt > 0 ? `${runningCnt} 运行` : String(grouped.length);
+  const runningCnt = state.tasks.filter(t => t.executor === exec && t.status === 'running').length;
+  const pendingCnt = state.tasks.filter(t => t.status === 'pending').length;
+  const waitingGroups = state.batches?.filter(b=>b.status==='awaiting').length;
+  $('#badge-tasks').textContent = runningCnt ? `${runningCnt} 运行` : pendingCnt ? `${pendingCnt} 待确认`
+    : waitingGroups ? `${waitingGroups} 组待确认` : String(grouped.length);
 
   const task = getSelectedTask(exec);
   const diffs = task ? task.diffs || [] : workspaceDiff?.dispatchId ? [] : workspaceDiff?.files || [];
@@ -1478,6 +1504,10 @@ function isResumableTask(task: DispatchRecord | null | undefined): boolean {
   );
 }
 
+function automaticTurn(task = getSelectedTask()) {
+  return composerMode === 'auto' && isResumableTask(task) ? task?.automation : undefined;
+}
+
 function hasReadOnlyMode(task: DispatchRecord | null): boolean {
   return composerMode === 'new-readonly' ||
     (composerMode === 'auto' && task?.mode === 'read-only' && (task.status === 'running' || isResumableTask(task)));
@@ -1495,6 +1525,18 @@ function sameTaskInstance(task: DispatchRecord, other: DispatchRecord): boolean 
   return task.dispatchId === other.dispatchId && task.instanceId === other.instanceId && task.createdMs === other.createdMs;
 }
 
+function stopIdentity(task: DispatchRecord): string {
+  return task.instanceId || JSON.stringify([task.conversationId, task.sourceCwd, task.createdMs]);
+}
+
+function taskStopping(task: DispatchRecord | string): boolean {
+  const id = typeof task === 'string' ? task : task.dispatchId;
+  const marker = stoppingTasks.get(id);
+  if (!marker) return false;
+  const target = typeof task === 'string' ? state?.tasks.find(t => t.dispatchId === id) : task;
+  return !!target && marker === stopIdentity(target);
+}
+
 function commandKey(task: DispatchRecord | null): string {
   if (!task || task.executor !== 'opencode' || !task.nativeSessionId) return '';
   return JSON.stringify([draftKey('opencode', task), task.nativeSessionId, task.workdir, task.workspaceKind, task.mode]);
@@ -1506,6 +1548,8 @@ function commandTargetChanged(task: DispatchRecord | null): boolean {
 }
 
 function draftPolicy(): string {
+  const config = automaticTurn();
+  if (config) return JSON.stringify(config);
   const s = state!.settings;
   return JSON.stringify([s.workspaceMode, ...(activeExecutor() === 'codex'
     ? [s.codexSandbox, s.codexApproval] : [s.opencodeAgent])]);
@@ -1523,7 +1567,7 @@ function recordDraft(): void {
   const task = getSelectedTask();
   const exec = activeExecutor();
   const target = currentDraft?.target || {
-    key: draftKey(exec, task), scope: draftScope(), exec, id: task?.dispatchId,
+    key: draftKey(exec, task), scope: draftScope(), exec, id: task?.dispatchId, instanceId: task?.instanceId,
     session: task?.nativeSessionId, kind: task?.workspaceKind, workdir: task?.workdir,
     mode: task?.mode, title: task?.title || '新任务', policy: draftPolicy(),
   };
@@ -1600,13 +1644,24 @@ function reconcileSentDrafts(): void {
 
 // History/search pages can omit a task without deleting it. Only detach files
 // on explicit removal or after our own confirmed session deletion succeeds.
-function draftAttachmentRelease(tasks: DispatchRecord[]): () => void {
-  const keys = new Set(tasks.flatMap(t => t.executor ? [draftKey(t.executor, t)] : []));
-  const affected = [...drafts.values(), currentDraft].filter((draft): draft is ComposerDraft =>
-    !!draft && !draft.job && !!draft.attachments.length && keys.has(draft.target.key));
-  return () => {
-    for (const draft of affected) {
-      if (draft.job || (currentDraft !== draft && drafts.get(draft.target.key) !== draft)) continue;
+function draftAttachmentRelease(tasks: DispatchRecord[]) {
+  // Old servers cannot report deleted instances. For those only, retain the
+  // visible-page fallback on a completely successful deletion.
+  const legacy = new Set(tasks.flatMap(t => t.executor ? [draftKey(t.executor, t)] : []));
+  const candidates = [...drafts.values(), currentDraft].filter((draft): draft is ComposerDraft =>
+    !!draft && !!draft.attachments.length && !!draft.target.id);
+  return (ids?: string[], partial = false) => {
+    const deleted = ids ? new Set(ids) : null;
+    if (deleted) for (const [id, instance] of stoppingTasks) {
+      if (deleted.has(instance)) stoppingTasks.delete(id);
+    }
+    for (const draft of candidates) {
+      const matched = deleted
+        ? draft.target.instanceId && deleted.has(draft.target.instanceId)
+        : !partial && legacy.has(draft.target.key);
+      if (!matched) continue;
+      if (currentDraft !== draft && drafts.get(draft.target.key) !== draft) continue;
+      if (draft.job) draft.job.reason = '原任务已清理，已暂停发送并保留草稿文字。';
       draft.requestId = undefined;
       draft.receipt = undefined;
       draft.attachments = [];
@@ -1619,6 +1674,7 @@ function draftAttachmentRelease(tasks: DispatchRecord[]): () => void {
       } else if (!draft.text) forgetParkedDraft(draft);
     }
     renderParkedDrafts();
+    return deleted;
   };
 }
 
@@ -1712,7 +1768,15 @@ function composerBlock(task: DispatchRecord | null): string {
   if (composerMode === 'auto' && task?.mode === 'read-only' && !isResumableTask(task)) {
     return '原只读任务没有可续聊的会话，请切换到新建只读审查。';
   }
-  if (composerMode === 'auto' && task && stoppingTaskIds.has(task.dispatchId)) return '正在停止，已暂停发送。';
+  if (composerMode === 'auto' && task && taskStopping(task)) return '正在停止，已暂停发送。';
+  const auto = automaticTurn(task);
+  if (auto) {
+    if (!state.automationPolicy?.enabled) return '自动调度已关闭，请切换到新会话。';
+    if (auto.policyRevision !== state.automationPolicy.revision || auto.settingsRevision !== state.settings.updatedMs) {
+      return '自动调度授权或会话设置已变化，请重新派单或切换到新会话。';
+    }
+    return '';
+  }
   if (composerMode !== 'auto' || task?.status !== 'running') {
     const exec = activeExecutor();
     const level = exec === 'codex' ? state.settings.codexEffort : state.settings.opencodeVariant;
@@ -1754,30 +1818,48 @@ function renderComposerControls(): void {
   const oc = state.executors.opencode;
   const task = getSelectedTask();
   const readOnlyMode = hasReadOnlyMode(task);
+  const fixed = automaticTurn(task);
+  const hint = $('#composer-policy');
+  hint.hidden = !fixed;
+  hint.textContent = fixed ? `沿用任务配置 · ${taskPolicyLabel(fixed)}。切到新会话可调整。` : '';
+  for (const id of ['btn-pick-model','btn-exec-extra','btn-codex-perm','btn-workspace']) {
+    $<HTMLButtonElement>('#'+id).disabled = !!fixed;
+  }
+  $('#effort-track').setAttribute('aria-disabled', String(!!fixed));
+  $('#effort-track').tabIndex = fixed ? -1 : 0;
+  $('#effort-slider-wrap').title = fixed ? '沿用任务思考强度' : '拖动或点击滑动条切换思考强度';
+  $('#btn-workspace').title = fixed ? '沿用任务工作区' : '点击切换 Git 工作区策略：智能 / Worktree / 原地';
+  $('#ws-val').textContent = fixed ? task?.workspaceKind === 'worktree' ? 'Worktree' : '原地目录' : workspaceLabel(st.workspaceMode);
+  if (fixed) {
+    sliderDragging = false;
+    $('#effort-slider-wrap').classList.remove('dragging');
+    if (openPopover !== 'none' && !$<HTMLDialogElement>('#native-permissions').open) closePopover();
+  }
 
   // Inline model label
   const model = currentModelId(exec) || 'CLI默认';
   $('#btn-pick-model').title = `选择模型与配置 · ${model}`;
   $('#pick-model-label').textContent = exec === 'opencode' ? model.split('/').pop() || model : model;
   if (exec === 'codex') {
-    const fastOn = st.codexSpeed === 'fast' || (st.codexSpeed === 'inherit' && cx.defaultSpeed === 'fast');
+    const speed = fixed ? task?.codexSpeed : st.codexSpeed;
+    const fastOn = speed === 'fast' || (speed === 'inherit' && cx.defaultSpeed === 'fast');
     const extraBtn = $('#btn-exec-extra');
     extraBtn.className = `inline-trigger ${fastOn ? 'is-on' : ''}`;
     extraBtn.title = '一键切换 Codex Fast 加速';
     $('#exec-extra-label').textContent = fastOn ? '⚡ Fast' : '⚡ 标准';
   } else {
-    const agent = readOnlyMode ? (st.opencodeAgent === 'explore' ? 'explore' : 'plan') : st.opencodeAgent || oc.defaultAgent || 'build';
+    const agent = fixed?.agent || (readOnlyMode ? (st.opencodeAgent === 'explore' ? 'explore' : 'plan') : st.opencodeAgent || oc.defaultAgent || 'build');
     const extraBtn = $('#btn-exec-extra');
     extraBtn.className = 'inline-trigger is-oc';
     extraBtn.title = readOnlyMode ? '只读审查使用 plan 或 explore' : '切换 OpenCode 原生 Agent';
-    $('#exec-extra-label').textContent = `${agent} ▾`;
+    $('#exec-extra-label').textContent = fixed ? agent : `${agent} ▾`;
   }
 
   // Sync Effort Slider stops with active model (never clobber thumb position mid-drag)
   if (!sliderDragging) {
     const levels = currentModelEfforts(exec);
     const fallback = exec === 'codex' ? ['low', 'medium', 'high', 'xhigh'] : ['low', 'medium', 'high', 'max'];
-    const currentLevel = exec === 'codex' ? pendingEffort?.codexEffort ?? st.codexEffort : pendingEffort?.opencodeVariant ?? st.opencodeVariant;
+    const currentLevel = fixed?.effort ?? (exec === 'codex' ? pendingEffort?.codexEffort ?? st.codexEffort : pendingEffort?.opencodeVariant ?? st.opencodeVariant);
     // Keep the saved value visible while the selected directory's catalog loads.
     sliderStops = Array.from(new Set(['', ...(levels.length ? levels : fallback), currentLevel]));
     sliderIndex = sliderStops.indexOf(currentLevel);
@@ -1792,7 +1874,7 @@ function renderComposerControls(): void {
     if (exec === 'codex') {
       const perm = readOnlyMode
         ? describeCodexPermission('read-only', 'never')
-        : describeCodexPermission(st.codexSandbox, st.codexApproval, cx.defaultSandbox, cx.defaultApproval);
+        : describeCodexPermission(fixed?.codexSandbox ?? st.codexSandbox, fixed?.codexApproval ?? st.codexApproval, cx.defaultSandbox, cx.defaultApproval);
       permBtn.className = `inline-trigger perm-trigger ${perm.tone}`.trim();
       permLbl.textContent = perm.label;
       permBtn.title = readOnlyMode
@@ -1800,6 +1882,11 @@ function renderComposerControls(): void {
         : `Codex ${unbound ? '全局默认' : '会话'}权限：${perm.summary}\n点击切换免审批 / 按需审批 / 只读 / 完全访问`;
       permBtn.setAttribute('aria-expanded', String(openPopover === 'permission'));
     }
+  }
+
+  if (fixed) {
+    $('#btn-pick-model').title = fixed.model;
+    $('#btn-exec-extra').title = $('#btn-codex-perm').title = hint.textContent;
   }
 
   // Composer session mode button (auto follow-up / new write session / new read-only review)
@@ -1908,7 +1995,7 @@ function syncComposerActionButtons(): void {
     return;
   }
 
-  const isStopping = stoppingTaskIds.has(task.dispatchId);
+  const isStopping = taskStopping(task);
   stopBtn.hidden = false;
   stopBtn.disabled = isStopping;
   stopBtn.dataset.stopId = task.dispatchId;
@@ -2278,7 +2365,7 @@ function renderPopover(listOnly = false): void {
           exec === 'codex' && hasReadOnlyMode(getSelectedTask()) ? '<div class="perm-cli-note">本轮固定只读，以下权限仅用于其他任务。</div>' : ''}
         <div class="perm-cli-note">
           <span>当前本机 CLI 默认</span>
-          <code>${esc(cx.defaultSandbox || 'workspace-write')} · ${esc(cx.defaultApproval || 'on-request')}</code>
+          <code>${esc(codexCliPermissions(cx.defaultSandbox, cx.defaultApproval))}</code>
         </div>
         <div class="perm-preset-list">
           ${presets
@@ -2551,7 +2638,7 @@ function questionKey(q: PendingQuestion): string {
 
 function questionSignature(exec: Executor): string {
   return JSON.stringify(state?.pendingQuestions.filter(q => q.executor === exec).map(q => [
-    questionKey(q), q.status, q.otherWindow, stoppingTaskIds.has(q.dispatchId), questionErrors.get(q.questionId),
+    questionKey(q), q.status, q.otherWindow, taskStopping(q.dispatchId), questionErrors.get(q.questionId),
   ]));
 }
 
@@ -2564,7 +2651,7 @@ function renderQuestionCard(q: PendingQuestion): string {
       data-q-reply="${id}" data-q-val="${esc(o.value)}" title="${esc(o.description)}">${esc(o.label)}</button>`,
   ).join('');
   const owner = state?.tasks.find(t => t.dispatchId === q.dispatchId);
-  const stopping = stoppingTaskIds.has(q.dispatchId);
+  const stopping = taskStopping(q.dispatchId);
   const replying = answeringQuestions.has(questionKey(q)) || q.otherWindow || stopping;
   return `<div class="alert-card" data-question-id="${id}">
     <div class="alert-title">${esc(q.title)} <span class="badge yellow">${q.executor === 'codex' ? 'Codex' : 'OpenCode'}</span></div>
@@ -2616,7 +2703,7 @@ function collectFormAnswers(q: PendingQuestion, controls: HTMLFieldSetElement): 
 async function answerQuestion(q: PendingQuestion, controls: HTMLFieldSetElement, reply?: string): Promise<void> {
   const qid = q.questionId;
   const key = questionKey(q);
-  if (!state || q.otherWindow || stoppingTaskIds.has(q.dispatchId) || answeringQuestions.has(key)) return;
+  if (!state || q.otherWindow || taskStopping(q.dispatchId) || answeringQuestions.has(key)) return;
   const cwd = state.activeCwd;
   const current = () => state?.activeCwd === cwd && state.conversationId === q.conversationId &&
     state.pendingQuestions.some(item => questionKey(item) === key && item.status === 'open');
@@ -2638,7 +2725,7 @@ async function answerQuestion(q: PendingQuestion, controls: HTMLFieldSetElement,
       conversation_id: state.conversationId,
       cwd: state.activeCwd,
     }, () => {
-      if (!current() || stoppingTaskIds.has(q.dispatchId)) throw new Error('问题状态已变化，已暂停发送。');
+      if (!current() || taskStopping(q.dispatchId)) throw new Error('问题状态已变化，已暂停发送。');
     });
     if (!current()) return;
     if (res.ok) {
@@ -3294,20 +3381,27 @@ function renderTasksTab(container: HTMLElement): void {
     .map((p) => {
       const outside = p.needsWorkspaceConfirmation;
       const cwd = p.sourceCwd || p.workdir;
-      const pending = confirmingIds.has(p.dispatchId);
-      const btn = (executor: Executor, label: string) => available[executor].available
-        ? `<button type="button" class="btn sm ${executor === 'codex' ? 'primary' : 'green'}" data-confirm-exec="${executor}" data-confirm-id="${esc(p.dispatchId)}" ${pending ? 'disabled' : ''}>${outside ? '授权并派给' : '派给'} ${label}</button>`
-        : '';
+      const pending = confirmingIds.has(p.dispatchId) || taskStopping(p);
+      const requested = directoryExecutor(p);
+      const name = requested === 'codex' ? 'Codex' : 'OpenCode';
+      const unavailable = requested && !available[requested].available;
+      const btn = (executor: Executor, label: string) => {
+        if (!requested && !available[executor].available) return '';
+        return `<button type="button" class="btn sm ${executor === 'codex' ? 'primary' : 'green'}" data-confirm-exec="${executor}" data-confirm-id="${esc(p.dispatchId)}" ${pending || unavailable ? 'disabled' : ''}>${label}</button>`;
+      };
+      const prefix = outside ? '授权并派给' : '派给';
       return `<div class="alert-card ${outside ? '' : 'choice'}">
         <div class="alert-title">${outside ? '工作区外目录授权' : '待选择执行器'} · ${esc(p.title)}</div>
-        <div class="alert-body">任务模式：${p.mode === 'read-only' ? '只读审查' : '写入任务'}<br>工作目录：<code>${esc(cwd)}</code></div>
+        <div class="alert-body">${requested ? `执行器：<strong>${name}</strong> · ` : ''}任务模式：${p.mode === 'read-only' ? '只读审查' : '写入任务'}<br>工作目录：<code>${esc(cwd)}</code></div>
+        ${p.automation ? `<div class="alert-body">${esc([p.automation.model,p.automation.effort,taskPolicyLabel(p.automation),workspaceLabel(p.automation.workspace)].filter(Boolean).join(' · '))}</div>` : ''}
         <div class="alert-body dispatch-instructions">${esc(p.prompt)}</div>
         ${p.attachmentNames?.length ? `<div class="alert-body">附件：${p.attachmentNames.map(esc).join('、')}</div>` : ''}
         ${outside ? `<label class="sess-check"><input type="checkbox" data-remember-directory="${esc(p.dispatchId)}" ${pendingRememberedDirs.get(p.dispatchId) === cwd ? 'checked' : ''} ${pending ? 'disabled' : ''}/>
           <span><strong>在当前对话中记住此目录及其子目录</strong><small>默认只授权本次派单。勾选后，后续派单到这个范围将不再询问。</small></span>
         </label>` : ''}
+        ${unavailable ? `<div class="alert-body" role="alert">${name} 暂不可用，请检查安装后刷新面板。</div>` : ''}
         <div class="action-row">
-          ${btn('codex', 'Codex')}${btn('opencode', 'OpenCode')}
+          ${requested ? btn(requested, '授权目录并启动') : btn('codex', prefix + ' Codex') + btn('opencode', prefix + ' OpenCode')}
           <button type="button" class="btn sm danger" data-cancel-task="${esc(p.dispatchId)}" ${pending ? 'disabled' : ''}>撤销</button>
         </div>
       </div>`;
@@ -3337,13 +3431,14 @@ function renderTasksTab(container: HTMLElement): void {
     renderedTaskStatus = '';
     renderedQuestionSig = '';
     renderedHeroSig = '';
-    container.innerHTML = `${compactBar}${pendingHtml}${questionsHtml}
+    const empty = state.batches?.length ? historyPageButton() : `
       <div class="empty-state">
         ${HOME_LOGO}
         <h4>${exName} 暂无对话</h4>
         ${historyPageButton()}
         <p>在下方选择 ${exName} 模型、滑动思考强度并输入指令，即可独立派单，与另一执行器对话互不干扰。</p>
       </div>`;
+    container.innerHTML = compactBar + pendingHtml + questionsHtml + empty;
     restoreControls();
     return;
   }
@@ -3357,7 +3452,11 @@ function renderTasksTab(container: HTMLElement): void {
     task.effort || '默认思考',
     task.workspaceKind === 'worktree' ? 'Worktree' : task.workspaceKind === 'discarded' ? 'Worktree 已清理' : '原地',
   ];
-  if (task.executor === 'codex' && (task.codexSandbox !== 'inherit' || task.codexApproval !== 'inherit')) {
+  if (task.automation) {
+    metaParts[0] = task.executor === 'opencode' ? 'OpenCode' : 'Codex';
+    metaParts[1] = task.automation.model;
+    metaParts.push('自动调度', taskPolicyLabel(task.automation));
+  } else if (task.executor === 'codex' && (task.codexSandbox !== 'inherit' || task.codexApproval !== 'inherit')) {
     const taskPerm = describeCodexPermission(task.codexSandbox, task.codexApproval);
     metaParts.push(taskPerm.label);
   }
@@ -3394,7 +3493,7 @@ function renderTasksTab(container: HTMLElement): void {
     <div class="action-row">
       ${diffTotal > 0 ? `<button type="button" class="btn sm primary" data-jump-diff="1">查看 Diff (${diffTotal})</button>` : ''}
       ${worktreeBtns}
-      ${task.status === 'running' ? `<button type="button" class="btn sm danger" data-cancel-task="${esc(task.dispatchId)}" ${stoppingTaskIds.has(task.dispatchId) ? 'disabled' : ''}>${stoppingTaskIds.has(task.dispatchId) ? '停止中…' : '中止'}</button>` : ''}
+      ${task.status === 'running' ? `<button type="button" class="btn sm danger" data-cancel-task="${esc(task.dispatchId)}" ${taskStopping(task) ? 'disabled' : ''}>${taskStopping(task) ? '停止中…' : '中止'}</button>` : ''}
       ${
         task.status !== 'running'
           ? `<button type="button" class="btn sm ${confirmingDelete ? 'danger' : 'subtle'}" data-delete-task="${esc(task.dispatchId)}" ${checkingDelete || deleting ? 'disabled' : ''} title="仅删除本会话所有轮次的监管器记录及附件副本，保留原生会话和工作树">${deleting ? '删除中…' : checkingDelete ? '正在核对…' : confirmingDelete ? '确认删除整段 ' + singleDeletePreview!.turnCount + ' 轮记录及草稿附件？' : '删除记录'}</button>`
@@ -3528,7 +3627,7 @@ function contextMeterSig(task: DispatchRecord): string {
 function computeTaskHeroSig(exec: Executor, task: DispatchRecord): string {
   const pendingIds = (state?.tasks || [])
     .filter((t) => t.status === 'pending')
-    .map((t) => [t.dispatchId, t.instanceId, t.revision, t.needsWorkspaceConfirmation, t.sourceCwd].join(':'))
+    .map((t) => [t.dispatchId, t.instanceId, t.revision, t.needsWorkspaceConfirmation, t.requestedExecutor, t.sourceCwd].join(':'))
     .join(',');
   const groupSig = groupedVisibleTasks(exec)
     .map((g) => `${g.task.dispatchId}:${g.turnCount}:${g.task.status}`)
@@ -3543,7 +3642,7 @@ function computeTaskHeroSig(exec: Executor, task: DispatchRecord): string {
     task.summaryOnly ? 'sum' : 'full',
     task.title || '',
     task.model || '',
-    task.effort || '',
+    task.effort || '', task.automation && JSON.stringify(task.automation),
     task.workdir || '',
     task.endedMs || 0,
     task.mode,
@@ -3554,7 +3653,7 @@ function computeTaskHeroSig(exec: Executor, task: DispatchRecord): string {
     task.error || '',
     task.workspaceKind,
     armedDeleteKey,
-    stoppingTaskIds.has(task.dispatchId) ? 'stopping' : '',
+    taskStopping(task) ? 'stopping' : '',
   ].join('|');
 }
 
@@ -3800,7 +3899,18 @@ function patchCopyWarning(file: DiffFile): string {
   return '';
 }
 
-function buildDiffCardsHtml(task: DispatchRecord | null, filtered: DiffFile[]): string {
+function renderDiffCards(host: HTMLElement, task: DispatchRecord | null, filtered: DiffFile[], expand: boolean): void {
+  // Filtering often returns the exact same files. Preserve those nodes and
+  // scroll positions instead of repeating syntax highlighting.
+  const cards = host.querySelectorAll<HTMLDetailsElement>('details[data-diff-key]');
+  if (filtered.length && filtered.length === cards.length && host.dataset.view === diffViewKey &&
+      filtered.every((file, i) => diffCardFiles.get(cards[i]) === file)) return;
+  host.dataset.view = diffViewKey;
+  host.innerHTML = buildDiffCardsHtml(task, filtered, expand);
+  host.querySelectorAll<HTMLElement>('details[data-diff-key]').forEach((card, i) => diffCardFiles.set(card, filtered[i]));
+}
+
+function buildDiffCardsHtml(task: DispatchRecord | null, filtered: DiffFile[], expand: boolean): string {
   const workspace = currentWorkspaceDiff(task);
   const warning = workspace ? workspace.warning : task?.diffWarning;
   if (!filtered.length) {
@@ -3822,10 +3932,10 @@ function buildDiffCardsHtml(task: DispatchRecord | null, filtered: DiffFile[]): 
             : f.kind === 'renamed'
               ? { text: 'R', cls: 'yellow' }
               : { text: 'M', cls: 'blue' };
-      const diffKey = `diff:${task?.dispatchId || '_ws'}:${f.path}`;
+      const diffKey = `diff:${diffViewKey}:${f.path}`;
       const unavailable = patchCopyWarning(f);
-      const isOpen = diffExpandAll ? !userClosedDiffKeys.has(diffKey) : userOpenKeys.has(diffKey);
-      return `<details class="diff-file-card" data-diff-key="${esc(diffKey)}" ${isOpen ? 'open' : ''}>
+      const isOpen = expand ? !userClosedDiffKeys.has(diffKey) : userOpenKeys.has(diffKey);
+      return `<details class="diff-file-card" data-diff-key="${esc(diffKey)}" data-auto-open="${expand}" ${isOpen ? 'open' : ''}>
         <summary class="diff-file-head">
           <span class="badge ${km.cls}">${km.text}</span>
           <span class="diff-file-path" title="${esc(f.path)}">${esc(f.oldPath ? `${f.oldPath} → ${f.path}` : f.path)}</span>
@@ -3834,7 +3944,7 @@ function buildDiffCardsHtml(task: DispatchRecord | null, filtered: DiffFile[]): 
           ${unavailable ? `<span class="badge yellow" title="此预览不能用作文本补丁">${unavailable}</span>` : `<button type="button" class="btn sm subtle" data-copy-patch="${idx}">复制</button>`}
           ${openDir ? `<button type="button" class="btn sm subtle" data-open-file="${esc(f.path)}">打开</button>` : ''}
         </summary>
-        <div class="diff-code">${renderDiffLines(f.patch, f.path)}</div>
+        <div class="diff-code">${isOpen ? renderDiffLines(f.patch, f.path) : ''}</div>
       </details>`;
     })
     .join('');
@@ -3852,6 +3962,17 @@ function renderDiffTab(container: HTMLElement, cardsOnly = false): void {
   const warning = (workspace ? workspace.warning : task?.diffWarning) ||
     (diffs.some(f => f.truncated) ? '部分文件的补丁预览不完整，请在工作目录核对原文件。' : '');
   const filtered = visibleDiffs(diffs);
+  const view = JSON.stringify([scopeEpoch, task?.instanceId, task?.dispatchId, task?.createdMs, task?.workspaceKind, !!workspace]);
+  if (diffViewKey !== view) {
+    diffViewKey = view;
+    diffExpandAll = null;
+    userClosedDiffKeys.clear();
+    for (const key of userOpenKeys) if (key.startsWith('diff:')) userOpenKeys.delete(key);
+  }
+  // Open small changes as before. Large patches start with file headers only.
+  const expand = diffExpandAll ?? (diffs.length <= 12 &&
+    diffs.reduce((n, f) => n + (f.patch?.length || 0), 0) <= 24000 &&
+    diffs.reduce((n, f) => n + f.additions + f.deletions, 0) <= 1000);
   const totalAdd = filtered.reduce((a, f) => a + f.additions, 0);
   const totalDel = filtered.reduce((a, f) => a + f.deletions, 0);
 
@@ -3864,7 +3985,10 @@ function renderDiffTab(container: HTMLElement, cardsOnly = false): void {
       if (cFiles) cFiles.textContent = `${filtered.length} 文件`;
       if (cAdd) cAdd.textContent = `+${totalAdd}`;
       if (cDel) cDel.textContent = `-${totalDel}`;
-      host.innerHTML = buildDiffCardsHtml(task, filtered);
+      renderDiffCards(host, task, filtered, expand);
+      const toggle = $('#btn-diff-toggle');
+      toggle.dataset.expand = String(!expand);
+      toggle.textContent = expand ? '折叠' : '展开';
       return;
     }
   }
@@ -3900,7 +4024,7 @@ function renderDiffTab(container: HTMLElement, cardsOnly = false): void {
       <span class="badge red" id="diff-cnt-del">-${totalDel}</span>
       <input type="search" class="search-input" id="diff-filter-input" style="flex:1;min-width:110px;max-width:200px;margin-left:auto" placeholder="筛选文件…" value="${esc(diffFilter)}" />
       <button type="button" class="btn sm subtle" id="btn-diff-refresh">刷新</button>
-      <button type="button" class="btn sm subtle" id="btn-diff-toggle">${diffExpandAll ? '折叠' : '展开'}</button>
+      <button type="button" class="btn sm subtle" id="btn-diff-toggle" data-expand="${!expand}">${expand ? '折叠' : '展开'}</button>
       ${wtApply}
       ${ocRevert}
     </div>
@@ -3918,7 +4042,8 @@ function renderDiffTab(container: HTMLElement, cardsOnly = false): void {
     </div>` : task?.revertPending ? '<div class="diff-warning" role="alert">此会话有待核对的回滚。文件可能已经改变，请先核对暂存状态。</div>' : ''}
   </div>`;
 
-  container.innerHTML = `${toolbar}<div id="diff-cards-host">${buildDiffCardsHtml(task, filtered)}</div>`;
+  container.innerHTML = `${toolbar}<div id="diff-cards-host"></div>`;
+  renderDiffCards($('#diff-cards-host'), task, filtered, expand);
 }
 
 // ── Native Capabilities & Quota ──────────────────────────────────────────────
@@ -4002,7 +4127,7 @@ function renderNativeTab(container: HTMLElement): void {
   const isOcSession = task?.executor === 'opencode' && task.workspaceKind !== 'discarded' && task.nativeSessionId;
   const commandTarget = commandKey(task);
   const targetChanged = isOcSession && commandTargetChanged(task);
-  const hasOcSession = isOcSession && !targetChanged && !isOcSessionBusy(task);
+  const hasOcSession = isOcSession && !task.automation && !targetChanged && !isOcSessionBusy(task);
   const commandArgs = ocCommandDrafts.get(commandTarget) || '';
   const st7 = state.opencodeStats7d;
 
@@ -4064,8 +4189,8 @@ function renderNativeTab(container: HTMLElement): void {
         <div class="hero-meta-line" style="margin-top:8px">
           <span>${state.codexModels.length} 模型</span><span class="meta-sep">·</span>
           <span>默认 ${esc(cx.defaultModel || '-')}</span><span class="meta-sep">·</span>
-          <span>CLI沙盒 ${esc(cx.defaultSandbox || '-')}</span><span class="meta-sep">·</span>
-          <span>CLI审批 ${esc(cx.defaultApproval || '-')}</span>
+          <span>CLI沙盒 ${esc(cx.defaultSandbox || '未确认')}</span><span class="meta-sep">·</span>
+          <span>CLI审批 ${esc(cx.defaultApproval || '未确认')}</span>
         </div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;padding-top:8px;border-top:1px solid var(--border-soft);font-size:11.5px;color:var(--ink-2)">
           <span>${state.conversationId === '_global' ? '全局默认权限' : '当前会话权限'}：<strong>${esc(describeCodexPermission(state.settings.codexSandbox, state.settings.codexApproval, cx.defaultSandbox, cx.defaultApproval).summary)}</strong></span>
@@ -4104,7 +4229,7 @@ function renderNativeTab(container: HTMLElement): void {
     ${toolTableHtml}
 
     <section class="card">
-      <div style="font-size:12px;font-weight:700;margin-bottom:7px">OpenCode 原生斜杠命令${hasOcSession || targetChanged ? '' : isOcSession ? '（请等待当前轮次结束）' : '（选中 OpenCode 会话可用）'}</div>
+      <div style="font-size:12px;font-weight:700;margin-bottom:7px">OpenCode 原生斜杠命令${task?.automation && isOcSession ? '（自动任务请另建手动会话）' : hasOcSession || targetChanged ? '' : isOcSession ? '（请等待当前轮次结束）' : '（选中 OpenCode 会话可用）'}</div>
       ${isOcSession ? `<div class="sess-note sess-path">${esc(task.title)} · ${task.mode === 'read-only' ? '只读' : '可写'}<br>${esc(task.workdir)}</div>` : ''}
       ${targetChanged ? '<div class="diff-warning">命令目标已变化。请返回原任务，或核对上方目录后切换。 <button type="button" class="btn sm subtle" data-use-command-target>切换到此任务</button></div>' : ''}
       <input type="text" class="search-input" id="oc-cmd-args" style="margin-bottom:8px" placeholder="可选命令参数（如目标文件或说明）…" value="${esc(commandArgs)}" ${hasOcSession ? '' : 'disabled'} />
@@ -4183,6 +4308,36 @@ function clearScopeKey(key: string): string {
   ]);
 }
 
+type SessionSummary = DispatchConversation['sessions'][number];
+
+function sessionBadges(task: SessionSummary): string {
+  const executor = task.executor || task.requestedExecutor;
+  const tag = executor === 'opencode' ? '<span class="badge green">OpenCode</span>'
+    : executor === 'codex' ? '<span class="badge blue">Codex</span>' : '<span class="badge">待选</span>';
+  const label = task.status === 'pending' && task.needsWorkspaceConfirmation && task.requestedExecutor
+    ? '待目录授权' : statusLabel(task.status).text;
+  return `${tag}<span>${task.turnCount} 轮 · ${label}</span>`;
+}
+
+function renderConversationRows(group: HTMLDetailsElement): void {
+  const rows = group.querySelector<HTMLElement>('.sess-children');
+  if (!rows) return;
+  const conversation = dispatchPreview?.conversations[Number(group.dataset.sessionIndex)];
+  if (!group.open || !showAllConversations || !conversation || conversation.conversationId !== group.dataset.cid) {
+    rows.replaceChildren();
+    return;
+  }
+  if (rows.hasChildNodes() && rows.dataset.native === String(globalDeleteNative)) return;
+  rows.dataset.native = String(globalDeleteNative);
+  rows.innerHTML = conversation.sessions.map(t => `<div class="sess-row"><div class="sess-row-info">
+    <div class="sess-row-title" title="${esc(t.title)}">${esc(t.title)}</div>
+    <div class="sess-row-meta">${sessionBadges(t)}
+      ${t.busy || t.status === 'running' ? '<span>保留</span>' : globalDeleteNative && t.nativeDeletable ? '<span>同步删除原生</span>' : ''}
+    </div>
+    <div class="sess-note sess-path" title="${esc(t.cwd)}">${esc(t.cwd)}</div>
+  </div></div>`).join('');
+}
+
 function renderSessionsModal(): void {
   const body = $('#modal-sessions-body');
   if (!state) return;
@@ -4195,7 +4350,7 @@ function renderSessionsModal(): void {
   const protectedSession = (t: typeof allSessions[number]) => t.busy || t.status === 'running';
   const removable = allSessions.filter(t => !protectedSession(t));
   const turns = (list: typeof allSessions) => list.reduce((total, t) => total + t.turnCount, 0);
-  const countByExecutor = (executor: Executor) => allSessions.filter(t => t.executor === executor).length;
+  const countByExecutor = (executor: Executor) => allSessions.filter(t => (t.executor || t.requestedExecutor) === executor).length;
   const skips = allSessions.length - removable.length;
   const cwd = state.activeCwd;
   const clearBtn = (key: string, label: string) => {
@@ -4206,37 +4361,27 @@ function renderSessionsModal(): void {
     const confirm = `确认删除 ${targets.length} 个${executor}会话（${turns(targets)} 轮）？`;
     return `<button type="button" class="btn sm ${armed ? 'danger-solid' : 'danger'}" data-clear-key="${key}" data-clear-exec="${exec}" ${disabled ? 'disabled' : ''}>${clearingSessions ? '清理中…' : armed ? confirm : label}</button>`;
   };
-  const tag = (executor: Executor | '') => executor === 'opencode'
-    ? '<span class="badge green">OpenCode</span>'
-    : executor === 'codex' ? '<span class="badge blue">Codex</span>' : '<span class="badge">待选</span>';
-  const localList = global ? '' : allSessions.map(t => {
-    const running = protectedSession(t);
-    const deleting = deletingTaskIds.has(t.dispatchId);
-    const armed = armedDeleteKey === t.dispatchId;
-    return `<div class="sess-row">
-      <div class="sess-row-info">
-        <div class="sess-row-title" title="${esc(t.title)}">${esc(t.title)}</div>
-        <div class="sess-row-meta">${tag(t.executor)}
-          <span>${t.turnCount} 轮 · ${statusLabel(t.status).text}</span>
-          ${enableNative && t.nativeDeletable ? '<span>同步删除原生</span>' : ''}
-        </div>
-        ${t.cwd !== cwd ? `<div class="sess-note sess-path" title="${esc(t.cwd)}">${esc(t.cwd)}</div>` : ''}
-      </div>
-      <button type="button" class="btn sm ${armed ? 'danger' : 'subtle'}" data-delete-task="${esc(t.dispatchId)}" ${running || busy ? 'disabled' : ''}>${running ? '保留' : deleting ? '删除中…' : armed ? `确认删除 ${t.turnCount} 轮及草稿附件？` : '删除'}</button>
-    </div>`;
-  }).join('');
-  const expanded = new Set(Array.from(body.querySelectorAll<HTMLDetailsElement>('details[open]'), d => d.dataset.cid));
-  const scroll = body.querySelector('.sess-list')?.scrollTop || 0;
-  const globalList = !global ? '' : convs.map((c) => `<details class="sess-conversation" data-cid="${esc(c.conversationId)}" ${expanded.has(c.conversationId) ? 'open' : ''}>
-    <summary title="${esc(c.conversationId)}">${esc(c.title)}<small>${c.sessions.length} 个会话${c.conversationId === state?.conversationId ? ' · 当前对话' : ''}</small></summary>
-    ${c.sessions.map((t) => `<div class="sess-row"><div class="sess-row-info">
+  // Changes to confirmations and progress should not rebuild thousands of
+  // session rows. The preview epoch changes on every scope switch or reload.
+  const previous = body.querySelector<HTMLElement>('.sess-list');
+  const reuse = !!dispatchPreview && previous?.dataset.epoch === String(sessionViewEpoch) &&
+    (global || previous.dataset.native === String(enableNative));
+  const scroll = previous?.scrollTop || 0;
+  const localList = global || reuse ? '' : allSessions.map(t => `<div class="sess-row">
+    <div class="sess-row-info">
       <div class="sess-row-title" title="${esc(t.title)}">${esc(t.title)}</div>
-      <div class="sess-row-meta">${tag(t.executor)}<span>${t.turnCount} 轮 · ${statusLabel(t.status).text}</span>
-        ${protectedSession(t) ? '<span>保留</span>' : enableNative && t.nativeDeletable ? '<span>同步删除原生</span>' : ''}
+      <div class="sess-row-meta">${sessionBadges(t)}
+        ${enableNative && t.nativeDeletable ? '<span>同步删除原生</span>' : ''}
       </div>
-      <div class="sess-note sess-path" title="${esc(t.cwd)}">${esc(t.cwd)}</div>
-    </div></div>`).join('')}
-  </details>`).join('');
+      ${t.cwd !== cwd ? `<div class="sess-note sess-path" title="${esc(t.cwd)}">${esc(t.cwd)}</div>` : ''}
+    </div>
+    <button type="button" class="btn sm subtle" data-delete-task="${esc(t.dispatchId)}"></button>
+  </div>`).join('');
+  const globalList = !global || reuse ? '' : convs.map((c,i) =>
+    `<details class="sess-conversation" data-session-index="${i}" data-cid="${esc(c.conversationId)}">
+      <summary title="${esc(c.conversationId)}">${esc(c.title)}<small>${c.sessions.length} 个会话${c.conversationId === state?.conversationId ? ' · 当前对话' : ''}</small></summary>
+      <div class="sess-children"></div>
+    </details>`).join('');
   const counts = `${global ? convs.length + ' 个对话 · ' : ''}${allSessions.length} 个会话 · ${turns(allSessions)} 轮`;
   const nativeCount = removable.filter(t => t.nativeDeletable).length;
   const notice = !removable.length ? '当前会话仍在执行、压缩或受关联任务保护。'
@@ -4245,7 +4390,7 @@ function renderSessionsModal(): void {
     <code title="${esc(cwd)}">${esc(cwd.split('/').filter(Boolean).pop() || '当前目录')}</code></div>`;
   const empty = !global && state.conversationId === '_global' ? '尚未绑定当前对话。'
     : previewLoading ? '正在核对派单范围…' : dispatchPreview ? '暂无派单记录' : '请刷新列表后再清理';
-  body.innerHTML = `
+  const controls = `
     <label class="sess-check sess-scope">
       <input type="checkbox" id="chk-all-conversations" ${global ? 'checked' : ''} ${busy ? 'disabled' : ''} />
       <span><strong>查看所有派单对话</strong>
@@ -4270,14 +4415,35 @@ function renderSessionsModal(): void {
           clearBtn('all', '清空当前全部会话')}
     </div>
     ${sessionFeedback ? `<div role="status" class="sess-feedback ${sessionFeedback.tone}">${esc(sessionFeedback.text)}</div>` : ''}
-    <div class="sess-list">${(global ? globalList : localList) || `<div class="sess-note">${empty}</div>`}</div>`;
-  body.querySelector('.sess-list')!.scrollTop = scroll;
+    `;
+  if (reuse && previous) {
+    while (body.firstChild && body.firstChild !== previous) body.firstChild.remove();
+    previous.insertAdjacentHTML('beforebegin', controls);
+    if (global) previous.querySelectorAll<HTMLDetailsElement>('details[open]').forEach(renderConversationRows);
+  } else {
+    body.innerHTML = `${controls}<div class="sess-list" data-epoch="${dispatchPreview ? sessionViewEpoch : ''}" data-native="${enableNative}">
+      ${(global ? globalList : localList) || `<div class="sess-note">${empty}</div>`}
+    </div>`;
+    body.querySelector('.sess-list')!.scrollTop = scroll;
+  }
+  if (!global) body.querySelectorAll<HTMLButtonElement>('[data-delete-task]').forEach((button, i) => {
+    const t = allSessions[i];
+    const armed = armedDeleteKey === t.dispatchId;
+    const running = protectedSession(t);
+    const label = running ? '保留' : deletingTaskIds.has(t.dispatchId) ? '删除中…'
+      : armed ? `确认删除 ${t.turnCount} 轮及草稿附件？` : '删除';
+    button.classList.toggle('danger', armed);
+    button.classList.toggle('subtle', !armed);
+    button.disabled = !!running || busy;
+    if (button.textContent !== label) button.textContent = label;
+  });
   $<HTMLButtonElement>('#modal-sessions-refresh').disabled = busy || previewLoading;
 }
 
 // ── Full Paint & State Sync ──────────────────────────────────────────────────
 function renderAll(allowInPlace = false): void {
   if (!state) return;
+  automationPanel.update(activeTab === 'tasks');
   renderHeaderAndBar();
   renderSidebarList();
   renderComposerControls();
@@ -4326,6 +4492,7 @@ function switchPanelScope(cid: string, cwd: string, suspend = false): void {
     parkDraft(true);
   }
   scopeEpoch++;
+  automationPanel.reset();
   if (pollTimer) clearTimeout(pollTimer);
   pollTimer = null;
   historyLimit = HISTORY_PAGE_SIZE;
@@ -4399,6 +4566,10 @@ function applySnapshot(incoming: SupervisorSnapshot, applyFocus = false): void {
   const firstSnapshot = !state;
   const preserveSettings = state && (hasPendingChatSettingsSave() || effortSaveTimer !== null) ? state.settings : null;
   const preserveDefaults = state && settingsQueue.has('_global') ? state.globalDefaults : null;
+  if (state?.automationPolicy && incoming.automationPolicy &&
+      state.automationPolicy.revision > incoming.automationPolicy.revision) {
+    incoming.automationPolicy = state.automationPolicy;
+  }
   const prevTasksById = state ? new Map(state.tasks.map((t) => [t.dispatchId, t])) : null;
   const tasks = incoming.tasks.filter((t) => cid !== '_global' && t.conversationId === cid && !t.external);
   const ids = new Set(tasks.map((t) => t.dispatchId));
@@ -4417,7 +4588,6 @@ function applySnapshot(incoming: SupervisorSnapshot, applyFocus = false): void {
       streamVersionsByTask.delete(next.dispatchId);
       sessionHistoryCache.delete(next.dispatchId);
       pendingRememberedDirs.delete(next.dispatchId);
-      stoppingTaskIds.delete(next.dispatchId);
       if (workspaceDiff?.dispatchId === next.dispatchId) workspaceDiff = null;
       if (armedDeleteKey === next.dispatchId) disarmSessionActions();
       continue;
@@ -4449,10 +4619,11 @@ function applySnapshot(incoming: SupervisorSnapshot, applyFocus = false): void {
   for (const sid of Array.from(taskDetailLoadingIds)) {
     if (!allTaskIds.has(sid)) taskDetailLoadingIds.delete(sid);
   }
-  // Clear stopping markers once backend confirms a task has actually left 'running' state
-  for (const sid of Array.from(stoppingTaskIds)) {
-    const matched = state.tasks.find((t) => t.dispatchId === sid);
-    if (matched && !['running', 'pending'].includes(matched.status)) stoppingTaskIds.delete(sid);
+  // Keep markers for temporarily hidden tasks. Clear terminal and recycled IDs.
+  if (stoppingTasks.size) for (const task of state.tasks) {
+    if (stoppingTasks.has(task.dispatchId) && (!taskStopping(task) || TERMINAL_STATUSES.has(task.status))) {
+      stoppingTasks.delete(task.dispatchId);
+    }
   }
   const openQIds = new Set((state.pendingQuestions || []).filter((q) => q.status === 'open').map((q) => q.questionId));
   for (const qid of Array.from(questionErrors.keys())) {
@@ -4463,12 +4634,19 @@ function applySnapshot(incoming: SupervisorSnapshot, applyFocus = false): void {
     state.settings = preserveSettings;
   }
   refreshDefaultsDraft();
-  if (cid !== '_global' && focusedExecutor && !state.tasks.some((t) => t.executor === focusedExecutor) && !state.query) {
+  if (cid !== '_global' && focusedExecutor && !previewExecutorOnly() && !state.tasks.some(t =>
+      t.executor === focusedExecutor || directoryExecutor(t) === focusedExecutor) && !state.query) {
     focusedExecutor = null;
   }
   if (incoming.focusDispatchId) {
     const focused = state.tasks.find((t) => t.dispatchId === incoming.focusDispatchId);
-    if (focused && (focused.executor === 'codex' || focused.executor === 'opencode')) {
+    const requested = focused && directoryExecutor(focused);
+    const previous = prevTasksById?.get(incoming.focusDispatchId);
+    if (focused && requested && (applyFocus || firstSnapshot) && !currentDraft &&
+        (!previous || !sameTaskInstance(previous, focused) || directoryExecutor(previous) !== requested)) {
+      // Preview the requested CLI without treating a pending grant as a conversation.
+      focusedExecutor = requested === state.settings.executor ? null : requested;
+    } else if (focused && (focused.executor === 'codex' || focused.executor === 'opencode')) {
       // Only let host-initiated open_supervisor (applyFocus=true) override an active selection;
       // periodic poll_state only fills an empty selection so it never hijacks a newly clicked/submitted task.
       if (applyFocus || firstSnapshot) focusedExecutor = focused.executor === state.settings.executor ? null : focused.executor;
@@ -4604,7 +4782,8 @@ function scheduleNextPoll(): void {
   if (panelClosed || document.hidden || awaitingExplicitBinding) return;
   const tasks = state?.tasks || [];
   const hasCompacting = pendingCompactions.size > 0 || tasks.some((t) => t.compactingState === 'running' || t.compactingState === 'queued');
-  const hasActive = tasks.some((t) => t.status === 'running' || t.status === 'pending');
+  const hasActive = tasks.some((t) => t.status === 'running' || t.status === 'pending') ||
+    state?.batches?.some(b=>['queued','running','stopping'].includes(b.status));
   // Compaction is driven by polling for idle tasks, so refresh faster while a ring/spinner is active.
   const delay = hasCompacting ? 800 : hasActive ? 2500 : 4500;
   pollTimer = window.setTimeout(() => void pollNow(false), delay);
@@ -4705,6 +4884,7 @@ function wireEffortSlider(): void {
   };
 
   const commitSlider = (nextIdx: number, immediateSave = false) => {
+    if (automaticTurn()) return;
     const clamped = Math.max(0, Math.min(sliderStops.length - 1, nextIdx));
     if (clamped === sliderIndex && !immediateSave) return;
     const changed = clamped !== sliderIndex;
@@ -4720,6 +4900,7 @@ function wireEffortSlider(): void {
   };
 
   track.addEventListener('pointerdown', (ev) => {
+    if (automaticTurn()) return;
     sliderDragging = true;
     wrap.classList.add('dragging');
     track.setPointerCapture(ev.pointerId);
@@ -4780,6 +4961,26 @@ function wireEffortSlider(): void {
 // ── Wire All UI Controls ─────────────────────────────────────────────────────
 function wireEvents() {
   wireEffortSlider();
+  automationPanel = wireAutomationPanel({
+    current: () => state,
+    call: callTool,
+    beforeOpen: () => { closePopover(); closeTurnJump(); closeTaskPicker(); },
+    repaint: () => renderAll(true),
+    refresh: async () => {
+      if (state) state.fingerprint = '';
+      return (await pollNow(false)).ok;
+    },
+    view: item => {
+      const task = state?.tasks.find(t => t.dispatchId === item.dispatchId &&
+        t.instanceId === item.instanceId && t.executor === item.config.executor);
+      if (!task?.executor) { showActionError('任务已变化，请刷新后重试。'); return; }
+      if (getSelectedTask()?.dispatchId !== task.dispatchId) parkDraft();
+      focusedExecutor = task.executor;
+      selectTask(task.dispatchId);
+      renderAll(false);
+      $('.hero-title')?.scrollIntoView({block:'nearest'});
+    },
+  });
   const updates = wireUpdates(
     args => callTool<UpdateSnapshot>('manage_updates', args),
     app,
@@ -4877,6 +5078,7 @@ function wireEvents() {
       if (state?.conversationId === '_global') return previewExecutor(target);
       closePopover();
       if (target !== activeExecutor()) parkDraft();
+      if (previewExecutorOnly()) return previewExecutor(target);
       applySettingsOptimistic({ executor: target }, 'chat', `已切换为 ${target === 'codex' ? 'Codex' : 'OpenCode'}`);
       const targetEmpty =
         state &&
@@ -5060,6 +5262,10 @@ function wireEvents() {
       const el = ev.target as HTMLElement | null;
       if (!el || el.tagName !== 'DETAILS') return;
       const isOpen = (el as HTMLDetailsElement).open;
+      if (el.dataset.sessionIndex !== undefined) {
+        renderConversationRows(el as HTMLDetailsElement);
+        return;
+      }
       if (el.dataset.stepKey) {
         if (isOpen) userOpenKeys.add(el.dataset.stepKey);
         else userOpenKeys.delete(el.dataset.stepKey);
@@ -5080,7 +5286,12 @@ function wireEvents() {
         else userClosedPlanKeys.add(el.dataset.planKey);
       } else if (el.dataset.diffKey) {
         const dk = el.dataset.diffKey;
-        if (diffExpandAll) {
+        const file = diffCardFiles.get(el);
+        const code = el.querySelector<HTMLElement>('.diff-code');
+        if (!file || !code) return;
+        if (!isOpen) code.replaceChildren();
+        else if (!code.hasChildNodes()) code.innerHTML = renderDiffLines(file.patch, file.path);
+        if (el.dataset.autoOpen === 'true') {
           if (isOpen) userClosedDiffKeys.delete(dk);
           else userClosedDiffKeys.add(dk);
         } else {
@@ -5345,9 +5556,11 @@ function wireEvents() {
     if (confBtn?.dataset.confirmExec && confBtn.dataset.confirmId) {
       const id = confBtn.dataset.confirmId;
       const task = state?.tasks.find(t => t.dispatchId === id && t.status === 'pending');
-      if (!state || !task || confirmingIds.has(id)) return;
+      if (!state || !task || confirmingIds.has(id) || taskStopping(task)) return;
       const epoch = scopeEpoch;
       const executor = confBtn.dataset.confirmExec as Executor;
+      const requested = directoryExecutor(task);
+      if ((requested && requested !== executor) || !state.executors[executor]?.available) return;
       const targetCwd = task.sourceCwd || task.workdir;
       const remember = Boolean(task.needsWorkspaceConfirmation && pendingRememberedDirs.get(id) === targetCwd);
       confirmingIds.add(id);
@@ -5355,12 +5568,6 @@ function wireEvents() {
       try {
         const settings = await confirmedDispatchSettings(epoch);
         if (!settings || epoch !== scopeEpoch) return;
-        const pending = state.tasks.find(t => t.dispatchId === id && t.status === 'pending');
-        if (!pending || pending.instanceId !== task.instanceId || pending.createdMs !== task.createdMs || (pending.sourceCwd || pending.workdir) !== targetCwd ||
-            pending.needsWorkspaceConfirmation !== task.needsWorkspaceConfirmation) {
-          showActionError('待确认任务已变更，请刷新并核对实际工作目录。');
-          return;
-        }
         const res = await callTool('confirm_pending', {
           dispatch_id: id, expected_instance_id:task.instanceId,
           executor,
@@ -5368,13 +5575,22 @@ function wireEvents() {
           cwd: state.activeCwd,
           settings_revision: settings.updatedMs,
           remember_directory: remember,
+        }, () => {
+          const pending = state?.tasks.find(t => sameTaskInstance(t, task) && t.status === 'pending');
+          if (!state || epoch !== scopeEpoch || !pending || (pending.sourceCwd || pending.workdir) !== targetCwd ||
+              pending.needsWorkspaceConfirmation !== task.needsWorkspaceConfirmation ||
+              directoryExecutor(pending) !== requested || !state.executors[executor].available) {
+            throw new Error('待确认任务已变更，请刷新并核对执行器和工作目录。');
+          }
         });
         if (epoch !== scopeEpoch) return;
         if (res.ok) {
           clearActionError();
           pendingRememberedDirs.delete(id);
-          focusedExecutor = executor;
-          setSelectedId(id, executor);
+          if (!currentDraft) {
+            focusedExecutor = executor;
+            setSelectedId(id, executor);
+          }
         } else showActionError(`启动任务失败：${res.error || '未知错误'}`);
         state.fingerprint = '';
         await pollNow(false);
@@ -5444,7 +5660,7 @@ function wireEvents() {
       sessionFeedback = { text: '正在删除会话…', tone: 'info' };
       if ($<HTMLDialogElement>('#modal-sessions').open) renderSessionsModal();
       try {
-        const res = await callTool<{ ok?: boolean; message?: string }>('delete_task', {
+        const res = await callTool<{ ok?: boolean; message?: string; deletedInstanceIds?: string[] }>('delete_task', {
           dispatch_id: targetId,
           cleanup_worktree: false,
           delete_native: inDialog && sessionDeleteNative,
@@ -5452,27 +5668,27 @@ function wireEvents() {
           conversation_id: pinnedConversationId || state?.conversationId || '',
           cwd: pinnedCwd || state?.activeCwd || '',
         });
-        if (res.ok && res.data?.ok !== false) releaseDrafts();
+        const succeeded = res.ok && res.data?.ok !== false;
+        const deleted = succeeded ? releaseDrafts(res.data?.deletedInstanceIds) : null;
         if (scopeEpoch !== epoch) return;
         if (viewEpoch !== sessionViewEpoch) {
           state.fingerprint = '';
           void pollNow(false);
           return;
         }
-        const succeeded = Boolean(res.ok && res.data?.ok !== false);
         if (succeeded) {
           if (state) {
-            const targetRec = state.tasks.find((t) => t.dispatchId === targetId);
-            state.tasks = state.tasks.filter(
-              (t) =>
-                t.dispatchId !== targetId &&
-                !(targetRec?.nativeSessionId && t.executor === targetRec.executor && t.nativeSessionId === targetRec.nativeSessionId),
-            );
+            state.tasks = state.tasks.filter(t => deleted
+              ? !t.instanceId || !deleted.has(t.instanceId)
+              : t.dispatchId !== targetId &&
+                !(selected?.nativeSessionId && t.executor === selected.executor && t.nativeSessionId === selected.nativeSessionId));
             state.externalSessions = [];
             state.fingerprint = '';
           }
-          if (selectedByExecutor.codex === targetId) selectedByExecutor.codex = '';
-          if (selectedByExecutor.opencode === targetId) selectedByExecutor.opencode = '';
+          if (!state.tasks.some(t => t.dispatchId === targetId)) {
+            if (selectedByExecutor.codex === targetId) selectedByExecutor.codex = '';
+            if (selectedByExecutor.opencode === targetId) selectedByExecutor.opencode = '';
+          }
           const msg = res.data?.message || '已删除会话记录';
           sessionFeedback = { text: msg, tone: 'ok' };
           clearActionError();
@@ -5542,8 +5758,8 @@ function wireEvents() {
       sessionFeedback = { text: '正在清理派单记录…', tone: 'info' };
       renderSessionsModal();
       try {
-        const res = await callTool<{ message?: string; failed?: string[] }>('clear_sessions', args);
-        if (res.ok && !res.data?.failed?.length) releaseDrafts();
+        const res = await callTool<{ message?: string; failed?: string[]; deletedInstanceIds?: string[] }>('clear_sessions', args);
+        if (res.ok) releaseDrafts(res.data?.deletedInstanceIds, !!res.data?.failed?.length);
         if (state) state.fingerprint = '';
         void pollNow(false);
         if (epoch !== sessionViewEpoch || !sessionsDialog.open) return;
@@ -5737,7 +5953,7 @@ function wireEvents() {
       return;
     }
     if (target.id === 'btn-diff-toggle') {
-      diffExpandAll = !diffExpandAll;
+      diffExpandAll = target.dataset.expand === 'true';
       userClosedDiffKeys.clear();
       for (const k of Array.from(userOpenKeys)) {
         if (k.startsWith('diff:')) userOpenKeys.delete(k);
@@ -6001,24 +6217,24 @@ function wireEvents() {
   });
 
   async function stopTask(stopId: string): Promise<void> {
-    if (!state || !stopId || stoppingTaskIds.has(stopId)) return;
+    if (!state || !stopId) return;
     const task = state.tasks.find(t => t.dispatchId === stopId);
-    if (!task || !['pending', 'running'].includes(task.status)) return;
+    if (!task || taskStopping(task) || !['pending', 'running'].includes(task.status)) return;
     const scope = draftScope();
     // The terminal snapshot may already have cleared the stop marker when a slow
     // upload completes. Invalidate the pending submission itself as well.
     for (const draft of [currentDraft, ...drafts.values()]) {
-      if (draft?.job && draft.target.id === stopId && draft.mode === 'auto') {
+      if (draft?.job && draft.target.key === draftKey(draft.target.exec, task) && draft.mode === 'auto') {
         draft.job.reason = '已请求停止，未发送的草稿已保留。';
       }
     }
-    stoppingTaskIds.add(stopId);
+    stoppingTasks.set(stopId, stopIdentity(task));
     renderAll(false);
     const res = await callTool<{ status?: DispatchRecord['status']; stopping?: boolean }>('cancel_task', {
       dispatch_id: stopId, conversation_id: state.conversationId, cwd: state.activeCwd,
     });
     const status = res.data?.status;
-    if (!res.ok || status !== 'running') stoppingTaskIds.delete(stopId);
+    if ((!res.ok || status !== 'running') && taskStopping(task)) stoppingTasks.delete(stopId);
     if (panelClosed || scope !== draftScope()) return;
     const hit = state.tasks.find(t => sameTaskInstance(t, task));
     if (!hit) return;
@@ -6103,8 +6319,8 @@ function wireEvents() {
         draft.requestId ??= 'ui-' + Array.from(crypto.getRandomValues(new Uint8Array(16)),
           byte => byte.toString(16).padStart(2, '0')).join('');
         const request = {
-          ...common, dispatch_id: draft.requestId, model, effort,
-          codex_speed: exec === 'codex' ? st.codexSpeed : undefined,
+          ...common, dispatch_id: draft.requestId,
+          ...(!automaticTurn(task) ? {model, effort, codex_speed: exec === 'codex' ? st.codexSpeed : undefined} : {}),
         };
         type Result = { receipt?: { dispatchId?: string } };
         draft.receipt = {
@@ -6195,6 +6411,7 @@ function wireEvents() {
 
   app.onteardown = () => {
     closePopover();
+    automationPanel.reset();
     updates.dispose();
     closeWorktreeDialog();
     panelClosed = true;

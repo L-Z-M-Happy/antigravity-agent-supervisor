@@ -170,7 +170,7 @@ test('a second MCP process preserves the live owner, its ancestors and other nat
 });
 
 test('explicit native cleanup verifies every reference and keeps failed records for retry', async (t) => {
-  const { coordinator, add, clearAll, ids } = fixture(t);
+  const { coordinator, store, add, clearAll, ids } = fixture(t);
   add('plugin');
   add('follow-up', { nativeSessionId: 'plugin' });
   add('external', { nativeOwned: false });
@@ -184,7 +184,9 @@ test('explicit native cleanup verifies every reference and keeps failed records 
     assert.equal(canDelete('unregistered-child'), false);
     return id === 'failed' ? { ok: false, error: 'mock failure' } : { ok: true };
   };
+  const removed = store.listDispatchSummaries().filter(row => row.dispatchId !== 'failed').map(row => row.instanceId);
   const result = await clearAll({ deleteNative: true });
+  assert.deepEqual(result.deletedInstanceIds.sort(), removed.sort());
   assert.deepEqual(calls.sort(), ['failed', 'oc', 'plugin']);
   assert.equal(result.deletedCodexNative, 1);
   assert.equal(result.deletedOpenCodeNative, 1);

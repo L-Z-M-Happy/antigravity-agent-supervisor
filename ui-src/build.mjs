@@ -70,17 +70,12 @@ const html = `<!doctype html>
           <circle cx="8" cy="8" r="6"/><path d="M8 2v6h6"/>
         </svg>
       </button>
-      <button type="button" class="ghost-btn" id="btn-resources" title="资源监控与空闲进程管理" aria-label="资源监控" aria-haspopup="dialog" aria-controls="modal-resources">
-        <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M1 9h4l2.5-6 3 12 2.5-6h4"/>
-        </svg>
-        <span>资源</span>
-      </button>
-      <button type="button" class="ghost-btn" id="btn-updates" title="组件更新" aria-label="组件更新" aria-haspopup="dialog" aria-controls="modal-updates">
+      <button type="button" class="ghost-btn" id="btn-settings" title="设置 · 自动调度、资源监控与组件更新" aria-label="设置" aria-haspopup="dialog" aria-controls="modal-settings">
         <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M10 2v10m-4-4 4 4 4-4M3 12v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/>
+          <circle cx="10" cy="10" r="2.8"/>
+          <path d="M8.5 1.5h3l.5 2 1.2.5 1.8-1 2 2-1 1.8.5 1.2 2 .5v3l-2 .5-.5 1.2 1 1.8-2 2-1.8-1-1.2.5-.5 2h-3l-.5-2-1.2-.5L5 17l-2-2 1-1.8-.5-1.2-2-.5v-3l2-.5.5-1.2L3 5l2-2 1.8 1L8 3.5Z"/>
         </svg>
-        <span>更新</span>
+        <span>设置</span>
         <i id="updates-dot" aria-hidden="true" hidden></i>
       </button>
 
@@ -149,6 +144,7 @@ const html = `<!doctype html>
     </aside>
 
     <main class="pane-scroll" id="pane-main">
+      <section id="batch-groups" aria-label="多模型任务组" hidden></section>
       <div class="pane-inner" id="pane-inner"></div>
     </main>
   </div>
@@ -181,6 +177,7 @@ const html = `<!doctype html>
       </details>
       <div class="composer-attachments" id="composer-attachments" aria-label="待发送附件" hidden></div>
       <div class="composer-upload" id="composer-upload" role="status"></div>
+      <div class="composer-policy" id="composer-policy" hidden></div>
       <div class="composer-error" id="composer-error" role="alert" hidden></div>
       <div class="composer-error" id="composer-guard" role="status" hidden>
         <span id="composer-guard-text"></span>
@@ -247,6 +244,47 @@ const html = `<!doctype html>
 
 <!-- Native settings also work when the unbound panel hides the composer. -->
 <dialog class="modal" id="native-permissions" aria-labelledby="permission-title"></dialog>
+
+<dialog class="modal" id="modal-settings" aria-labelledby="settings-title">
+  <div class="modal-head">
+    <h3 id="settings-title">设置</h3>
+    <button type="button" class="ghost-btn" id="settings-close" aria-label="关闭设置">✕</button>
+  </div>
+  <div class="modal-body">
+    <div class="settings-shortcuts">
+      <button type="button" class="btn subtle" id="btn-resources" title="资源监控与空闲进程管理" aria-haspopup="dialog" aria-controls="modal-resources">
+        <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M1 9h4l2.5-6 3 12 2.5-6h4"/>
+        </svg>资源监控
+      </button>
+      <button type="button" class="btn subtle" id="btn-updates" title="组件更新" aria-haspopup="dialog" aria-controls="modal-updates">
+        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10 2v10m-4-4 4 4 4-4M3 12v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/>
+        </svg>组件更新<i id="settings-update-dot" aria-hidden="true" hidden></i>
+      </button>
+    </div>
+    <div id="automation-policy"></div>
+  </div>
+  <div class="modal-foot">
+    <span id="settings-feedback" role="status"></span>
+    <button type="button" class="btn subtle" id="settings-reset" hidden>重新加载</button>
+    <button type="button" class="btn subtle" id="settings-cancel">取消</button>
+    <button type="button" class="btn primary" id="settings-save" disabled>保存</button>
+  </div>
+</dialog>
+
+<dialog class="modal" id="batch-review" aria-labelledby="batch-review-title">
+  <div class="modal-head">
+    <h3 id="batch-review-title"></h3>
+    <button type="button" class="ghost-btn" id="batch-review-close" aria-label="关闭任务组确认">✕</button>
+  </div>
+  <div class="modal-body" id="batch-review-body"></div>
+  <div class="modal-foot">
+    <span id="batch-review-feedback" role="alert"></span>
+    <button type="button" class="btn subtle" id="batch-review-cancel">返回</button>
+    <button type="button" class="btn primary" id="batch-review-confirm">确认</button>
+  </div>
+</dialog>
 
 <!-- Quota & Telemetry Sheet -->
 <dialog class="modal" id="modal-quota">

@@ -714,3 +714,25 @@ test('shutdown still reaps an unresponsive daemon and records the missing stop c
   assert.deepEqual(f.done.map(m=>m.status),['aborted']);
   assert.equal(f.bridge.getResourceState().busy,false);
 });
+
+test('OpenCode appends tail text, reassembles corrections, and flushes outstanding plans on finish', async t => {
+  const f = setup(t);
+  await f.start();
+  const a = {assistantMessageID:'msg_a', ordinal:1};
+  const b = {assistantMessageID:'msg_b', ordinal:0};
+  f.emit('session.text.delta', {...a, delta:'part'});
+  f.emit('session.text.delta', {...a, delta:' two'});
+  f.emit('session.text.delta', {...a, ordinal:0, delta:'first'});
+  f.emit('session.text.delta', {...b, delta:''});
+  f.emit('session.text.delta', {...b, delta:'- [x] read'});
+  f.emit('session.text.ended', {...a, text:'second'});
+  f.emit('session.text.delta', {...a, delta:'ignore'});
+  f.emit('session.text.delta', {...b, delta:'\n- [~] verify'});
+  assert.deepEqual(f.texts.slice(0,3), ['part', 'part two', 'first\npart two']);
+  const expected = 'first\nsecond\n\n- [x] read\n- [~] verify';
+  assert.equal(f.texts.at(-1), expected);
+  f.emit('session.execution.succeeded');
+  await flush();
+  assert.equal(f.done[0].text, expected);
+  assert.deepEqual(f.plans.at(-1), [{step:'read',status:'completed'}, {step:'verify',status:'in_progress'}]);
+});
