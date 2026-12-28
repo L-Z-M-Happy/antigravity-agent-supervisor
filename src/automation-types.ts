@@ -79,6 +79,8 @@ export interface BatchView {
   maxConcurrent?: number;
   concurrencyLimit?: number;
   needsDirectoryGrant?: boolean;
+  /** Whether the group requests a parent summary. Not a delivery guarantee. */
+  notifyParent?: boolean;
   /** Unlike a partial stop, a group stop revokes every continuation. */
   stopped?: boolean;
   serializeWrites?: boolean;

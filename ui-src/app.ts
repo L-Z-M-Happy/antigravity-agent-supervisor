@@ -6590,6 +6590,7 @@ function wireEvents() {
     renderAll(false);
     const res = await callTool<{ status?: DispatchRecord['status']; stopping?: boolean }>('cancel_task', {
       dispatch_id: stopId, conversation_id: state.conversationId, cwd: state.activeCwd,
+      ...(task.memberQueued ? { only_if_member_queued: true, expected_instance_id: task.instanceId } : {}),
     });
     const status = res.data?.status;
     if ((!res.ok || status !== 'running') && taskStopping(task)) stoppingTasks.delete(stopId);

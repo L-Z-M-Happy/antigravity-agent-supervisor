@@ -62,6 +62,7 @@ const scopeMatches = (g: BatchScope, scope: BatchScope) =>
 
 function view(g: Group): BatchView {
   return {
+    notifyParent:!g.manualOnly && g.tasks.some(t=>t.notifyParent),
     stopped:!!(g.silentStop || g.withdrawn || g.removed), batchId:g.batchId, title:g.title, status:g.status, revision:g.revision, message:g.message,
     createdMs:g.createdMs, startedMs:g.startedMs, endedMs:g.endedMs, totalTokens:g.totalTokens, maxConcurrent:g.maxConcurrent, serializeWrites:g.serializeWrites,
     tasks: g.tasks.map(({notifyParent,runner,previousTokens,continuation,deferred,reviewPrompt,recheck,prior,queueOrder,directGrant,...task}) => ({

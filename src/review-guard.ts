@@ -1,5 +1,5 @@
 import type { DispatchRecord, ReviewTarget } from './types.js';
-import type { BatchScope, BatchView } from './automation-types.js';
+import type { BatchScope, BatchTaskView, BatchView } from './automation-types.js';
 import type { SupervisorStore } from './store.js';
 import { assertProjectIdentity, assertWorktreeIdentity } from './project-identity.js';
 import { reviewFingerprint, reviewManifest } from './review-evidence.js';
@@ -14,12 +14,20 @@ export interface ReviewInput {
   manifest:string;
 }
 
+type Invalidate = (group:string,id:string,instance:string)=>void;
+interface ReviewVerification {
+  status:'matched'|'stale'|'unverified';
+  checkedAtMs?:number;
+  reason?:string;
+}
+
 /** Bounded asynchronous checks. Never hash inside the SQLite writer lock. */
 export class ReviewGuard {
   private readonly shutdown = new AbortController();
   private readonly waiting:(()=>void)[]=[];
   private active=0;
   private checking=false;
+  private verifying=false;
   private lastCheck=new Map<string,number>();
   constructor(private readonly store:SupervisorStore) {}
 
@@ -29,12 +37,21 @@ export class ReviewGuard {
     for (const wake of this.waiting.splice(0)) wake();
   }
 
-  async fingerprint(dir:string):Promise<string> {
-    const signal=this.shutdown.signal;
+  async fingerprint(dir:string,budget?:AbortSignal):Promise<string> {
+    const signal=budget ? AbortSignal.any([this.shutdown.signal,budget]) : this.shutdown.signal;
     signal.throwIfAborted();
     if(this.active>=2) {
       if(this.waiting.length>=32)throw new Error('等待核验的目录较多，请稍后重试。');
-      await new Promise<void>(resolve=>this.waiting.push(resolve));
+      await new Promise<void>((resolve,reject)=>{
+        const wake=()=>{signal.removeEventListener('abort',cancel);resolve();};
+        const cancel=()=>{
+          const index=this.waiting.indexOf(wake);
+          if(index>=0)this.waiting.splice(index,1);
+          reject(signal.reason);
+        };
+        this.waiting.push(wake);
+        if(budget)signal.addEventListener('abort',cancel,{once:true});
+      });
     } else this.active++;
     try {
       signal.throwIfAborted();
@@ -68,8 +85,94 @@ export class ReviewGuard {
     };
   }
 
+  // Bind both ends of a handoff. Never scan a path provided by the caller or
+  // apply a check from an earlier turn to the replacement that now owns its ID.
+  private binding(scope:BatchScope,group:BatchView,review:BatchTaskView) {
+    const current=(item:BatchTaskView)=>{
+      if(!item.instanceId || item.status!=='completed' || item.reviewStale || item.resultStale)return;
+      const row=this.store.batchRows.state(item.dispatchId);
+      if(row && row.instanceId===item.instanceId && row.meta.batchMemberId===item.id &&
+          row.sourceCwd===scope.cwd && row.conversationId===scope.conversationId &&
+          row.status==='completed' && !row.meta.reviewStale && !row.meta.resultStale &&
+          row.workspaceKind!=='discarded' && row.workdir===item.workdir)return row;
+    };
+    const row=current(review);
+    const target=row?.meta.reviewTarget;
+    const writer=group.tasks.find(t=>t.id===review.reviewOf);
+    if(!row || !target?.version || !writer || target.memberId!==writer.id ||
+        target.dispatchId!==writer.dispatchId || target.instanceId!==writer.instanceId ||
+        target.turn!==writer.turnCount || target.turn!==review.reviewTurn ||
+        writer.config.mode!=='write' || review.config.mode!=='read-only')return;
+    const source=current(writer);
+    if(!source || source.workdir!==row.workdir || source.workspaceKind!==row.workspaceKind ||
+        (row.workdir!==scope.cwd && row.workspaceKind!=='worktree'))return;
+    const key=JSON.stringify([review.dispatchId,review.instanceId,writer.dispatchId,writer.instanceId,
+      target.turn,target.version,row.workdir]);
+    return {key,dir:row.workdir,version:target.version};
+  }
+
+  // Explicit acceptance checks bypass the panel's sampling/cooldown. All
+  // directories share a deadline and the same two slots as normal handoffs.
+  async verify(scope:BatchScope,read:()=>BatchView,invalidate:Invalidate) {
+    const initial=read();
+    const bindings=new Set<string>();
+    const scans=new Map<string,{version:string;checkedAtMs:number}>();
+    const dirs=new Set<string>();
+    for(const task of initial.tasks)if(task.reviewOf){
+      const target=this.binding(scope,initial,task);
+      if(target){bindings.add(target.key);dirs.add(target.dir);}
+    }
+    const busy=this.verifying;
+    const budget=AbortSignal.timeout(10_000);
+    if(!busy && dirs.size){
+      this.verifying=true;
+      const pending=dirs.values();
+      const worker=async()=>{
+        for(const dir of pending){
+          if(budget.aborted || this.shutdown.signal.aborted)return;
+          const version=await this.fingerprint(dir,budget).catch(()=>'');
+          if(version && !budget.aborted)scans.set(dir,{version,checkedAtMs:Date.now()});
+        }
+      };
+      try{await Promise.all([worker(),worker()]);}finally{this.verifying=false;}
+    }
+    this.shutdown.signal.throwIfAborted();
+    let batch=read();
+    const report=(task:BatchTaskView):ReviewVerification=>{
+      if(task.reviewStale || task.resultStale)return {status:'stale',reason:'审查或前置结果已过期。'};
+      const target=this.binding(scope,batch,task);
+      if(!target || !bindings.has(target.key))return {status:'unverified',reason:'审查尚未完成或关联的轮次、实例或目录已变化。'};
+      const scan=scans.get(target.dir);
+      if(!scan)return {status:'unverified',reason:busy?'已有核验正在进行。':
+        budget.aborted?'本次核验超时。':'无法完整核验审查目录。'};
+      return {status:scan.version===target.version?'matched':'stale',checkedAtMs:scan.checkedAtMs};
+    };
+    // Persist confirmed changes, then re-read: invalidation can also expire
+    // other reviews transitively. A busy database must never imply a match.
+    let changed=false;
+    for(const t of batch.tasks)if(t.reviewOf && t.instanceId && !t.reviewStale && !t.resultStale &&
+        report(t).status==='stale'){
+      invalidate(batch.batchId,t.dispatchId,t.instanceId);
+      changed=true;
+    }
+    if(changed)batch=read();
+    const tasks=batch.tasks.map(t=>{
+      if(!t.reviewOf)return t;
+      const reviewVerification=report(t);
+      if(reviewVerification.status==='stale' && !t.reviewStale && !t.resultStale){
+        // Suppress the old result in summarize() even if persistence is busy.
+        reviewVerification.reason='目录版本已变化，过期标记尚未保存。';
+        return {...t,reviewStale:true,reviewVerification};
+      }
+      return {...t,reviewVerification};
+    });
+    const reviews=tasks.filter(t=>'reviewVerification' in t);
+    return {...batch,tasks,reviewsVerified:reviews.length ?
+      reviews.every(t=>t.reviewVerification.status==='matched') : undefined};
+  }
+
   // Coalesce by directory; no periodic timer, no read of full prompts or patches.
-  async audit(scope:BatchScope,groups:BatchView[],invalidate:(group:string,id:string,instance:string)=>void,force=false) {
+  async audit(scope:BatchScope,groups:BatchView[],invalidate:Invalidate,force=false) {
     if(this.checking || this.shutdown.signal.aborted)return;
     const targets=new Map<string,Array<{id:string;instance:string;version:string;group:string}>>();
     for(const group of groups)for(const t of group.tasks){

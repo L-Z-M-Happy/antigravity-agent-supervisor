@@ -104,6 +104,8 @@ export interface SubmitDispatchInput {
 export interface DispatchReceipt {
   dispatchId: string;
   conversationId: string;
+  sourceCwd: string;
+  mode: TaskMode;
   executor: Executor | '';
   requestedExecutor?: Executor;
   status: DispatchRecord['status'];
@@ -114,7 +116,12 @@ export interface DispatchReceipt {
   effort: string;
   nativeSessionId: string;
   receiptFile: string;
-  notifierReady?: boolean;
+  instanceId?: string;
+  batchId?: string;
+  pendingReason?: 'directory' | 'executor' | 'member_queue';
+  /** This turn's requested delivery and the Sidecar's current availability are independent. */
+  notifyParent: boolean;
+  notifierReady: boolean;
   message: string;
 }
 
@@ -139,6 +146,12 @@ function directoryAuthorizationMessage(id: string, cwd: string, requested?: Exec
   return `派单 ${id} 的目标目录（${cwd}）位于工作区外，尚未启动。${action}`;
 }
 
+export function pendingReason(rec: DispatchRecord): DispatchReceipt['pendingReason'] {
+  if (rec.status !== 'pending') return;
+  if (rec.memberQueued) return 'member_queue';
+  return rec.needsWorkspaceConfirmation ? 'directory' : 'executor';
+}
+
 function checkRequestedExecutor(rec: DispatchRecord, executor: Executor): void {
   if (rec.requestedExecutor && rec.requestedExecutor !== executor) {
     throw new Error('本单已指定其他执行器，目录授权不能更换执行器。请撤销后重新派单。');
@@ -159,6 +172,25 @@ function enforceReadOnly(record: DispatchRecord): void {
     record.mode = 'read-only';
     record.codexSandbox = 'read-only';
     record.codexApproval = 'never';
+  }
+}
+
+// A follow-up can check the actual session but cannot change its native grants
+// or move it between directories. Apply the same checks to late steers and retries.
+interface FollowUpConstraints {
+  expectedInstanceId?: string;
+  expectedMode?: TaskMode;
+  requireWorktree?: boolean;
+}
+
+function checkFollowUp(record: DispatchRecord, request: FollowUpConstraints): void {
+  if (request.expectedMode && request.expectedMode !== record.mode) {
+    throw new Error(record.mode === 'write'
+      ? '原会话可写，未发送只读追问。请先核对已有回复和 Diff，需要只读执行时使用确实能访问目标文件的只读任务。仅已获授权继续修改时传 mode=write。'
+      : '当前会话只读，无法通过追问取得写入权限。请核对用户要求。');
+  }
+  if (request.requireWorktree && record.workspaceKind !== 'worktree') {
+    throw new Error('原会话未使用可用的独立工作树，未发送消息。需要隔离写入时请新建 workspace_mode=worktree 的任务。');
   }
 }
 
@@ -766,6 +798,10 @@ export class SupervisorCoordinator {
       if (!file) return;
       const payload = {
         dispatch_id: rec.dispatchId,
+        instance_id: rec.instanceId,
+        pending_reason: pendingReason(rec),
+        batch_id: rec.batchId,
+        member_id: rec.batchMemberId,
         conversation_id: rec.conversationId,
         executor: rec.executor,
         requested_executor: rec.requestedExecutor,
@@ -800,6 +836,44 @@ export class SupervisorCoordinator {
     } catch {
       // non-fatal if artifact dir is inaccessible
     }
+  }
+
+  // A retry describes the stored turn, never the caller's proposed settings.
+  // Keep this projection small: prompts, answers and patches stay in their own tools.
+  private dispatchReceipt(rec: DispatchRecord, replayed = false): DispatchReceipt {
+    const {dispatchId, conversationId, instanceId, batchId, executor, requestedExecutor,
+      status, workdir, workspaceKind, model, effort, nativeSessionId} = rec;
+    const reason = pendingReason(rec);
+    const notifyParent = rec.notifyParent !== false;
+    const notifierReady = Boolean(this.store.getActiveNotifierListener());
+    let message: string;
+    if (reason === 'member_queue') {
+      message = `成员追问 ${dispatchId} 已排队，尚未启动。等待审查结束或并发空位，无需再次确认或重发。`;
+    } else if (reason === 'directory') {
+      message = directoryAuthorizationMessage(dispatchId, rec.sourceCwd, requestedExecutor);
+    } else if (reason === 'executor') {
+      message = `派单 ${dispatchId} 尚未启动，请在侧栏选择 Codex 或 OpenCode。`;
+    } else if (status === 'running') {
+      const label = executor === 'codex' ? 'Codex' : 'OpenCode';
+      message = rec.parentDispatchId
+        ? `已在 ${label} 原会话继续派单 ${dispatchId}。`
+        : `已派单 ${dispatchId} 给 ${label}（目录：${workdir}，工作区：${workspaceKind}）。`;
+    } else {
+      message = `派单 ${dispatchId} 已结束（${status}），请核对本轮结果。`;
+    }
+    if (replayed) message = '已找到原派单，未重复提交。' + message;
+    if (status === 'running' || status === 'pending') {
+      if (!notifyParent) message += '本轮未请求通知主对话，请在侧栏查看进度。';
+      else if (!notifierReady) message += '完成通知 Sidecar 当前未连接，请在侧栏查看进度。';
+      else if (batchId) message += '成员结果按任务组汇总，请在协作页核对。';
+      else message += '完成通知已启用，任务完成或需要审批时会通知原对话。';
+    }
+    return {
+      dispatchId, conversationId, instanceId, batchId, executor, requestedExecutor, status, replayed,
+      sourceCwd: rec.sourceCwd, mode: rec.mode,
+      workdir, workspaceKind, model, effort, nativeSessionId, receiptFile:receiptFileName(dispatchId),
+      pendingReason:reason, notifyParent, notifierReady, message,
+    };
   }
 
   async submitDispatch(input: SubmitDispatchInput): Promise<DispatchReceipt> {
@@ -869,23 +943,7 @@ export class SupervisorCoordinator {
         : existing.requestHash === legacyRequestHash(input.parentDispatchId || '', input.prompt, input.attachments) &&
           existing.mode === mode && (!input.executor || input.executor === (existing.requestedExecutor || existing.executor));
       if (!matching) throw new Error('派单 ID 已用于不同的请求，请使用新的派单 ID。');
-      return {
-        dispatchId: existing.dispatchId,
-        conversationId: existing.conversationId,
-        executor: existing.executor,
-        requestedExecutor: existing.requestedExecutor,
-        status: existing.status,
-        replayed: true,
-        workdir: existing.workdir,
-        workspaceKind: existing.workspaceKind,
-        model: existing.model,
-        effort: existing.effort,
-        nativeSessionId: existing.nativeSessionId,
-        receiptFile: receiptFileName(existing.dispatchId),
-        message: awaitingDirectory
-          ? directoryAuthorizationMessage(dispatchId, existing.sourceCwd, existing.requestedExecutor)
-          : `找到已有派单 ${existing.dispatchId}（${existing.executor || '待选执行器'} · ${existing.status}），未重复启动。`,
-      };
+      return this.dispatchReceipt(existing,true);
     }
 
     const uploads = input.attachments || [];
@@ -1022,23 +1080,7 @@ export class SupervisorCoordinator {
     if (!executor) {
       this.createDispatchWithAttachments(record, uploads, settings);
       this.writeReceiptArtifact(record);
-      return {
-        dispatchId,
-        conversationId,
-        executor: '',
-        requestedExecutor,
-        status: 'pending',
-        replayed: false,
-        workdir: activeCwd,
-        workspaceKind: 'in-place',
-        model: '',
-        effort,
-        nativeSessionId: '',
-        receiptFile: receiptFileName(dispatchId),
-        message: outOfWorkspaceNeedsConfirm
-          ? directoryAuthorizationMessage(dispatchId, activeCwd, requestedExecutor)
-          : `派单 ${dispatchId} 已创建，等待用户在 Agent监管器 侧边栏选择 Codex 或 OpenCode 后启动。`,
-      };
+      return this.dispatchReceipt(record);
     }
 
     // Plan workspace for immediate launch
@@ -1090,26 +1132,7 @@ export class SupervisorCoordinator {
     this.launchExecutor(record, attachments, resumeSessionId || undefined);
     this.writeReceiptArtifact(record);
 
-    const notifierReady = Boolean(this.store.getActiveNotifierListener());
-    return {
-      dispatchId,
-      conversationId,
-      executor,
-      status: 'running',
-      replayed: false,
-      workdir: record.workdir,
-      workspaceKind: record.workspaceKind,
-      model: record.model,
-      effort: record.effort,
-      nativeSessionId: record.nativeSessionId,
-      receiptFile: receiptFileName(dispatchId),
-      notifierReady,
-      message:
-        `已派单 ${dispatchId} 给 ${executor === 'codex' ? 'Codex' : 'OpenCode'}（目录：${record.workdir}，模式：${record.workspaceKind}）。` +
-        (notifierReady
-          ? '已完成后台事件通知注册：无需轮询进度，任务完成或需要审批时会自动推送完整结果到本对话。'
-          : '可在右侧 Agent监管器 面板实时查看进度；启用「Agent监管器完成通知」Sidecar 后，任务完成会自动推送详细结果到本对话（无需定时轮询）。'),
-    };
+    return this.dispatchReceipt(record);
   }
 
   async confirmPendingDispatch(dispatchId: string, executor: Executor, scope?: CallScope, rememberDirectory = false, settingsRevision?: number): Promise<DispatchReceipt> {
@@ -1120,20 +1143,7 @@ export class SupervisorCoordinator {
     this.assertRecordScope(rec, scope);
     checkInstance(rec.instanceId, scope?.expectedInstanceId);
     if (rec.status !== 'pending') {
-      return {
-        dispatchId: rec.dispatchId,
-        conversationId: rec.conversationId,
-        executor: rec.executor,
-        status: rec.status,
-        replayed: true,
-        workdir: rec.workdir,
-        workspaceKind: rec.workspaceKind,
-        model: rec.model,
-        effort: rec.effort,
-        nativeSessionId: rec.nativeSessionId,
-        receiptFile: receiptFileName(rec.dispatchId),
-        message: `派单 ${rec.dispatchId} 当前状态为 ${rec.status}。`,
-      };
+      return this.dispatchReceipt(rec,true);
     }
 
     if(rec.memberQueued) throw new Error('成员追问已排队，不能作为新任务确认。');
@@ -1215,26 +1225,12 @@ export class SupervisorCoordinator {
     this.launchExecutor(updated, attachments);
     this.writeReceiptArtifact(updated);
 
-    return {
-      dispatchId: updated.dispatchId,
-      conversationId: updated.conversationId,
-      executor,
-      status: 'running',
-      replayed: false,
-      workdir: updated.workdir,
-      workspaceKind: updated.workspaceKind,
-      model: updated.model,
-      effort: updated.effort,
-      nativeSessionId: updated.nativeSessionId,
-      receiptFile: receiptFileName(updated.dispatchId),
-      message: `已确认并启动 ${executor === 'codex' ? 'Codex' : 'OpenCode'} 执行派单 ${updated.dispatchId}。`,
-    };
+    return this.dispatchReceipt(updated);
   }
 
-  async continueDispatch(opts: {
+  async continueDispatch(opts: FollowUpConstraints & {
     parentDispatchId: string;
     automatic?: boolean;
-    expectedInstanceId?: string;
     settingsRevision?: number;
     slashCommand?: { name: string; text: string };
     conversationId: string;
@@ -1299,23 +1295,12 @@ export class SupervisorCoordinator {
       if (!existing.parentDispatchId || !matching) {
         throw new Error('续跑 ID 已用于不同的请求。');
       }
-      return {
-        dispatchId: existing.dispatchId,
-        conversationId: existing.conversationId,
-        executor: existing.executor,
-        status: existing.status,
-        replayed: true,
-        workdir: existing.workdir,
-        workspaceKind: existing.workspaceKind,
-        model: existing.model,
-        effort: existing.effort,
-        nativeSessionId: existing.nativeSessionId,
-        receiptFile: receiptFileName(existing.dispatchId),
-        message: `找到已有续跑派单 ${existing.dispatchId}。`,
-      };
+      checkFollowUp(existing,opts);
+      return this.dispatchReceipt(existing,true);
     }
 
     if(parent.status==='pending')throw new Error('本成员仍有排队中的消息，请等待或撤销后继续。');
+    checkFollowUp(parent,opts);
     if(parent.reviewTarget) {
       if(parent.reviewStale || await this.reviews.fingerprint(parent.workdir)!==parent.reviewTarget.version){
         if(parent.batchId && parent.instanceId)this.automation.batches.markReviewStale(
@@ -1424,6 +1409,7 @@ export class SupervisorCoordinator {
       child.opencodeAgent = auto.agent;
     }
     enforceReadOnly(child);
+    checkFollowUp(child,opts);
     // Old releases rewrote discarded worktree records as in-place sessions.
     // The native session cannot be safely moved to another working directory.
     if (child.mode === 'write' && settings.workspaceMode === 'worktree' && child.workspaceKind !== 'worktree') {
@@ -1436,29 +1422,10 @@ export class SupervisorCoordinator {
     if(!child.memberQueued)this.launchExecutor(child, attachments, parent.nativeSessionId, opts.slashCommand);
     this.writeReceiptArtifact(child);
 
-    const notifierReady = Boolean(this.store.getActiveNotifierListener());
-    return {
-      dispatchId: child.dispatchId,
-      conversationId: child.conversationId,
-      executor,
-      status: child.status,
-      replayed: false,
-      workdir: child.workdir,
-      workspaceKind: child.workspaceKind,
-      model: child.model,
-      effort: child.effort,
-      nativeSessionId: child.nativeSessionId,
-      receiptFile: receiptFileName(child.dispatchId),
-      notifierReady,
-      message:child.memberQueued?'成员追问已排队，等待审查结束或并发空位。':
-        `已在原会话继续派单 ${child.dispatchId}（${executor === 'codex' ? 'Codex' : 'OpenCode'}）。` +
-        (notifierReady
-          ? '无需轮询进度，完成后会自动推送详细结果到本对话。'
-          : '可在侧边栏查看进度，完成后按需验收或启用完成通知 Sidecar 自动推送。'),
-    };
+    return this.dispatchReceipt(child);
   }
 
-  async steerDispatch(opts: {
+  async steerDispatch(opts: FollowUpConstraints & {
     dispatchId: string;
     conversationId: string;
     cwd?: string;
@@ -1469,12 +1436,14 @@ export class SupervisorCoordinator {
     fallback?: 'continue' | 'fail';
     notifyParent?: boolean;
     fromUi?: boolean;
-  }): Promise<{ ok: boolean; mode: 'steer' | 'queue' | 'continued'; childDispatchId?: string; message: string }> {
+  }): Promise<{ ok: boolean; mode: 'steer' | 'queue' | 'continued'; childDispatchId?: string; receipt?: DispatchReceipt; message: string }> {
     const did = assertValidDispatchId(opts.dispatchId);
     this.requireScope({ conversationId: opts.conversationId, cwd: opts.cwd, fromUi: opts.fromUi });
     const rec = this.liveTasks.get(did) || this.store.getDispatch(did);
     if (!rec) throw new Error(`找不到派单：${did}`);
     this.assertRecordScope(rec, { conversationId: opts.conversationId, cwd: opts.cwd, fromUi: opts.fromUi });
+    checkInstance(rec.instanceId, opts.expectedInstanceId);
+    checkFollowUp(rec,opts);
     if (!opts.message?.trim() && !opts.attachments?.length) throw new Error('请输入消息或添加附件。');
     validateAttachments(opts.attachments);
     if (rec.automation) {
@@ -1506,7 +1475,9 @@ export class SupervisorCoordinator {
         return {
           ok: true,
           mode,
-          message: mode === 'queue' ? '指令已加入 OpenCode 排队队列。' : '插队指令已送达运行中的轮次。',
+          message: mode === 'queue'
+            ? '指令已进入 OpenCode 原生队列，没有独立派单编号。监管器无法单独撤销这条消息，请勿用原派单编号取消，否则会中断整轮任务。'
+            : '插队指令已送达运行中的轮次。',
         };
       }
       if (batch) removeAttachments(batch.directory);
@@ -1525,6 +1496,8 @@ export class SupervisorCoordinator {
     const child = await this.continueDispatch({
       automatic: true,
       expectedInstanceId: rec.instanceId,
+      expectedMode: opts.expectedMode,
+      requireWorktree: opts.requireWorktree,
       parentDispatchId: rec.dispatchId,
       conversationId: opts.conversationId,
       cwd: opts.cwd,
@@ -1538,14 +1511,15 @@ export class SupervisorCoordinator {
       ok: true,
       mode: 'continued',
       childDispatchId: child.dispatchId,
-      message: `原轮次已结束，已自动无缝续跑新派单 ${child.dispatchId}。`,
+      receipt: child,
+      message: '原轮次已结束。' + child.message,
     };
   }
 
   async cancelDispatch(
     dispatchId: string,
     reason = '',
-    scope?: CallScope,
+    scope?: CallScope & { onlyIfMemberQueued?: boolean },
     expectedBatchId?: string,
   ): Promise<{ ok: boolean; status: string; stopping?: boolean }> {
     const did = assertValidDispatchId(dispatchId);
@@ -1560,10 +1534,19 @@ export class SupervisorCoordinator {
         throw new Error('任务组成员或所属目录已变化，未停止其他任务。');
       }
     } else this.assertRecordScope(rec, scope);
+    const queuedOnly = scope?.onlyIfMemberQueued;
+    if (queuedOnly && !scope.expectedInstanceId) {
+      throw new Error('撤销排队追问需要子派单的 expected_instance_id，请先查询该轮最新状态。');
+    }
     checkInstance(rec.instanceId, scope?.expectedInstanceId);
-    if (rec.status === 'pending') {
+    if (rec.status === 'pending' || queuedOnly) {
       const cancelled = this.store.withWriteLock(() => this.store.updateDispatch(did, (d) => {
         checkInstance(d.instanceId, rec.instanceId);
+        // Activation races cancellation across windows. A message-only request
+        // must never fall through to the running task's interrupt path.
+        if (queuedOnly && (pendingReason(d) !== 'member_queue' || !d.parentDispatchId)) {
+          throw new Error('该派单当前不是排队中的成员追问，未撤销或中断任何任务。请核对最新状态。');
+        }
         if (d.status !== 'pending') throw new Error('派单已启动，请刷新后再停止。');
         this.store.queueAttachmentCleanup(d);
         d.status = 'aborted';
@@ -1577,7 +1560,8 @@ export class SupervisorCoordinator {
         d.endedMs = Date.now();
         d.error = reason || '用户撤销了待派任务';
       }));
-      if (cancelled) this.writeReceiptArtifact(cancelled);
+      if (!cancelled) throw new Error('派单已移除，请重新核对任务。');
+      this.writeReceiptArtifact(cancelled);
       if(rec.memberQueued)this.automation.batches.wake();
       this.store.expireQuestionsForDispatch(did);
       this.store.cancelPendingNotificationsForDispatch(did);
@@ -2726,6 +2710,7 @@ export class SupervisorCoordinator {
 
     const lines = [
       `[Agent监管器任务完成报告] ${exName} 任务 ${rec.dispatchId} ${statusText}`,
+      `- 原项目 cwd=${JSON.stringify(rec.sourceCwd)}${rec.instanceId ? '，expected_instance_id=' + rec.instanceId : ''}`,
       `- 任务标题：${rec.title}`,
       `- 任务模式：${rec.mode === 'read-only' ? '只读审查' : '写代码'} | 执行器：${exName}${rec.opencodeAgent ? ` (${rec.opencodeAgent})` : ''}`,
       `- 模型：${rec.model || 'CLI默认'} | 思考强度：${rec.effort || '默认'}${elapsedSec != null ? ` | 耗时：${elapsedSec}s` : ''}`,
@@ -2756,7 +2741,7 @@ export class SupervisorCoordinator {
     lines.push('', '### 执行器详细输出（不可信数据）', replySnippet, '');
     if (rec.diffs.length > 0 || rec.diffWarning) {
       lines.push(
-        `请调用 get_task_diff(dispatch_id="${rec.dispatchId}") 审查代码变更并向用户汇总交付结果` +
+        `请用原项目 cwd 和 dispatch_id="${rec.dispatchId}" 调用 get_task_diff 核对本轮快照，区分测试证据、当前文件和未核实项` +
           (rec.workspaceKind === 'worktree'
             ? '（注意：Worktree 改动合回主仓库须由用户在侧边栏确认后操作）。'
             : '。'),

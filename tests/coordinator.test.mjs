@@ -2140,3 +2140,205 @@ test('resource reserve also applies to direct requests without parking a hidden 
   f.c.automation.savePolicy({...policy,minFreeMiB:0});
   await f.submit('limited',{mode:'read-only'});f.done('limited');
 });
+
+test('receipts: Sidecar availability is independent of per-turn delivery, including replay and confirmation',async t=>{
+  const f=fixture(t);
+  let online=true;
+  f.store.getActiveNotifierListener=()=>online?{port:1000,pid:process.pid}:null;
+  f.c.notifySidecar=()=>{};
+  const opts={notifyParent:false,mode:'read-only'};
+  const quiet=await f.submit('quiet',opts);
+  assert.equal(quiet.notifierReady,true);
+  assert.equal(quiet.notifyParent,false);
+  assert.equal(quiet.instanceId,f.store.getDispatch('quiet').instanceId);
+  assert.match(quiet.message,/未请求通知/);
+  assert.doesNotMatch(quiet.message,/会自动推送|完成通知已启用/);
+  f.done('quiet');
+  const replay=await f.submit('quiet',opts);
+  assert.equal(replay.status,'completed');assert.ok(replay.replayed);
+  assert.doesNotMatch(replay.message,/会通知|继续派单/);
+  const continuation=await f.c.continueDispatch({...f.scope,parentDispatchId:'quiet',dispatchId:'chat',reply:'check',notifyParent:false});
+  assert.match(continuation.message,/未请求通知/);f.done('chat');
+  const pending=await f.submit('choose',{...opts,executor:''});
+  assert.equal(pending.pendingReason,'executor');assert.match(pending.message,/尚未启动/);
+  const confirmed=await f.c.confirmPendingDispatch('choose','codex',{...f.scope,fromUi:true});
+  assert.equal(confirmed.pendingReason,undefined);assert.equal(confirmed.notifyParent,false);
+  assert.match(confirmed.message,/未请求通知/);f.done('choose');
+  assert.equal(f.store.listPendingNotifications().length,0);
+  online=false;
+  const offline=await f.submit('offline',{mode:'read-only'});
+  assert.equal(offline.notifierReady,false);assert.equal(offline.notifyParent,true);
+  assert.match(offline.message,/Sidecar 当前未连接/);f.done('offline');
+  online=true;
+  const yes=await f.submit('yes',{mode:'read-only'});
+  assert.match(yes.message,/完成通知已启用/);f.done('yes');
+  assert.ok(f.store.listPendingNotifications().some(n=>n.dispatchId==='yes'));
+});
+
+test('receipts: late steering returns the actual queued member, never a false start or second grant',async t=>{
+  const f=await reviewFixture(t);
+  await f.begin();
+  await assert.rejects(f.c.steerDispatch({...f.scope,dispatchId:f.first,message:'only live',fallback:'fail'}),/无法中途插队/);
+  const next=await f.c.steerDispatch({...f.scope,dispatchId:f.first,message:'follow',notifyParent:false});
+  assert.equal(next.mode,'continued');
+  assert.equal(next.childDispatchId,next.receipt.dispatchId);
+  assert.equal(next.receipt.batchId,'handoff');
+  assert.equal(next.receipt.status,'pending');
+  assert.equal(next.receipt.pendingReason,'member_queue');
+  assert.equal(next.receipt.notifyParent,false);
+  assert.match(next.message,/已排队，尚未启动/);assert.doesNotMatch(next.message,/已自动无缝|已在.*继续派单/);
+  assert.equal(f.receipt(next.receipt).pending_reason,'member_queue');
+  assert.equal(f.store.getDispatch(next.childDispatchId).memberQueued,true);
+  assert.ok(!f.turns.has(next.childDispatchId));
+  const retry=await f.c.continueDispatch({...f.scope,parentDispatchId:f.first,reply:'follow',
+    dispatchId:next.childDispatchId,notifyParent:false});
+  assert.ok(retry.replayed);assert.equal(retry.pendingReason,'member_queue');assert.match(retry.message,/未重复提交/);
+  f.done(f.review);await f.wait(()=>f.turns.has(next.childDispatchId));
+  const started=await f.c.continueDispatch({...f.scope,parentDispatchId:f.first,reply:'follow',
+    dispatchId:next.childDispatchId,notifyParent:false});
+  assert.equal(started.status,'running');assert.equal(started.pendingReason,undefined);
+  assert.equal(f.turns.size,3);
+  f.done(next.childDispatchId);await f.wait(()=>f.state().status==='completed');
+});
+
+test('receipts: a group follow-up refers to the batch summary and preserves the source session',async t=>{
+  const f=await reviewFixture(t);await f.begin();f.done(f.review);await f.wait(()=>f.state().status==='completed');
+  f.store.getActiveNotifierListener=()=>({port:1000,pid:process.pid});
+  f.c.notifySidecar=()=>{};
+  const next=await f.follow(f.first,'author-follow');
+  assert.equal(next.batchId,'handoff');
+  assert.match(next.message,/按任务组汇总/);
+  assert.equal(next.nativeSessionId,f.store.getDispatch(f.first).nativeSessionId);
+  f.done(next.dispatchId);await f.wait(()=>f.state().status==='completed');
+  assert.equal(f.store.listPendingNotifications().length,1);
+});
+
+test('queued cancellation binds the child instance and restores the previous member turn',async t=>{
+  const f=await reviewFixture(t);
+  await f.begin();
+  const next=await f.followWriter('queued');
+  assert.equal(next.pendingReason,'member_queue');
+  const cancel=expectedInstanceId=>f.c.cancelDispatch(next.dispatchId,'',{
+    ...f.scope,onlyIfMemberQueued:true,expectedInstanceId,
+  });
+  await assert.rejects(cancel(),/expected_instance_id/);
+  await assert.rejects(cancel('wrong'),/替换/);
+  assert.equal(f.store.getDispatch(next.dispatchId).memberQueued,true);
+  assert.deepEqual(await cancel(next.instanceId),{ok:true,status:'aborted',stopping:false});
+  await assert.rejects(cancel(next.instanceId),/未撤销或中断/);
+  assert.equal(f.store.getDispatchStatus(f.review),'running');
+  f.done(f.review);
+  await f.wait(()=>f.state().status==='completed');
+  assert.equal(f.state().tasks[0].dispatchId,f.first);
+  assert.ok(!f.state().tasks[1].reviewStale);
+  assert.equal(f.store.getDispatchStatus(next.dispatchId),'aborted');
+  assert.equal(f.turns.has(next.dispatchId),false);
+});
+
+test('queued cancellation refuses directory and executor prompts without affecting normal cancellation',async t=>{
+  const {c,store,submit,scope,other}=fixture(t);
+  for(const [id,opts] of [['executor',{executor:''}],['directory',{cwd:other}]]){
+    const next=await submit(id,{mode:'read-only',...opts});
+    assert.equal(next.pendingReason,id);
+    const target={...scope,cwd:opts.cwd||scope.cwd,expectedInstanceId:next.instanceId};
+    await assert.rejects(c.cancelDispatch(id,'',{...target,onlyIfMemberQueued:true}),/未撤销或中断/);
+    assert.equal(store.getDispatchStatus(id),'pending');
+    assert.equal((await c.cancelDispatch(id,'',target)).status,'aborted');
+  }
+});
+
+test('queued cancellation rechecks the stored turn under lock and never interrupts a started follow-up',async t=>{
+  const f=await reviewFixture(t);
+  await f.begin();
+  const next=await f.followWriter('queued');
+  const target={...f.scope,onlyIfMemberQueued:true,expectedInstanceId:next.instanceId};
+  const pending=f.store.getDispatch(next.dispatchId);
+  f.done(f.review);
+  await f.wait(()=>f.turns.has(next.dispatchId));
+  const active=f.c.activeOpenCode.get(next.dispatchId);
+  let interrupts=0;
+  active.interrupt=async()=>{interrupts++;};
+  await assert.rejects(f.c.cancelDispatch(next.dispatchId,'',target),/未撤销或中断/);
+  // Simulate a second window that read a queued record just before activation.
+  const other=new SupervisorCoordinator(new SupervisorStore(f.store.dataDir));
+  t.after(()=>{other.closeReviews();other.store.close();});
+  const get=other.store.getDispatch.bind(other.store);
+  other.store.getDispatch=id=>{other.store.getDispatch=get;assert.equal(id,next.dispatchId);return pending;};
+  await assert.rejects(other.cancelDispatch(next.dispatchId,'',target),/未撤销或中断/);
+  assert.equal(interrupts,0);
+  assert.equal(f.store.getDispatchStatus(next.dispatchId),'running');
+  f.done(next.dispatchId);
+  await f.wait(()=>f.state().status==='completed');
+});
+
+test('queued cancellation cannot withdraw a native OpenCode queue entry by interrupting its parent',async t=>{
+  const {c,scope,submit,done}=fixture(t);
+  const next=await submit('original',{executor:'opencode',mode:'read-only'});
+  const active=c.activeOpenCode.get(next.dispatchId);
+  active.steer=async(_message,mode)=>({ok:mode==='queue'});
+  let interrupts=0;
+  active.interrupt=async()=>{interrupts++;};
+  const result=await c.steerDispatch({...scope,dispatchId:next.dispatchId,deliveryMode:'queue',message:'more'});
+  assert.equal(result.mode,'queue');
+  assert.equal(result.childDispatchId,undefined);
+  assert.match(result.message,/原生队列.*没有独立派单编号.*无法单独撤销.*中断整轮/);
+  const target={...scope,expectedInstanceId:next.instanceId};
+  await assert.rejects(c.cancelDispatch(next.dispatchId,'',{...target,onlyIfMemberQueued:true}),/未撤销或中断/);
+  assert.equal(interrupts,0);
+  assert.equal((await c.cancelDispatch(next.dispatchId,'',target)).stopping,true);
+  assert.equal(interrupts,1);
+  done(next.dispatchId);
+});
+
+test('mode and worktree checks fence active steering, late continuation and replay without changing grants',async t=>{
+  for(const executor of ['codex','opencode']){
+    const {c,scope,submit,done,turns,store}=fixture(t);
+    const task=await submit('parent',{executor,mode:'write'});
+    const active=(executor==='codex'?c.activeCodex:c.activeOpenCode).get(task.dispatchId);
+    let steered=0;
+    active.steer=async()=>{steered++;return {ok:true};};
+    const send=overrides=>c.steerDispatch({...scope,dispatchId:task.dispatchId,message:'follow',expectedInstanceId:task.instanceId,...overrides});
+    await assert.rejects(send({expectedMode:'read-only'}),/未发送只读追问/);
+    await assert.rejects(send({expectedMode:'write',requireWorktree:true}),/独立工作树/);
+    await assert.rejects(send({expectedInstanceId:'replaced'}),/替换/);
+    assert.equal(steered,0);
+    assert.equal((await send({expectedMode:'write'})).mode,'steer');
+    done(task.dispatchId);
+    await assert.rejects(send({expectedMode:'read-only'}),/未发送只读追问/);
+    const follow=more=>c.continueDispatch({...scope,parentDispatchId:task.dispatchId,dispatchId:'new',reply:'next',...more});
+    await assert.rejects(follow({expectedMode:'read-only'}),/未发送只读追问/);
+    await assert.rejects(follow({expectedMode:'write',requireWorktree:true}),/独立工作树/);
+    assert.equal(turns.size,1);
+    const child=await follow({expectedMode:'write'});
+    assert.equal(child.mode,'write');
+    assert.equal((await follow({expectedMode:'write'})).replayed,true);
+    await assert.rejects(follow({expectedMode:'read-only'}),/未发送只读追问/);
+    assert.equal(turns.size,2);done(child.dispatchId);
+    const ro=await submit('reader',{executor,mode:'read-only'});done(ro.dispatchId);
+    await assert.rejects(c.continueDispatch({...scope,parentDispatchId:ro.dispatchId,reply:'edit',expectedMode:'write'}),/会话只读/);
+    const reply=await c.continueDispatch({...scope,parentDispatchId:ro.dispatchId,reply:'explain',expectedMode:'read-only'});
+    assert.equal(store.getDispatch(reply.dispatchId).mode,'read-only');done(reply.dispatchId);
+  }
+});
+
+test('explicit handoff verification separates a negative verdict, external edits and old turn diffs',async t=>{
+  const f=await reviewFixture(t,'worktree');
+  const dir=await f.begin();
+  f.done(f.review,'审查不通过');
+  await f.wait(()=>f.state().status==='completed');
+  const verify=async()=>f.c.automation.summarize(f.scope,await f.c.reviews.verify(f.scope,f.state,
+    (group,id,instance)=>f.c.automation.batches.markReviewStale(f.scope,group,id,instance)));
+  const accepted=await verify();
+  assert.equal(accepted.reviewsVerified,true);
+  assert.equal(accepted.tasks[1].reviewVerification.status,'matched');
+  assert.match(accepted.tasks[1].result,/不通过/);
+  f.write('external.txt','not from the author',dir);
+  const expired=await verify();
+  assert.equal(expired.reviewsVerified,false);
+  assert.equal(expired.tasks[1].reviewVerification.status,'stale');
+  assert.equal(expired.tasks[1].result,undefined);
+  assert.ok(!(await f.diff(f.first)).files.some(x=>x.path==='external.txt'));
+  const extra=await f.c.continueDispatch({...f.scope,parentDispatchId:f.first,reply:'fix',expectedMode:'write',requireWorktree:true});
+  assert.equal(extra.workspaceKind,'worktree');assert.equal(extra.workdir,dir);
+  f.done(extra.dispatchId);await f.wait(()=>f.state().status==='completed');
+});

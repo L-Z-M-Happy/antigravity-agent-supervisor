@@ -78,6 +78,18 @@ test('MCP snapshots stay local, including when a different conversation was rece
   assert.equal(current.conversationTitle, 'Title-chatA');
   assert.equal(current.focusDispatchId, 'job-chatA');
   assert.deepEqual(current.tasks.map(t => t.dispatchId), ['job-chatA']);
+  // A conversational request alone cannot narrow a live native grant or
+  // relocate a session. Check both the continuation and the late-steer path.
+  for(const [name,params] of [
+    ['continue_task',{parent_dispatch_id:'job-chatA',reply:'只读解释'}],
+    ['steer_task',{dispatch_id:'job-chatA',message:'只读解释'}]
+  ]){
+    for(const optional of [{},{mode:'read-only'},{mode:'write',workspace_mode:'worktree'}]){
+      const result=await call(name,{...scope,...params,...optional});
+      assert.ok(result.isError,name);
+      assert.match(result.structuredContent.error, optional.workspace_mode ? /独立工作树/ : /未发送只读追问/);
+    }
+  }
   assert.deepEqual(current.pendingQuestions.map(q => q.questionId), ['q-chatA']);
   assert.doesNotMatch(JSON.stringify(current), /chatB|Title-empty|latestActiveConversationId|"conversations"/);
   const unbound = await read('open_supervisor', { cwd });
