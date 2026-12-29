@@ -355,7 +355,7 @@ test('Codex probes coalesce, closing during lookup prevents late startup, eco su
   assert.equal(refreshes, 0);
   b.setResourceMode('balanced');
   b.inspectDirectory = tmp;
-  b.cachedInspect = { status: { available: true }, models: [], fetchedAtMs: Date.now() };
+  b.cachedInspect = { configStamp: 'none', status: { available: true }, models: [], fetchedAtMs: Date.now() };
   b.refreshQuotaOnly(tmp);
   b.refreshQuotaOnly(tmp);
   await b.inspect(tmp, false, { skipRefresh: true });

@@ -36,6 +36,7 @@ description: 用户要求用 Agent 监管器向本机 Codex 或 OpenCode 派单�
 
 - 单项直接用 `open_supervisor`，传 `dispatch_id`、`executor`、`mode` 和 `prompt`。点名谁就交给谁。未点名时按目标与能力选择，确实无法判断可由侧栏选择。指定模型、强度、角色、Agent、权限或工作区策略时必须传执行器。
 - 多人先查一次当前目录的 `list_models`，再用 `open_supervisor` 提交 `batch`。外层只放会话、目录和 batch。组内传 `batch_id`、`title`、2–16 个 `tasks`，可选 `notify_parent`。每项写明唯一 id、中文分工 title、执行器、模式、指令和验收标准。兼容入口 `dispatch_batch` 直接接收组字段。只有 1 项时按单派处理，组编号作派单编号。
+- `list_models` 按目录和执行器复用 60 秒内的模型列表，常用配置文件变化时提前刷新。刚改过配置、模型缺失或目标执行器返回 `status.error` 时，可在同一目录指定 `executor` 和 `refresh=true` 复查一次。仍有错误时说明原因，等服务空闲或配置修复后再试，不用旧列表派单，不重启正在执行任务的服务。
 - 指定模型时用当前目录返回的精确 ID，OpenCode 需要完整 provider/model。不同模型不得重复充数。最高强度传 `effort="max"`，核对实际档位，Codex 的 ultra、persistent 不属于推理档位。数量、档位或执行器不足要说明缺口。
 - 模型派单显式传 `mode`。省略时按只读处理，`role="develop"` 必须配 `mode="write"`。审查、规划、研究用 `read-only`。Codex 使用侧栏沙盒与审批策略，职责用 role，不传 agent。OpenCode 选目录中的 primary 或 all 主 Agent，build 沿用原生权限，plan 只读。OpenCode 只读任务不能运行 shell 测试。
 - 通常省略 `permission_profile`，仅支持 `native` 和 `read-only`。不改 CLI 配置，不绕过授权或代为审批。报告实际模式以回执与最新状态为准。

@@ -9,6 +9,7 @@ import type { BatchTaskView, BatchView } from '../src/automation-types.js';
 import { taskAccess, taskPolicyLabel, wireAutomationPanel } from './automation-panel.js';
 import { relatedSettings } from '../src/settings.js';
 import { wireUpdates } from './updates.js';
+import { exactTokens, fmtTokens } from './tokens.js';
 import type { UpdateSnapshot } from '../src/update-types.js';
 import hljs from 'highlight.js/lib/core';
 import type { AttachmentUpload, TaskStreamVersions } from '../src/types.js';
@@ -144,6 +145,8 @@ let pollTimer: number | null = null;
 let pollInFlight = false;
 let pollQueued = false;
 let pollQueuedForce = false;
+let queuedCatalog: Executor | undefined;
+let checkingCatalog: Executor | undefined;
 let streamTimer: number | null = null;
 let streamInFlight = false;
 let streamTarget = '';
@@ -364,13 +367,6 @@ function describeCodexPermission(
     summary: `${sandbox === 'inherit' ? `默认沙盒(${defSb})` : sandbox} · ${approval === 'inherit' ? `默认审批(${defAp})` : approval}`,
     presetId: 'custom',
   };
-}
-
-function fmtTokens(n?: number | null): string {
-  if (!n || !Number.isFinite(n)) return '0';
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
-  return String(Math.round(n));
 }
 
 function fmtDuration(ms: number): string {
@@ -1575,16 +1571,16 @@ function renderCollaborationSummary(container:HTMLElement) {
       const when=record?.startedMs && record.endedMs ? ' · 本轮 '+fmtDuration(Math.max(0,record.endedMs-record.startedMs)) : '';
       const workspace=record?.workspaceKind || item.workspaceKind;
       const origin=workspace==='worktree'?'独立工作树':workspace==='discarded'?'工作树已清理':workspace?'原地目录':'尚未启动';
-      const tag=stats ? (item.instanceId?item.turnCount || 1:0)+' 轮 · '+(item.tokens ?? 0).toLocaleString()+' tokens'+when :
+      const tag=stats ? (item.instanceId?item.turnCount || 1:0)+' 轮 · '+fmtTokens(item.tokens)+' tokens'+when :
         item.reviewOf?'审查 '+(group.tasks.find(t=>t.id===item.reviewOf)?.title || item.reviewOf)+' · '+(item.reviewStale?'需要复审':item.reviewTurn?'第 '+item.reviewTurn+' 轮':'等待交接'):
         origin+(record?' · '+count+' 个文件改动':'');
       return `<div class="collab-row"><div><strong>${memberNumber(i)}　${esc(item.title||item.id)}</strong>${accessTag(item,record)}
         <small>${item.config.executor==='codex'?'Codex':'OpenCode'} · ${memberStatus(item,record)} · ${esc(record?.model || item.config.model || '模型未回报')}</small>
-        <small>${esc(tag)}</small></div>
+        <small${stats ? ` title="${esc(exactTokens(item.tokens ?? 0))}"` : ''}>${esc(tag)}</small></div>
         ${item.instanceId ? `<button type="button" class="btn sm subtle" data-collab-task="${esc(item.instanceId)}">${stats || item.reviewOf?'进入对话':'查看 Diff'}</button>`:''}</div>`;
     }).join('');
     return `<section class="card collab-section"><h3>${esc(group.title)}</h3>
-      <div class="collab-summary">${group.tasks.filter(t=>t.status==='completed' && !t.reviewStale && !t.resultStale).length} / ${group.tasks.length} 完成 · ${group.totalTokens.toLocaleString()} tokens</div>${rows}</section>`;
+      <div class="collab-summary" title="${esc(exactTokens(group.totalTokens))}">${group.tasks.filter(t=>t.status==='completed' && !t.reviewStale && !t.resultStale).length} / ${group.tasks.length} 完成 · ${fmtTokens(group.totalTokens)} tokens</div>${rows}</section>`;
   }).join('');
   if(summaryMarkup===markup)return;
   summaryMarkup=markup;
@@ -2484,6 +2480,13 @@ function togglePopover(kind: PopoverKind): void {
   if (openPopover === 'model') {
     window.setTimeout(() => document.getElementById('pop-model-search')?.focus(), 20);
   }
+  if (state && (openPopover === 'model' || openPopover === 'agent')) {
+    const exec = activeExecutor();
+    if (checkingCatalog !== exec && queuedCatalog !== exec) {
+      queuedCatalog = exec;
+      void pollNow();
+    }
+  }
 }
 
 function closePopover(): void {
@@ -2524,6 +2527,13 @@ function choosePermission(patch: Partial<Pick<ChatSettings, 'codexSandbox' | 'co
   }
 }
 
+function catalogWarning(exec: Executor, count: number): string {
+  const error = state?.executors[exec].error;
+  if (!error) return '';
+  const label = count ? '未能核实最新列表，以下选项可能已过期。' : '未能获取列表。';
+  return `<div class="policy-warning" role="status" title="${esc(error)}">${label}请稍后点击右上角刷新。</div>`;
+}
+
 function buildModelListHtml(): string {
   if (!state) return '';
   const exec = activeExecutor();
@@ -2534,6 +2544,8 @@ function buildModelListHtml(): string {
   const chosen = isCx ? st.codexModel : st.opencodeModel;
   const defaultM = isCx ? state.executors.codex.defaultModel : state.executors.opencode.defaultModel;
   const q = modelSearch.trim().toLowerCase();
+  const warning = catalogWarning(exec, models.length);
+  if (!models.length && warning) return warning;
   if (!models.length && state.conversationId === '_global') {
     return '<div class="perm-cli-note">尚未获取模型列表，请稍候或点击面板右上角刷新。</div>';
   }
@@ -2545,7 +2557,7 @@ function buildModelListHtml(): string {
           (m.providerId || '').toLowerCase().includes(q),
       )
     : models;
-  return filtered.length
+  return warning + (filtered.length
     ? filtered
         .map((m) => {
           const isAct = policy === 'custom' ? chosen === m.id : defaultM === m.id;
@@ -2562,7 +2574,7 @@ function buildModelListHtml(): string {
           </button>`;
         })
         .join('')
-    : `<div style="padding:12px;text-align:center;font-size:12px;color:var(--ink-3)">未找到匹配模型</div>`;
+    : `<div style="padding:12px;text-align:center;font-size:12px;color:var(--ink-3)">未找到匹配模型</div>`);
 }
 
 function renderPopover(listOnly = false): void {
@@ -2688,6 +2700,7 @@ function renderPopover(listOnly = false): void {
   if (openPopover === 'agent') {
     const readOnly = hasReadOnlyMode(getSelectedTask());
     const agents = state.opencodeCapabilities.agents.filter(a => !readOnly || a.id === 'plan' || a.id === 'explore');
+    const warning = catalogWarning('opencode', agents.length);
     const cur = readOnly ? (st.opencodeAgent === 'explore' ? 'explore' : 'plan') : st.opencodeAgent || state.executors.opencode.defaultAgent || 'build';
     pop.innerHTML = `
       <div class="pop-head">
@@ -2697,7 +2710,7 @@ function renderPopover(listOnly = false): void {
       <div class="pop-body">
         ${state.conversationId === '_global' ? '<div class="perm-cli-note">这里只选择 Agent。需要只读审查时，请在派单时明确指定只读。</div>' : ''}
         <div class="model-list">
-          ${!agents.length && state.conversationId === '_global' ? '<div class="perm-cli-note">尚未获取 Agent 列表，请稍候或点击面板右上角刷新。</div>' : ''}
+          ${warning || (!agents.length && state.conversationId === '_global' ? '<div class="perm-cli-note">尚未获取 Agent 列表，请稍候或点击面板右上角刷新。</div>' : '')}
           ${agents
             .map(
               (a) => `<button type="button" class="model-opt ${cur === a.id ? 'active' : ''}" data-pick-agent="${esc(a.id)}">
@@ -4813,6 +4826,7 @@ function switchPanelScope(cid: string, cwd: string, suspend = false): void {
     parkDraft(true);
   }
   scopeEpoch++;
+  queuedCatalog = checkingCatalog = undefined;
   pendingMember=undefined;
   pendingScroll=undefined;
   summaryMarkup='';
@@ -5169,6 +5183,10 @@ async function pollNow(forceCapabilities = false): Promise<{ ok: boolean; error?
     });
   }
   pollInFlight = true;
+  // Coalesce menu opens with queued polling. A switch must never wake the old CLI.
+  const inspectExecutor = state ? activeExecutor() : undefined;
+  checkingCatalog = forceCapabilities || queuedCatalog === inspectExecutor ? inspectExecutor : undefined;
+  queuedCatalog = undefined;
   if (forceCapabilities) $('#btn-refresh').classList.add('spinning');
   const epoch = scopeEpoch;
   const savedVersion = savedSettingsVersion;
@@ -5194,7 +5212,8 @@ async function pollNow(forceCapabilities = false): Promise<{ ok: boolean; error?
       focus_revision: state?.tasks.find(t => t.dispatchId === focus && !t.summaryOnly)?.revision || undefined,
       last_fingerprint: forceCapabilities || pendingMember ? '' : state?.fingerprint || '',
       refresh_capabilities: forceCapabilities,
-      inspect_executor: state ? activeExecutor() : undefined,
+      inspect_executor: inspectExecutor,
+      ...(checkingCatalog && !forceCapabilities ? { inspect_on_demand: true } : {}),
     });
     const staleContext = epoch !== scopeEpoch || reqQuery !== searchQuery || reqLimit !== historyLimit ||
       (reqCid && (pinnedConversationId || '') !== reqCid) ||
@@ -5226,6 +5245,7 @@ async function pollNow(forceCapabilities = false): Promise<{ ok: boolean; error?
     }
   } finally {
     pollInFlight = false;
+    checkingCatalog = undefined;
     $('#btn-refresh').classList.remove('spinning');
     if (pollQueued) {
       const nextForce = pollQueuedForce;

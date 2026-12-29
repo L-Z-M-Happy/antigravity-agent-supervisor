@@ -340,3 +340,77 @@ test('the project default primary Agent and its model can differ from build and 
   assert.equal(catalog.capabilities.agents[1].variant,'high');
   assert.doesNotMatch(JSON.stringify(catalog.capabilities.agents),/not-exposed/);
 });
+
+for (const [executor, Bridge] of [['codex', CodexBridge], ['opencode', OpenCodeBridge]]) {
+  test(executor+' lookups invalidate on config changes, wait for stale results and preserve failures across usage samples',async t=>{
+    const cwd=fs.mkdtempSync(path.join(dir,'lookup-'));
+    fs.mkdirSync(path.join(cwd,'.git'));
+    fs.mkdirSync(path.join(cwd,'.codex'));
+    const config=path.join(cwd,executor==='codex'?'.codex/config.toml':'opencode.jsonc');
+    const bridge=new Bridge(cwd);
+    t.after(()=>bridge.shutdownAndWait());
+    let count=0, fail=false;
+    bridge.runInspect=async()=>{
+      const id=String(++count);
+      return {status:{available:true,error:fail?'offline':null,codexConfigVerified:true},
+        models:[{id,efforts:['high']}],capabilities:{agents:[]},fetchedAtMs:Date.now()};
+    };
+    const get=(opts)=>bridge.inspect(cwd,false,opts);
+    assert.equal((await get()).models[0].id,'1');
+    await get();
+    assert.equal(count,1);
+    fs.writeFileSync(config,'example-setting');
+    await get({skipRefresh:true});
+    assert.equal(count,1);
+    const joined=await Promise.all([get(),get(),get()]);
+    assert.ok(joined.every(r=>r.models[0].id==='2'));
+    assert.equal(count,2);
+    const cache=path.join(cwd,executor+'-inspect-cache.json');
+    assert.doesNotMatch(fs.readFileSync(cache,'utf8'),/example-setting/);
+    const other=new Bridge(cwd);
+    t.after(()=>other.shutdownAndWait());
+    other.runInspect=bridge.runInspect;
+    assert.equal((await other.inspect(cwd)).models[0].id,'2');
+    fs.unlinkSync(config);
+    assert.equal((await other.inspect(cwd)).models[0].id,'3');
+    bridge.cachedInspect.fetchedAtMs=Date.now()-61_000;
+    assert.equal((await get()).models[0].id,'4');
+    bridge.cachedInspect.fetchedAtMs=Date.now()-61_000;
+    assert.equal((await get({backgroundOnly:true})).models[0].id,'4');
+    assert.equal((await get()).models[0].id,'5');
+    assert.equal((await get({requested:[{model:'missing'},{model:'another'}]})).models[0].id,'6');
+    assert.equal((await get({requested:[{model:'6',effort:'medium'}]})).models[0].id,'7');
+    fail=true;
+    const stale=await bridge.inspect(cwd,true);
+    assert.equal(stale.models[0].id,'7');
+    assert.equal(stale.status.error,'offline');
+    bridge.cachedInspect={...bridge.cachedInspect,quota:{updatedMs:Date.now()}};
+    assert.equal((await get({backgroundOnly:true})).status.error,'offline');
+    assert.equal(bridge.inspections.canRefresh(cwd),false);
+    fail=false;
+    assert.equal((await get()).models[0].id,'9');
+    const success=bridge.runInspect;
+    bridge.runInspect=async()=>{fs.writeFileSync(config,'changed');return success();};
+    assert.match((await bridge.inspect(cwd,true)).status.error,/配置已变化/);
+    assert.equal(bridge.cachedInspect.models[0].id,'9');
+  });
+}
+
+test('OpenCode config supplements cannot restore providers disabled in global settings',async t=>{
+  const cwd=fs.mkdtempSync(path.join(dir,'providers-'));
+  const previous=process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME=cwd;
+  t.after(()=>{if(previous===undefined)delete process.env.XDG_CONFIG_HOME;else process.env.XDG_CONFIG_HOME=previous;});
+  const bridge=new OpenCodeBridge();
+  t.after(()=>bridge.shutdownAndWait());
+  bridge.detectCliAsync=async()=>({path:'mock-only'});
+  bridge.ensureServer=async()=>{};
+  bridge.warmLocation=async()=>{};
+  bridge.apiRequest=async()=>({data:[]});
+  fs.mkdirSync(path.join(cwd,'opencode'));
+  const model={models:{demo:{name:'demo'}}};
+  fs.writeFileSync(path.join(cwd,'opencode/opencode.json'),JSON.stringify({
+    provider:{a:model,b:model,c:model},enabled_providers:['a','b'],disabled_providers:['b'],
+  }));
+  assert.deepEqual((await bridge.inspect(cwd)).models.map(m=>m.id),['a/demo']);
+});

@@ -257,3 +257,25 @@ panelTest('a previous report is marked for refresh in the overview and its own c
   input('#composer-input','refresh');
   check($('.diff-warning').innerText.includes('旧回复')&&!$('#composer-send').disabled,'cannot refresh report');
 });
+
+panelTest('group counts use decimal K, M and B, promote rounded units and retain exact totals on hover',async({
+  $,state,show,flush,check,click,
+})=>{
+  const config={executor:'codex',model:'cx',effort:'high',role:'review',mode:'read-only',permission:'read-only',workspace:'auto'};
+  const member={id:'a',title:'Inspect',dispatchId:'first',status:'running',prompt:'Check',dependsOn:[],config};
+  const batch={batchId:'group',title:'Group',status:'running',revision:1,createdMs:1,tasks:[member]};
+  state.batches=[batch];state.batch=batch;
+  for(const [n,short] of [[999,'999'],[1000,'1K'],[14051,'14.1K'],[999949,'999.9K'],[999950,'1M'],
+    [1234567,'1.23M'],[999994999,'999.99M'],[999995000,'1B'],[1234567890,'1.23B']]){
+    member.tokens=batch.totalTokens=n;
+    show();await flush();delete state.batch;
+    const precise=n.toLocaleString('zh-CN')+' tokens';
+    for(const label of [$('.batch-usage span'),$('.batch-meta span:last-child')]){
+      check(label.innerText===short+' tokens' && label.title===precise,'wrong count for '+n);
+    }
+  }
+  click('#tab-stats');
+  for(const label of [$('.collab-row small:last-child'),$('.collab-summary')]){
+    check(label.innerText.includes('1.23B tokens') && label.title==='1,234,567,890 tokens','inconsistent stats');
+  }
+});

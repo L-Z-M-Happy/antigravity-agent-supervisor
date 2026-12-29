@@ -30,12 +30,34 @@ async function fixture(t, {gitProject=false}={}) {
   for(const executor of ['codex','opencode']) {
     const id=executor==='codex'?'cx':'lab/oc';
     fs.writeFileSync(path.join(data,executor+'-inspect-cache.json'),JSON.stringify({
-      directory:cwd,fetchedAtMs:Date.now(),quota:{updatedMs:Date.now()},
+      directory:cwd,configStamp:'none',fetchedAtMs:Date.now(),quota:{updatedMs:Date.now()},
       status:{available:true,codexConfigVerified:true,defaultModel:id,defaultSandbox:'workspace-write',defaultApproval:'on-request'},
       models:[{id,displayName:id,efforts:['low','high',executor==='codex'?'xhigh':'max']}],
       capabilities:{agents:[{id:'build',mode:'primary'},{id:'plan',mode:'primary'},{id:'explore',mode:'subagent'}]},
     }));
   }
+  // A cache miss now asks the native catalog once before rejecting a model.
+  // Both executables expose only deterministic inspection responses.
+  fs.writeFileSync(path.join(data,'codex'),'#!'+process.execPath+'\n'+String.raw`
+    if (process.argv[2] === '--version') { console.log('mock'); process.exit(); }
+    require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+      const {method,id}=JSON.parse(line);
+      if (id == null) return;
+      const result = method==='model/list' ? {data:[{id:'cx',supportedReasoningEfforts:
+        ['low','high','xhigh'].map(reasoningEffort=>({reasoningEffort}))}]} : {};
+      console.log(JSON.stringify({id,result}));
+    });
+  `,{mode:0o700});
+  fs.writeFileSync(path.join(data,'opencode'),'#!'+process.execPath+'\n'+String.raw`
+    if (process.argv[2] === '--version') { console.log('mock'); process.exit(); }
+    if (process.argv[2] !== 'serve') process.exit(1);
+    const server=require('node:http').createServer((req,res)=>{
+      const data=req.url.startsWith('/api/model?') ? [{providerID:'lab',id:'oc',variants:[{id:'max'}]}]
+        : req.url.startsWith('/api/agent?') ? [{id:'build',mode:'primary'},{id:'plan',mode:'primary'}] : [];
+      res.end(JSON.stringify({data}));
+    });
+    server.listen(0,'127.0.0.1',()=>console.log('listening on http://127.0.0.1:'+server.address().port+'\npassword fixture'));
+  `,{mode:0o700});
   await client.connect(new StdioClientTransport({command:process.execPath,
     args:[fileURLToPath(new URL('../dist/server.mjs',import.meta.url))],env,cwd}));
   const call=async(name,args={})=>{
@@ -269,6 +291,10 @@ test('runtime documentation: the skill, guide and hook agree with the server on 
     assert.ok(schema(tool)[field],tool+' '+field);
     assert.ok(skill.includes(field) && guide.includes(field),field);
   }
+  assert.equal(schema('poll_state').inspect_on_demand.type,'boolean');
+  assert.equal(schema('list_models').refresh.type,'boolean');
+  for (const doc of [rules,skill,guide,client.getInstructions()]) assert.match(doc,/status\.error/);
+  for (const doc of [skill,guide]) assert.match(doc,/refresh=true/);
   for (const fields of [schema('open_supervisor').batch.properties,schema('dispatch_batch')]) {
     assert.equal(fields.tasks.items.properties.allow_after_completion.type,'boolean');
   }

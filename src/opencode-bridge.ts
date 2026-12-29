@@ -8,7 +8,8 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { ProcessManager } from './process-manager.js';
 import type { RevertFile, RevertState } from './opencode-revert.js';
-import { InspectionCache } from './inspection-cache.js';
+import { modelConfigStamp } from './model-config.js';
+import { InspectionCache, type InspectionOptions } from './inspection-cache.js';
 import { RESOURCE_MODES, type ResourceMode } from './types.js';
 import { countPatchStats, resolveExecutableAsync } from './workspace.js';
 import { appendFileReferences, type StoredAttachment } from './attachments.js';
@@ -304,6 +305,8 @@ function readOpenCodeConfigModels(): { models: ModelDescriptor[]; plugins: Array
       if (!bucket || typeof bucket !== 'object') continue;
       for (const [providerId, pv] of Object.entries(bucket as Record<string, unknown>)) {
         if (!pv || typeof pv !== 'object') continue;
+        if (Array.isArray(cfg.disabled_providers) && cfg.disabled_providers.includes(providerId)) continue;
+        if (Array.isArray(cfg.enabled_providers) && !cfg.enabled_providers.includes(providerId)) continue;
         const pObj = pv as Record<string, unknown>;
         if (pObj.disabled === true || pObj.enabled === false) continue;
         const ms = pObj.models;
@@ -502,13 +505,14 @@ export class OpenCodeBridge {
   private sseReconnectTimer: NodeJS.Timeout | null = null;
   private sessionListeners = new Map<string, Set<ActiveSessionListener>>();
   private inspectDirectory = '';
-  private readonly inspections = new InspectionCache<OpenCodeInspectResult>();
+  private readonly inspections = new InspectionCache<OpenCodeInspectResult>('opencode');
   private get inspectInFlight(): boolean { return this.inspections.busy; }
   private get cachedInspect() { return this.inspections.get(this.inspectDirectory); }
   private set cachedInspect(value: OpenCodeInspectResult | undefined) { this.inspections.set(this.inspectDirectory, value); }
   private statsCache: { stats7d: OpenCodeUsageStats | null; statsToday: OpenCodeUsageStats | null; fetchedAtMs: number } | null =
     null;
-  private warmedDirs = new Set<string>();
+  private serverConfigStamp?: string;
+  private warmedDirs = new Map<string, { stamp: string; ready: boolean }>();
   private modelContextMap = new Map<string, number>();
   private cacheDir = '';
   private onCacheUpdated: (() => void) | null = null;
@@ -621,7 +625,7 @@ export class OpenCodeBridge {
   private persistCache(directory = this.inspectDirectory): void {
     const file = this.cacheFile();
     const value = this.inspections.get(directory);
-    if (!file || !value) return;
+    if (!file || !value || value.status.error) return;
     try {
       fs.mkdirSync(this.cacheDir, { recursive: true });
       const tmp = `${file}.${process.pid}.tmp`;
@@ -691,8 +695,9 @@ export class OpenCodeBridge {
     };
   }
 
-  private isIdle(): boolean {
-    return !this.activeDaemonOps && !this.sessionListeners.size && !this.inspectInFlight &&
+  private isIdle(inspecting?: string): boolean {
+    const inspectingOther = inspecting ? this.inspections.busyExcept(inspecting) : this.inspectInFlight;
+    return !this.activeDaemonOps && !this.sessionListeners.size && !inspectingOther &&
       !this.serverReadyPromise && this.isServerAlive();
   }
 
@@ -726,6 +731,7 @@ export class OpenCodeBridge {
     this.warmedDirs.clear();
     this.idleSince = undefined;
     this.daemonUsedForWork = false;
+    this.serverConfigStamp = undefined;
     this.serverProc = null;
     this.serverPort = 0;
     this.serverAuth = '';
@@ -733,9 +739,13 @@ export class OpenCodeBridge {
 
   // Release only this bridge's idle service. The process manager retains ownership
   // until close, including if an MCP shutdown races a TERM-resistant daemon.
-  async releaseIdle(): Promise<boolean> {
+  releaseIdle(): Promise<boolean> {
+    return this.stopIdleServer();
+  }
+
+  private async stopIdleServer(inspecting?: string): Promise<boolean> {
     const proc = this.serverProc;
-    if (!proc || !this.isIdle()) return false;
+    if (!proc || !this.isIdle(inspecting)) return false;
     this.disconnect();
     const stopping = this.processes.stop(proc);
     this.stopping = stopping;
@@ -835,6 +845,7 @@ export class OpenCodeBridge {
     if (!cli.path) throw new Error('未检测到本机 OpenCode CLI，请先安装 opencode。');
 
     await new Promise<void>((resolve, reject) => {
+      this.serverConfigStamp = modelConfigStamp('opencode');
       const proc = this.processes.spawn(cli.path!, ['serve', '--hostname', '127.0.0.1', '--port', '0'], {
         cwd: os.homedir(), windowsHide: true,
       }, 'serve');
@@ -1120,23 +1131,22 @@ export class OpenCodeBridge {
     });
   }
 
-  private markWarmed(dir: string): void {
-    if (this.warmedDirs.size >= 120) {
-      const oldest = this.warmedDirs.values().next().value as string | undefined;
-      if (oldest) this.warmedDirs.delete(oldest);
-    }
-    this.warmedDirs.add(dir);
-  }
-
   private async warmLocation(dir: string): Promise<void> {
     const safeDir = dir && fs.existsSync(dir) ? dir : os.homedir();
-    if (this.warmedDirs.has(safeDir)) return;
+    let location = this.warmedDirs.get(safeDir);
+    if (location?.ready) return;
+    if (!location) {
+      // Even an empty or failed response can leave native config loaded.
+      if (this.warmedDirs.size >= 120) this.warmedDirs.delete(this.warmedDirs.keys().next().value!);
+      location = { stamp: modelConfigStamp('opencode', safeDir), ready: false };
+      this.warmedDirs.set(safeDir, location);
+    }
     const q = new URLSearchParams({ 'location[directory]': safeDir }).toString();
     try {
       const first = (await this.apiRequest<{ data?: unknown[] }>('GET', `/api/model?${q}`))?.data;
       if (Array.isArray(first) && first.length > 0) {
         // Models are already loaded for this location; mark warm immediately instead of sleeping 1.5s.
-        this.markWarmed(safeDir);
+        location.ready = true;
         return;
       }
       for (let i = 0; i < 6; i++) {
@@ -1144,7 +1154,7 @@ export class OpenCodeBridge {
         if (!this.isServerAlive()) return;
         const res = (await this.apiRequest<{ data?: unknown[] }>('GET', `/api/model?${q}`))?.data;
         if (Array.isArray(res) && res.length > 0) {
-          this.markWarmed(safeDir);
+          location.ready = true;
           return;
         }
       }
@@ -1229,7 +1239,29 @@ export class OpenCodeBridge {
 
 
   private inspectDirectoryNow(directory: string, force: boolean): Promise<OpenCodeInspectResult> {
-    return this.inspections.refresh(directory, force, () => this.runInspect(directory, force), result => {
+    return this.inspections.refresh(directory, async stamp => {
+      const loaded = this.warmedDirs.get(directory)?.stamp;
+      const changed = (loaded !== undefined && loaded !== stamp) ||
+        (this.serverConfigStamp !== undefined && this.serverConfigStamp !== modelConfigStamp('opencode'));
+      if ((force || changed) && this.isServerAlive()) {
+        // The preceding lookup can still be collecting optional usage
+        // statistics. Give it a moment, then recheck all other activity.
+        if (this.statsInFlight && this.activeDaemonOps === 1 && !this.sessionListeners.size) {
+          let timer: NodeJS.Timeout | undefined;
+          try {
+            await Promise.race([this.statsInFlight, new Promise<void>(resolve => {
+              timer = setTimeout(resolve, 1000);
+              timer.unref();
+            })]);
+          } finally { clearTimeout(timer); }
+        }
+        const released = await this.stopIdleServer(directory);
+        if (!released && changed && this.isServerAlive()) {
+          return this.inspectionFailure(this.cliPathCache, 'OpenCode 配置已变化，服务正在使用中。请稍后刷新模型。');
+        }
+      }
+      return this.runInspect(directory, force);
+    }, result => {
       if (this.statsCache) {
         result = { ...result, stats7d: this.statsCache.stats7d, statsToday: this.statsCache.statsToday };
       }
@@ -1265,7 +1297,7 @@ export class OpenCodeBridge {
   async inspect(
     cwd = '',
     force = false,
-    opts: { backgroundOnly?: boolean; skipRefresh?: boolean } = {},
+    opts: InspectionOptions = {},
   ): Promise<OpenCodeInspectResult> {
     if (this.shutdownJob || this.processes.closing) throw new Error('OpenCode 桥接服务正在关闭。');
     const directory = path.resolve(cwd || os.homedir());
@@ -1277,10 +1309,11 @@ export class OpenCodeBridge {
     const now = Date.now();
     const cached = this.cachedInspect;
     const age = cached ? now - cached.fetchedAtMs : Infinity;
-    if (force) {
+    if (force || (cached && this.inspections.needsLookup(directory, cached, opts))) {
       this.clearDeferredBg();
+      return this.inspectDirectoryNow(directory, force);
     }
-    if (!force && cached) {
+    if (cached) {
       const hasCachedCatalog =
         cached.models.length > 0 || cached.capabilities.agents.length > 0;
       if (!opts.skipRefresh) {
@@ -1288,7 +1321,10 @@ export class OpenCodeBridge {
         // Never wake a cold OpenCode daemon solely from opening/polling the side pane when a valid
         // disk catalog cache already exists; only background-refresh when the daemon is already alive
         // or the cache has no models/agents yet. Explicit Refresh (force=true) or real tasks wake on demand.
-        if (
+        if (opts.backgroundOnly && this.isIdle() && this.inspections.canRefresh(directory) &&
+            this.inspections.configChanged(directory)) {
+          this.startBackgroundInspect(directory);
+        } else if (
           (!hasCachedCatalog || this.isServerAlive()) &&
           age >= staleTtlMs &&
           this.inspections.canRefresh(directory)
@@ -1312,7 +1348,7 @@ export class OpenCodeBridge {
         { ...cached, stats7d: this.statsCache.stats7d, statsToday: this.statsCache.statsToday } : cached;
     }
 
-    if (!force && !cached && (opts.skipRefresh || opts.backgroundOnly)) {
+    if (opts.skipRefresh || opts.backgroundOnly) {
       const cli = await this.detectCliAsync(false);
       const cfgExtra = readOpenCodeConfigModels();
       const emptyCaps: OpenCodeCapabilities = {
@@ -1386,6 +1422,17 @@ export class OpenCodeBridge {
       .finally(releaseOp);
   }
 
+  private inspectionFailure(cli: null | { path: string | null; version: string | null },
+    error: string): OpenCodeInspectResult {
+    return {
+      status: { available: true, path: cli?.path ?? null, version: cli?.version ?? null, error },
+      models: readOpenCodeConfigModels().models,
+      capabilities: { agents: [], commands: [], skills: [], mcps: [], plugins: [] },
+      quota: readCachedOpenCodeQuota(), stats7d: this.statsCache?.stats7d || null,
+      statsToday: this.statsCache?.statsToday || null, fetchedAtMs: 0,
+    };
+  }
+
   private async runInspect(cwd: string, force: boolean): Promise<OpenCodeInspectResult> {
     const cli = await this.detectCliAsync(force);
     const emptyCaps: OpenCodeCapabilities = { agents: [], commands: [], skills: [], mcps: [], plugins: [] };
@@ -1411,11 +1458,11 @@ export class OpenCodeBridge {
 
       const [modelsRes, defaultModelRes, agentsRes, commandsRes, skillsRes, mcpRes, pluginsRes, usageLimitsRes] =
         await Promise.all([
-          this.apiRequest<{ data?: Array<Record<string, unknown>> }>('GET', `/api/model?${q}`).catch(() => ({ data: [] })),
+          this.apiRequest<{ data?: Array<Record<string, unknown>> }>('GET', `/api/model?${q}`).catch(() => null),
           this.apiRequest<{ data?: Record<string, unknown> | null }>('GET', `/api/model/default?${q}`).catch(() => ({
             data: null,
           })),
-          this.apiRequest<{ data?: Array<Record<string, unknown>> }>('GET', `/api/agent?${q}`).catch(() => ({ data: [] })),
+          this.apiRequest<{ data?: Array<Record<string, unknown>> }>('GET', `/api/agent?${q}`).catch(() => null),
           this.apiRequest<{ data?: Array<Record<string, unknown>> }>('GET', `/api/command?${q}`).catch(() => ({
             data: [],
           })),
@@ -1427,6 +1474,9 @@ export class OpenCodeBridge {
           ),
         ]);
 
+      if (!Array.isArray(modelsRes?.data) || !Array.isArray(agentsRes?.data)) {
+        throw new Error('无法核实 OpenCode 模型或 Agent 列表，请重新刷新。');
+      }
       const defaultModelObj = defaultModelRes?.data;
       const defaultFullId =
         defaultModelObj && defaultModelObj.providerID && defaultModelObj.id
@@ -1580,20 +1630,7 @@ export class OpenCodeBridge {
         fetchedAtMs: Date.now(),
       };
     } catch (err) {
-      return {
-        status: {
-          available: true,
-          path: cli.path,
-          version: cli.version,
-          error: err instanceof Error ? err.message : String(err),
-        },
-        models: readOpenCodeConfigModels().models,
-        capabilities: emptyCaps,
-        quota: readCachedOpenCodeQuota(),
-        stats7d: this.statsCache?.stats7d || null,
-        statsToday: this.statsCache?.statsToday || null,
-        fetchedAtMs: Date.now(),
-      };
+      return this.inspectionFailure(cli, err instanceof Error ? err.message : String(err));
     } finally {
       releaseOp();
     }

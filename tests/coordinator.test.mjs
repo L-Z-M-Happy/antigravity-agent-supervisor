@@ -289,6 +289,8 @@ test('bound and unbound catalog browsing is read-only, selective and scoped to a
   assert.deepEqual(inspections, { codex: inactive, opencode: background });
   assert.equal(first.conversationId, '_global');
   assert.equal(first.settings.executor, 'ask');
+  await c.buildSnapshot({ cwd, inspectExecutor: 'opencode', inspectOnDemand: true });
+  assert.deepEqual(inspections, { codex: inactive, opencode: { ...background, backgroundOnly:false } });
   const next = await c.buildSnapshot({ cwd, conversationId: '_global', inspectExecutor: 'codex',
     lastFingerprint: first.fingerprint });
   assert.deepEqual(inspections, { codex: background, opencode: inactive });
@@ -1938,6 +1940,7 @@ test('handoff: stale marking is atomic with a second window resuming before the 
   remote.setWorkspaceRoots([scope.cwd]);
   t.after(()=>{remote.closeReviews();db.close()});
   let finish;
+  remote.opencode.inspect=c.opencode.inspect;
   remote.opencode.startTurn=(_,cb)=>{finish=cb.onDone;return {interrupt:async()=>{}}};
   remote.opencode.refreshUsageAfterTurn=()=>{};
   await remote.continueDispatch({...scope,fromUi:true,parentDispatchId:first,dispatchId:'more',reply:'again'});
@@ -2341,4 +2344,22 @@ test('explicit handoff verification separates a negative verdict, external edits
   const extra=await f.c.continueDispatch({...f.scope,parentDispatchId:f.first,reply:'fix',expectedMode:'write',requireWorktree:true});
   assert.equal(extra.workspaceKind,'worktree');assert.equal(extra.workdir,dir);
   f.done(extra.dispatchId);await f.wait(()=>f.state().status==='completed');
+});
+
+test('approval and queued launches recheck the confirmed model and effort without switching defaults',async t=>{
+  const {c,scope,start,turns}=automationFixture(t);
+  const group=await start();
+  const original=c.codex.inspect;
+  const config=group.tasks[0].config;
+  const settings=c.store.getChatSettings(scope.conversationId);
+  const approve=()=>c.automation.control(scope,group.batchId,'approve',group.revision);
+  c.codex.inspect=async()=>({...await original(),models:[{id:'replacement',efforts:['high']}]});
+  await assert.rejects(approve,/模型或思考档位/);
+  await assert.rejects(c.automation.checkLaunch(config,scope.cwd,settings),/模型或思考档位/);
+  c.codex.inspect=async()=>({...await original(),status:{available:true,error:'offline'}});
+  await assert.rejects(approve,/核实模型/);
+  c.codex.inspect=original;
+  await assert.rejects(c.automation.checkLaunch({...config,effort:'max'},scope.cwd,settings),/模型或思考档位/);
+  assert.equal(turns.size,0);
+  assert.equal(c.automation.batches.get(scope,group.batchId).status,'awaiting');
 });

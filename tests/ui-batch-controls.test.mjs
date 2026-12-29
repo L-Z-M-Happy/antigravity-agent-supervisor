@@ -149,7 +149,8 @@ panelTest('startup and final summaries distinguish waiting reasons and count onl
     return {...task,dispatchId:t.dispatchId,instanceId,diffs:[{path:'shared.md'}],diffCount:1};
   });
   show();await flush();
-  check(summary().includes('耗时 3 秒')&&summary().includes('1 个文件改动')&&summary().includes('4,567'),'final summary');
+  check(summary().includes('耗时 3 秒')&&summary().includes('1 个文件改动')&&summary().includes('4.6K tokens')&&
+    $('.batch-meta span:last-child').title==='4,567 tokens','final summary');
   state.tasks[1].diffs=[];show();await flush();
   check(!summary().includes('个文件改动'),'invented file count from incomplete preview');
 });
@@ -203,7 +204,7 @@ panelTest('a compact mixed overview always separates permissions, workspace, suc
   state.batches=[batch];state.batch=batch;show();await flush();delete state.batch;
   const row=id=>$('.batch-text[data-id='+id+'] summary');
   const permission=id=>row(id).querySelector('.batch-access');
-  check(['可编辑','工作树 01','第 2 轮','custom','原生权限','2,210','运行中'].every(s=>row('write').innerText.includes(s)),
+  check(['可编辑','工作树 01','第 2 轮','custom','原生权限','2.2K tokens','运行中'].every(s=>row('write').innerText.includes(s)),
     'live metadata missing');
   check(permission('write').classList.contains('yellow') && !row('write').innerText.includes('完全访问'),'native permissions elevated');
   check(['只读','审查 01 第 2 轮','等待工作树'].every(s=>row('read').innerText.includes(s))&&

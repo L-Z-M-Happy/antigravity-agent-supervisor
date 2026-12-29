@@ -2406,6 +2406,7 @@ export class SupervisorCoordinator {
     lastFingerprint?: string;
     inspectExecutor?: Executor;
     refreshCapabilities?: boolean;
+    inspectOnDemand?: boolean;
   }): Promise<SupervisorSnapshot> {
     const conversationId = this.resolveConversationId(opts.conversationId);
     this.reconcileExitedOwners(true);
@@ -2462,11 +2463,11 @@ export class SupervisorCoordinator {
     const refreshOpenCode = forceRefresh && (activeExec === 'opencode' || inspectedExecutor === 'ask');
     const [cxInfo, ocInfo] = await Promise.all([
       this.codex.inspect(activeCwd, refreshCodex, {
-        backgroundOnly: !refreshCodex,
+        backgroundOnly: !refreshCodex && !(opts.inspectOnDemand && activeExec === 'codex'),
         skipRefresh: !refreshCodex && activeExec !== 'codex',
       }),
       this.opencode.inspect(activeCwd, refreshOpenCode, {
-        backgroundOnly: !refreshOpenCode,
+        backgroundOnly: !refreshOpenCode && !(opts.inspectOnDemand && activeExec === 'opencode'),
         skipRefresh: !refreshOpenCode && activeExec !== 'opencode',
       }),
     ]);

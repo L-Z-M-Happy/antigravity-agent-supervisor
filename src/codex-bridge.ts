@@ -5,7 +5,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { ProcessManager } from './process-manager.js';
-import { InspectionCache } from './inspection-cache.js';
+import { InspectionCache, type InspectionOptions } from './inspection-cache.js';
 import { DatabaseSync } from 'node:sqlite';
 import { countPatchStats, resolveExecutable, resolveExecutableAsync } from './workspace.js';
 import { appendFileReferences, type StoredAttachment } from './attachments.js';
@@ -466,7 +466,7 @@ export class CodexBridge {
   private resourceMode: ResourceMode = 'balanced';
   private cliProbe: Promise<CliInfo> | null = null;
   private inspectDirectory = '';
-  private readonly inspections = new InspectionCache<CodexInspectResult>();
+  private readonly inspections = new InspectionCache<CodexInspectResult>('codex');
   private get inspectInFlight(): boolean { return this.inspections.busy; }
   private get cachedInspect() { return this.inspections.get(this.inspectDirectory); }
   private set cachedInspect(value: CodexInspectResult | undefined) { this.inspections.set(this.inspectDirectory, value); }
@@ -555,7 +555,7 @@ export class CodexBridge {
   private persistCache(directory = this.inspectDirectory): void {
     const file = this.cacheFile();
     const value = this.inspections.get(directory);
-    if (!file || !value) return;
+    if (!file || !value || value.status.error) return;
     try {
       fs.mkdirSync(this.cacheDir, { recursive: true });
       const tmp = `${file}.${process.pid}.tmp`;
@@ -722,7 +722,7 @@ export class CodexBridge {
 
   private inspectDirectoryNow(directory: string, force: boolean): Promise<CodexInspectResult> {
     let needsQuota = false;
-    return this.inspections.refresh(directory, force,
+    return this.inspections.refresh(directory,
       () => this.runInspect(directory, force, () => { needsQuota = true; }), result => {
         this.inspections.set(directory, result);
         this.persistCache(directory);
@@ -766,7 +766,7 @@ export class CodexBridge {
   async inspect(
     cwd = '',
     force = false,
-    opts: { backgroundOnly?: boolean; skipRefresh?: boolean } = {},
+    opts: InspectionOptions = {},
   ): Promise<CodexInspectResult> {
     if (this.processes.closing) throw new Error('Codex 监管服务正在关闭。');
     const directory = path.resolve(cwd || os.homedir());
@@ -781,12 +781,15 @@ export class CodexBridge {
     const now = Date.now();
     const cached = this.cachedInspect;
     const age = cached ? now - cached.fetchedAtMs : Infinity;
-    if (force) {
+    if (force || (cached && this.inspections.needsLookup(directory, cached, opts))) {
       this.clearDeferredBg();
+      return this.inspectDirectoryNow(directory, force);
     }
-    if (!force && cached) {
+    if (cached) {
       if (!opts.skipRefresh) {
-        if (age >= modelStaleTtlMs && this.inspections.canRefresh(directory)) {
+        if (opts.backgroundOnly && this.inspections.canRefresh(directory) && this.inspections.configChanged(directory)) {
+          this.startBackgroundInspect(directory);
+        } else if (age >= modelStaleTtlMs && this.inspections.canRefresh(directory)) {
           // Defer background CLI spawn by 1.5s so panel first paint gets 100% of CPU & I/O!
           this.scheduleDeferredBg(1500, () => {
             const current = this.inspections.get(directory);
@@ -808,7 +811,7 @@ export class CodexBridge {
       return this.cachedQuota && this.cachedQuota !== cached.quota ? { ...cached, quota: this.cachedQuota } : cached;
     }
 
-    if (!force && !cached && (opts.skipRefresh || opts.backgroundOnly)) {
+    if (opts.skipRefresh || opts.backgroundOnly) {
       const cli = await this.detectCliAsync(false);
       const loaded = this.inspections.get(directory);
       if (loaded) return loaded;
@@ -963,7 +966,8 @@ export class CodexBridge {
               limit: 100,
               includeHidden: false,
             })) as { data?: Array<Record<string, unknown>>; nextCursor?: string | null };
-            for (const item of page?.data || []) {
+            if (!Array.isArray(page?.data)) throw new Error('Codex 模型列表响应无效，请重试。');
+            for (const item of page.data) {
               if (item.hidden) continue;
               const modelId = String(item.model || item.id || '').trim();
               if (!modelId) continue;

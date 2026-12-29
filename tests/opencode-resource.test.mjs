@@ -264,3 +264,53 @@ test('wall-clock jumps adjust the shown deadline without expiring a still-idle d
   await wait(20);
   assert.ok(bridge.isServerAlive());
 });
+
+test('model refresh restarts only the idle owned daemon, including across directories after global edits',async t=>{
+  const {bridge}=fixture(t);
+  bridge.setResourceMode('eco');
+  bridge.refreshStatsBackground=()=>{};
+  const global=join(temp,'opencode.json');
+  const project=mkdtempSync(join(temp,'project-'));
+  const other=mkdtempSync(join(temp,'other-'));
+  const before=process.env.OPENCODE_CONFIG;
+  process.env.OPENCODE_CONFIG=global;
+  t.after(()=>{if(before===undefined)delete process.env.OPENCODE_CONFIG;else process.env.OPENCODE_CONFIG=before;});
+  const api=bridge.apiRequest.bind(bridge);
+  let offline=false;
+  bridge.apiRequest=async(method,url,...args)=>{
+    if(url.startsWith('/api/model?')) {
+      if(offline)throw Error('offline');
+      return {data:[{providerID:'mock',id:'only'}]};
+    }
+    return api(method,url,...args);
+  };
+  const pid=()=>bridge.getResourceState().pid;
+  assert.equal((await bridge.inspect(project)).models[0].id,'mock/only');
+  const initial=pid();
+  assert.ok(initial);
+  const release=bridge.beginDaemonOp(true);
+  writeFileSync(global,'{}');
+  assert.match((await bridge.inspect(other)).status.error,/正在使用/);
+  assert.match((await bridge.inspect(project,true)).status.error,/正在使用/);
+  assert.equal(pid(),initial);
+  release();
+  assert.equal((await bridge.inspect(other)).status.error,undefined);
+  assert.notEqual(pid(),initial);
+  await bridge.inspect(project);
+  const next=pid();
+  const endSample=bridge.beginDaemonOp(false,true);
+  bridge.statsInFlight=wait(50).finally(()=>{endSample();bridge.statsInFlight=null;});
+  writeFileSync(join(project,'opencode.json'),'{}');
+  await bridge.inspect(project);
+  assert.notEqual(pid(),next);
+  const changed=pid();
+  await bridge.inspect(project,true);
+  assert.notEqual(pid(),changed);
+  offline=true;
+  const result=await bridge.inspect(project,true);
+  assert.match(result.status.error,/无法核实/);
+  assert.equal(result.models[0].id,'mock/only');
+  assert.equal(await bridge.releaseIdle(),true);
+  await bridge.inspect(project,false,{backgroundOnly:true});
+  assert.equal(pid(),undefined);
+});

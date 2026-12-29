@@ -2,6 +2,7 @@ import type {
   AutomationPolicy, BatchAction, BatchTaskView, BatchView, PermissionProfile, ResolvedAutomation, TaskRole,
 } from '../src/automation-types.js';
 import type { DispatchRecord, Executor, SupervisorSnapshot } from '../src/types.js';
+import { exactTokens, fmtTokens } from './tokens.js';
 
 type PanelApi = {
   current: () => SupervisorSnapshot | null;
@@ -217,7 +218,11 @@ const actionLabel:Record<ReviewAction,string> = {
 };
 const tone = (status:string) => status==='completed'?'green':status==='running'?'blue':
   status==='failed'?'red':['pending','awaiting','blocked'].includes(status)?'yellow':'';
-const tokens = (n:number) => n.toLocaleString('zh-CN')+' tokens';
+function tokens(n:number) {
+  const label=element('span','',fmtTokens(n)+' tokens');
+  label.title=exactTokens(n);
+  return label;
+}
 const jobName=(item:BatchTaskView)=>item.title || item.id;
 const jobNumber=(batch:BatchView,id:string)=>{
   const index=batch.tasks.findIndex(t=>t.id===id);
@@ -305,8 +310,12 @@ function renderEditor(
     wrap(grid,caption,field);return field;
   };
   const options=(field:HTMLSelectElement, values:string[], selected:string, titles:Record<string,string>={})=>{
+    const name=(value:string)=>Object.hasOwn(titles,value)?titles[value]:value;
+    // Replacing an unchanged option list can close the native picker during a cache hit.
+    if(field.value===selected && field.options.length===values.length && values.every((v,i)=>
+      field.options[i].value===v && field.options[i].textContent===name(v)))return;
     field.replaceChildren(...values.map(value=>{
-      const choice=element('option','',Object.hasOwn(titles,value)?titles[value]:value);
+      const choice=element('option','',name(value));
       choice.value=value;return choice;
     }));
     field.value=values.includes(selected)?selected:values[0]??'';
@@ -325,9 +334,11 @@ function renderEditor(
   const locked=api.current()?.settings.workspaceMode==='worktree';
   options(workspace,locked?['worktree']:Object.keys(workspaces),config.workspace,workspaces);
   const hint=element('div','policy-hint');
+  const warning=element('div','policy-warning');
+  warning.hidden=true;warning.setAttribute('role','status');
   const error=element('div','batch-error');error.setAttribute('role','alert');
   const extras=element('div','action-row');
-  form.append(hint);
+  form.append(hint,warning);
   const deps=element('details','batch-dep-picker');
   const summary=element('summary');
   deps.append(summary);
@@ -365,18 +376,23 @@ function renderEditor(
   role.onchange=updateDeps;
   form.append(error,extras);
   const save=control('save','保存本次修改',()=>form.requestSubmit(),'primary');
-  const refresh=control('refresh','刷新模型',()=>void load(true));
+  const refresh=control('refresh','刷新模型',()=>void load('force'));
   extras.append(refresh,control('discard','取消',cancel),save);
 
   let catalog:SupervisorSnapshot['codexModels']=[];
   let agents:string[]=[];
+  let missingModel='', missingAgent='';
   let version=0;
   const setEffort=(value:string)=>{
     const levels=catalog.find(m=>m.id===model.value)?.efforts??[];
     const usable=executor.value==='codex'?levels.filter(v=>v!=='ultra' && v!=='persistent'):levels;
-    options(effort,['',...usable],value,{'':'沿用默认'});
-    effort.disabled=!usable.length;
+    const missing=!!value && !usable.includes(value);
+    options(effort,['',...usable,...(missing?[value]:[])],value,
+      {'':'沿用默认',...(missing?{[value]:value+' 已不可用，请重新选择'}:{})});
+    effort.setCustomValidity(missing?'请重新选择思考强度。':'');
+    effort.disabled=!usable.length&&!missing;
   };
+  effort.onchange=()=>setEffort(effort.value);
   function syncAccess(){
     const read=mode.value==='read-only', oc=executor.value==='opencode';
     const candidates=Object.keys(roles).filter(key=>key==='test'||(read?key!=='develop':key==='develop'));
@@ -384,9 +400,12 @@ function renderEditor(
     agent.parentElement!.hidden=!oc;
     if(oc){
       const validAgents=read?agents:agents.filter(id=>id!=='plan');
-      const requested=agent.value||(config.executor==='opencode'?config.agent:'');
+      const requested=agent.value||missingAgent||(config.executor==='opencode'?config.agent:'');
       const fallback=read?'plan':'build';
-      options(agent,validAgents,validAgents.includes(requested)?requested:fallback);
+      missingAgent=requested && !agents.includes(requested)?requested:'';
+      if(missingAgent){
+        options(agent,['',...validAgents],'',{'':requested+' 已不可用，请重新选择'});
+      }else options(agent,validAgents,validAgents.includes(requested)?requested:fallback);
     }
     workspace.parentElement!.hidden=read;
     workspace.disabled=locked;
@@ -398,10 +417,11 @@ function renderEditor(
     catalog=models;
     agents=(capabilities?.agents??[]).filter(a=>a.mode==='primary'||a.mode==='all').map(a=>a.id);
     const same=executor.value===config.executor;
-    const current=model.value || (same?config.model:'');
-    const level=model.value?effort.value:same?config.effort:'';
+    const current=model.value || missingModel || (same?config.model:'');
+    const level=model.value||missingModel?effort.value:same?config.effort:'';
     const ids=models.map(m=>m.id);
     const missing=!!current && !ids.includes(current);
+    missingModel=missing?current:'';
     const choices=missing||!current?['',...ids]:ids;
     options(model,choices,current,{'':missing?'已不可用，请重新选择':'请选择模型'});
     model.required=true;
@@ -412,35 +432,53 @@ function renderEditor(
     if(save.disabled)error.textContent='没有可用的模型或主 Agent，请刷新或切换执行器。';
     else if(missing)error.textContent='模型 '+current+' 不在当前目录的列表中。';
   };
-  async function load(force=false){
+  function showWarning(message?:string|null){
+    warning.hidden=!message;
+    warning.title=message||'';
+    warning.textContent=message?'未能核实最新列表，选项可能已过期。请稍后刷新模型。':'';
+  }
+  async function load(reason:'initial'|'menu'|'force'='initial'){
+    if(reason==='menu' && refresh.disabled)return;
     const seq=++version;
     const state=api.current();if(!state)return;
     error.textContent='';
     const exec=executor.value as Executor;
     const models=exec==='codex'?state.codexModels:state.opencodeModels;
-    if(!force&&models?.length&&(exec==='codex'||state.opencodeCapabilities?.agents?.length)){
+    showWarning(state.executors[exec].error);
+    if(reason==='initial'&&models?.length&&(exec==='codex'||state.opencodeCapabilities?.agents?.length)){
       setCatalog(models,state.opencodeCapabilities);
       return;
     }
     const active=()=>valid() && seq===version && form.isConnected;
     save.disabled=refresh.disabled=true;
     hint.textContent='正在读取模型…';
-    const result=await api.call<Partial<Record<Executor,{models:SupervisorSnapshot['codexModels'];capabilities?:SupervisorSnapshot['opencodeCapabilities']}>>>(
-      'list_models',{conversation_id:target.cid,cwd:target.cwd,executor:exec,refresh:force},()=>{
+    const result=await api.call<Partial<Record<Executor,{models:SupervisorSnapshot['codexModels'];capabilities?:SupervisorSnapshot['opencodeCapabilities'];status?:{error?:string|null}}>>>(
+      'list_models',{conversation_id:target.cid,cwd:target.cwd,executor:exec,refresh:reason==='force'},()=>{
         if(!active())throw Error('已退出编辑。');
       });
     if(!active())return;
     const data=result.data?.[exec];
-    if(data?.models)setCatalog(data.models,data.capabilities);
+    if(data?.models){
+      showWarning(data.status?.error);
+      setCatalog(data.models,data.capabilities);
+    }
     else {
       refresh.disabled=false;
       hint.textContent='';
       error.textContent=result.error||'无法读取当前模型，请刷新。';
     }
   }
+  for(const picker of [model,agent]){
+    picker.onpointerdown=e=>{if(e.button===0)void load('menu');};
+    picker.onkeydown=e=>{
+      if(!e.repeat && [' ','Enter','F4','ArrowDown','ArrowUp'].includes(e.key))void load('menu');
+    };
+    picker.onclick=e=>{if(!e.detail)void load('menu');};
+  }
   model.onchange=()=>{model.title=model.value;error.textContent='';setEffort('');};
   executor.onchange=()=>{
     model.replaceChildren();agent.replaceChildren();effort.replaceChildren();
+    missingModel=missingAgent='';catalog=[];agents=[];
     syncAccess();void load();
   };
   mode.onchange=syncAccess;
@@ -775,7 +813,7 @@ function groupPanel(api:PanelApi) {
         const info=(runningGroup
           ?[...counts(['starting','running','queued','pending']),'并发上限 '+(batch.maxConcurrent||batch.concurrencyLimit||'自动')]
           :['完成 '+completed+' 项',...counts(['failed','aborted','blocked']),...stats]).join(' · ');
-        meta.append(element('span','',info),element('span','',tokens(batch.totalTokens)));
+        meta.append(element('span','',info),tokens(batch.totalTokens));
       }
       node.append(meta);
       if(stale)node.append(element('div','policy-warning','代码已变化，原审查结果已过期。请核对最新一轮后重新审查。'));
@@ -864,7 +902,7 @@ function groupPanel(api:PanelApi) {
           const time=item.status==='queued'?undefined:executionTime(liveItem);
           if(item.tokens || time){
             const usage=element('span','batch-usage');
-            if(item.tokens)usage.append(element('span','',tokens(item.tokens)));
+            if(item.tokens)usage.append(tokens(item.tokens));
             if(time)usage.append(time);
             statusLine.append(usage);
           }

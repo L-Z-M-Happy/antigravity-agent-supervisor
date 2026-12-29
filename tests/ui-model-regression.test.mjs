@@ -131,3 +131,92 @@ panelTest('restoring a multiline draft through the unbound panel measures the vi
   check(height > 34 && $('#composer-input').getBoundingClientRect().height === height &&
     $('#composer-input').value === text, 'restored draft collapsed or lost text');
 });
+
+panelTest('opening a model or Agent menu checks only the visible CLI and coalesces in-flight reads',async({
+  $,state,show,flush,check,get,input,click,wait,intercept,
+})=>{
+  const model=id=>({id,displayName:id,efforts:['low']});
+  state.codexModels=[model('old')];
+  state.opencodeModels=[model('team/current')];
+  show();await flush();
+  let finish;
+  const reads=()=>get('poll_state').filter(a=>a.inspect_on_demand);
+  intercept((name,args,ok)=>{
+    if(name!=='poll_state'||!args.inspect_on_demand)return false;
+    finish=()=>{finish=undefined;ok(state);};
+    return true;
+  });
+  input('#composer-input','draft');
+  click('#btn-pick-model');
+  check($('[data-pick-model="old"]'),'did not show cached data first');
+  await wait(()=>finish,'catalog check');
+  click('#btn-pick-model');click('#btn-pick-model');
+  input('#pop-model-search','new');
+  const search=$('#pop-model-search');
+  state.codexModels=[model('new')];finish();
+  await wait(()=>$('[data-pick-model="new"]'),'live catalog');
+  await flush();
+  check(reads().length===1 && !reads()[0].refresh_capabilities && reads()[0].inspect_executor==='codex' &&
+    reads()[0].conversation_id==='A' && reads()[0].cwd===state.activeCwd,'unscoped or excessive inspection');
+  check($('#pop-model-search')===search&&search.value==='new'&&$('#composer-input').value==='draft','menu or draft lost');
+  click('#btn-exec-opencode');await flush();
+  click('#btn-pick-model');await wait(()=>finish,'OpenCode catalog');
+  check(reads()[1].inspect_executor==='opencode','wrong executor');
+  state.executors.opencode.error='offline <em>error</em>';
+  finish();await flush();
+  check($('#pop-model-list .policy-warning').innerText.includes('过期') &&
+    $('[data-pick-model="team/current"]')&&!$('#pop-model-list em'),'cached model shown as verified');
+  click('#btn-exec-extra');await wait(()=>finish,'OpenCode agents');
+  check($('#composer-popover .policy-warning'),'agent warning missing');
+  delete state.executors.opencode.error;
+  state.opencodeCapabilities.agents=[{id:'agent-a',mode:'primary'}];
+  finish();await wait(()=>$('[data-pick-agent="agent-a"]'),'new agent');
+  check(!$('#composer-popover .policy-warning'),'stale warning not cleared');
+  click('#btn-refresh');
+  await wait(()=>get('poll_state').some(a=>a.refresh_capabilities && !a.inspect_on_demand &&
+    a.inspect_executor==='opencode'),'manual force refresh');
+  check(!get('save_settings').length,'menu inspection wrote settings');
+});
+
+panelTest('batch editor rechecks warm model lists, retains draft and flags removed levels without saving',async({
+  $,state,show,flush,check,get,input,click,wait,intercept,
+})=>{
+  const config={executor:'codex',model:'cx',effort:'high',role:'review',mode:'read-only',permission:'read-only',workspace:'auto'};
+  const batch={batchId:'b',title:'Plan',revision:1,status:'awaiting',totalTokens:0,createdMs:6,tasks:[
+    {id:'a',title:'Inspect',dispatchId:'first',status:'awaiting',prompt:'Check',dependsOn:[],config},
+  ]};
+  state.codexModels=[{id:'cx',efforts:['high']}];state.batches=[batch];state.batch=batch;
+  show();await flush();delete state.batch;
+  click('.batch-text summary');click('[data-batch-action=edit]');await flush();
+  input('.batch-editor textarea','preserve me');
+  const model=$('.batch-editor [name=model]'),effort=$('.batch-editor [name=effort]');
+  let finish;
+  intercept((name,args,ok)=>{
+    if(name!=='list_models')return false;
+    finish=(models,error)=>{finish=undefined;ok({codex:{models,status:{error}}});};
+    return true;
+  });
+  model.dispatchEvent(new PointerEvent('pointerdown'));model.click();
+  await wait(()=>finish,'on demand read');
+  const calls=get('list_models');
+  check(calls.length===1 && !calls[0].refresh && calls[0].executor==='codex' &&
+    calls[0].conversation_id==='A' && calls[0].cwd===state.activeCwd,'wrong lookup');
+  finish([...state.codexModels,{id:'new',efforts:['low']}]);
+  await wait(()=>model.options.length===2,'new model');
+  check(model.value==='cx'&&effort.value==='high' && $('.batch-editor textarea').value==='preserve me','draft reset');
+  model.click();await wait(()=>finish,'retry cached read');
+  finish(state.codexModels,'offline');await flush();
+  check(!$('.batch-editor .policy-warning').hidden && model.value==='cx' && effort.value==='high','cached result not marked');
+  click('[data-batch-action=refresh]');await wait(()=>finish,'manual refresh');
+  check(get('list_models')[2].refresh,'manual refresh used cache');
+  finish([{id:'cx',efforts:['low']}]);await flush();
+  check(!effort.validity.valid && $('.batch-editor .policy-warning').hidden,'removed level silently replaced');
+  click('[data-batch-action=save]');await flush();
+  check(!get('batch_control').length,'invalid edit saved');
+  effort.value='low';effort.dispatchEvent(new Event('change'));
+  check(effort.validity.valid,'replacement level rejected');
+  model.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown'}));
+  await wait(()=>finish,'keyboard lookup');
+  click('[data-batch-action=discard]');finish([]);await flush();
+  check(!$('.batch-editor')&&!get('save_settings').length,'closed editor modified');
+});

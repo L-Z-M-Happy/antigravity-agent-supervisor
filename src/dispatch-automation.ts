@@ -150,10 +150,32 @@ export class AutomationService {
     }
   }
 
+  // Validate the exact selections seen on the cards. Do not resolve "max"
+  // again or silently switch to a new default while awaiting capacity.
+  private async verifySelections(cwd: string, configs: ResolvedAutomation[]): Promise<void> {
+    for (const executor of new Set(configs.map(c => c.executor))) {
+      const requested = configs.filter(c => c.executor === executor);
+      const catalog = await this.host[executor].inspect(cwd, false, { requested });
+      if (catalog.status.error || !catalog.status.available) throw new Error('无法核实模型列表，请刷新后再派单。');
+      for (const { model, effort, agent } of requested) {
+        const item = catalog.models.find(m => m.id === model);
+        if (!item || (effort && !item.efforts.includes(effort))) {
+          throw new Error('已选模型或思考档位已不可用，请刷新模型并重新核对分工。');
+        }
+        if (agent && (!('capabilities' in catalog) ||
+            !catalog.capabilities.agents.some(a => a.id === agent && (a.mode === 'primary' || a.mode === 'all')))) {
+          throw new Error('已选主 Agent 已不可用，请刷新模型并重新核对分工。');
+        }
+      }
+    }
+  }
+
   async checkLaunch(config: ResolvedAutomation, cwd: string, settings: ChatSettings): Promise<void> {
     const scope = {conversationId:settings.conversationId, cwd};
     this.check(config,scope);
     if (config.selectionIssue) throw new Error(config.selectionIssue);
+    await this.verifySelections(cwd, [config]);
+    this.check(config,scope);
     if (config.executor !== 'codex' || config.mode !== 'write' ||
         (settings.codexSandbox !== 'inherit' && settings.codexApproval !== 'inherit')) return;
     const current = await this.host.codex.readPermissionDefaults(cwd);
@@ -169,7 +191,16 @@ export class AutomationService {
       Awaited<ReturnType<typeof this.host.opencode.inspect>>>();
     // One lookup per participating executor, sequentially to limit peak memory.
     for (const {executor} of members) {
-      if (!catalogs.has(executor)) catalogs.set(executor,await this.host[executor].inspect(scope.cwd,false));
+      if (catalogs.has(executor)) continue;
+      const configured = executor === 'codex'
+        ? settings.codexPolicy === 'custom' && settings.codexModel
+        : settings.opencodePolicy === 'custom' && settings.opencodeModel;
+      const requested = members.filter(m => m.executor === executor).map(({options}) => ({
+        model: options.model ?? (configured || undefined), effort: options.effort,
+      }));
+      const catalog = await this.host[executor].inspect(scope.cwd, false, { requested });
+      if (catalog.status.error) throw new Error('无法核实模型列表，请刷新后再派单。');
+      catalogs.set(executor, catalog);
     }
     const configs=members.map(t=>{
       const catalog=catalogs.get(t.executor)!;
@@ -349,6 +380,10 @@ export class AutomationService {
     if(action==='retry' && group.tasks.some(t=>t.reviewStale))throw new Error('请先重新审查过期项。');
     const settings=this.host.store.getChatSettings(scope.conversationId);
     if (group.tasks.some(t=>t.config.selectionIssue)) throw new Error('请先调整不可用的模型或审查对象。');
+    if (action === 'approve') {
+      await this.verifySelections(scope.cwd, group.tasks.map(t => t.config));
+      this.check(group.tasks[0].config, scope);
+    }
     const writers=group.tasks.filter(t=>t.config.executor==='codex' && t.config.mode==='write' &&
       (action==='approve' || (action==='retry' && (t.status==='failed' || t.status==='blocked'))));
     if (writers.length && (settings.codexSandbox==='inherit' || settings.codexApproval==='inherit')) {
