@@ -3,6 +3,7 @@ import path from 'node:path';
 import { assertProjectIdentity, projectIdentity } from './project-identity.js';
 import { assertCodexWriteDefaults, defaultPolicy, normalizePolicy, resolveAutomation } from './automation.js';
 import { BatchManager, CapacityChanged, DependencyChanged, ReviewChanged } from './batches.js';
+import { SourcePending } from './review-guard.js';
 import { assertValidDispatchId } from './validation.js';
 import { findGitRoot, getHeadCommit } from './workspace.js';
 import type { SupervisorCoordinator } from './coordinator.js';
@@ -296,9 +297,28 @@ export class AutomationService {
 
   // Recheck upstream results and the code behind review ancestors. A background panel audit
   // is advisory and must never be the admission gate for downstream work.
-  verifyInputs(scope:BatchScope,batchId:string,id:string):Promise<void>|undefined {
-    const group=this.host.store.batchRows.get(batchId);
-    if(!group || group.conversationId!==scope.conversationId || group.cwd!==scope.cwd)
+  verifyInputs(scope:BatchScope,batchId:string,id:string,finishingInstance?:string):Promise<void>|undefined {
+    // Only the finishing consumer may use the previous completed dispatch
+    // while another turn is reserved. Re-read both bindings after async I/O.
+    const readInputs=()=>{
+      const current=this.host.store.batchRows.get(batchId);
+      if(!current || current.conversationId!==scope.conversationId || current.cwd!==scope.cwd)return;
+      if(finishingInstance){
+        if(!current.tasks.some(t=>t.id===id && t.instanceId===finishingInstance))return;
+        for(const item of current.tasks){
+          if(!item.deferred || !item.prior || item.status!=='pending' || !item.turnCount || item.turnCount<2)continue;
+          const prior=this.host.store.batchRows.state(item.prior.dispatchId);
+          if(!prior || prior.instanceId!==item.prior.instanceId || prior.status!=='completed' ||
+              prior.batchId!==batchId || prior.meta.batchMemberId!==item.id ||
+              prior.sourceCwd!==scope.cwd || prior.conversationId!==scope.conversationId ||
+              prior.workdir!==item.workdir || prior.meta.reviewStale || prior.meta.resultStale)continue;
+          Object.assign(item,item.prior,{status:'completed',turnCount:item.turnCount-1,deferred:false});
+        }
+      }
+      return current;
+    };
+    const group=readInputs();
+    if(!group)
       return Promise.reject(new DependencyChanged('原任务组已变化。'));
     const byId=new Map(group.tasks.map(t=>[t.id,t]));
     const ancestors=new Set<string>();
@@ -308,10 +328,10 @@ export class AutomationService {
       byId.get(key)?.dependsOn.forEach(visit);
     };
     const member=byId.get(id);
-    if(!member || member.resultStale)return Promise.reject(new DependencyChanged('本轮前置结果已变化，请重新核对。'));
+    if(!member || member.resultStale || member.reviewStale)return Promise.reject(new DependencyChanged('本轮前置结果已变化，请重新核对。'));
     for (const key of member.dependsOn) {
       const dep=byId.get(key);
-      const prior=dep?.deferred && member.reviewOf===key && member.instanceId ? dep.prior : undefined;
+      const prior=!finishingInstance && dep?.deferred && member.reviewOf===key && member.instanceId ? dep.prior : undefined;
       const binding=prior || dep;
       const row=binding?.instanceId && this.host.store.batchRows.state(binding.dispatchId);
       if(!dep || !row || row.instanceId!==binding?.instanceId || row.status!=='completed' ||
@@ -320,9 +340,19 @@ export class AutomationService {
       visit(key);
     }
     const reviews=group.tasks.filter(t=>ancestors.has(t.id) && t.reviewOf);
-    if(!reviews.length)return;
+    // Summaries and plans can consume a writer’s result without a review_of
+    // edge. Check the nearest writers just as we check a forwarded review.
+    // A re-review itself is allowed to read an updated target, and a completed
+    // review below already binds its writer to the exact reviewed version.
+    const writers=member.config.mode==='read-only' ? upstream(group.tasks,member).sources
+      .filter(w=>w.id!==member.reviewOf && !reviews.some(r=>r.reviewOf===w.id)) : [];
+    if(!reviews.length && !writers.length)return;
     return (async()=>{
       const checked=new Map<string,string>();
+      // The review target is verified separately (including on re-review).
+      // Its version covers earlier serialized writers in the same directory.
+      const reviewedDirs=new Set(reviews.map(r=>r.workdir));
+      if(member.reviewOf)reviewedDirs.add(byId.get(member.reviewOf)?.workdir);
       for(const review of reviews){
         const row=this.host.store.batchRows.state(review.dispatchId);
         const target=row?.meta.reviewTarget;
@@ -334,21 +364,66 @@ export class AutomationService {
         checked.set(row.workdir,version);
         const writer=byId.get(review.reviewOf!);
         let inherited=!writer?.codeFrom || !!row.meta.codeSource;
-        try { await this.host.reviews.checkChain(scope,row.meta.codeSource,checked); }
-        catch { inherited=false; }
+        try { await this.host.reviews.checkChain(scope,row.meta.codeSource,checked,!!finishingInstance); }
+        catch (error) {
+          if(error instanceof SourcePending)throw new CapacityChanged(error.message);
+          inherited=false;
+        }
         if(!inherited || !version || version!==target.version || row.workspaceKind==='discarded'){
           if(!this.batches.markReviewStale(scope,batchId,review.dispatchId,row.instanceId))
             throw new CapacityChanged('等待保存审查状态，稍后重新核验。');
           throw new DependencyChanged('前置代码已变化或无法核验，等待重新审查。');
         }
       }
+      // Serial in-place writers can legitimately change the same directory.
+      // Only the last completed output describes its current state.
+      // Expire only a measured mismatch on this instance. sync() will
+      // propagate that result and omit it from the group notification.
+      const expired=(dispatchId:string,instanceId:string):never=>{
+        if(!this.host.store.tryWrite(()=>this.host.store.batchRows.expireResult(dispatchId,instanceId)))
+          throw new CapacityChanged('等待保存开发结果状态，稍后重新核验。');
+        throw new DependencyChanged('前置代码已变化，暂停发送原结果。');
+      };
+      const outputs=new Map<string,{endedMs:number;version:string;dispatchId:string;instanceId:string}>();
+      for(const writer of writers){
+        const row=this.host.store.batchRows.state(writer.dispatchId);
+        if(!row || row.instanceId!==writer.instanceId || row.batchId!==batchId || row.meta.batchMemberId!==writer.id ||
+            row.sourceCwd!==scope.cwd || row.conversationId!==scope.conversationId ||
+            row.status!=='completed' || row.workspaceKind==='discarded' || row.mode!=='write' ||
+            writer.reviewStale || writer.resultStale || row.meta.reviewStale || row.meta.resultStale ||
+            (writer.codeFrom && !row.meta.codeSource))
+          throw new DependencyChanged('无法核验前置开发结果，暂停下游任务。');
+        try { await this.host.reviews.checkChain(scope,row.meta.codeSource,checked,!!finishingInstance); }
+        catch(error){
+          if(error instanceof SourcePending)throw new CapacityChanged(error.message);
+          if(error instanceof DependencyChanged)expired(writer.dispatchId,row.instanceId);
+          throw error;
+        }
+        if(reviewedDirs.has(row.workdir))continue;
+        const previous=outputs.get(row.workdir);
+        if(!previous || row.endedMs>previous.endedMs)
+          outputs.set(row.workdir,{endedMs:row.endedMs,version:row.meta.outputVersion||'',
+            dispatchId:writer.dispatchId,instanceId:row.instanceId});
+        else if(row.endedMs===previous.endedMs && row.meta.outputVersion!==previous.version)
+          throw new DependencyChanged('无法确定前置开发结果的版本顺序，请重新核对。');
+      }
+      for(const [dir,output] of outputs){
+        const version=checked.get(dir) ?? await this.host.reviews.fingerprint(dir).catch(()=>'');
+        if(!version || !output.version)throw new DependencyChanged('无法确认前置开发目录版本，暂停发送原结果。');
+        if(version!==output.version)expired(output.dispatchId,output.instanceId);
+      }
       // Re-read after asynchronous I/O. A simultaneous new review must
       // not validate an excerpt collected from a different instance.
-      const current=this.batches.get(scope,batchId);
-      for(const prev of reviews){
+      const current=readInputs();
+      const recipient=current?.tasks.find(t=>t.id===id);
+      if(!current || !recipient || recipient.instanceId!==member.instanceId || recipient.dispatchId!==member.dispatchId ||
+          recipient.resultStale || recipient.reviewStale)
+        throw new DependencyChanged('本轮前置结果已变化，请重新核对。');
+      for(const prev of [...reviews,...writers]){
         const now=current.tasks.find(t=>t.id===prev.id);
-        if(!now || now.instanceId!==prev.instanceId || now.status!=='completed' || now.reviewStale || now.resultStale)
-          throw new DependencyChanged('前置审查已更新，请核对后继续。');
+        if(!now || now.instanceId!==prev.instanceId || now.dispatchId!==prev.dispatchId ||
+            (now.turnCount||1)!==(prev.turnCount||1) || now.status!=='completed' || now.reviewStale || now.resultStale)
+          throw new DependencyChanged('前置结果已更新，请核对后继续。');
       }
     })();
   }

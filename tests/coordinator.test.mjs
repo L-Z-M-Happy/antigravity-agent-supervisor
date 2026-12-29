@@ -2765,3 +2765,247 @@ test('v141 ordinary audit checks a completed reviewer’s inherited sources',asy
   await f.c.reviews.audit(f.scope,[f.state()],(g,d,i)=>f.c.automation.batches.markReviewStale(f.scope,g,d,i),true);
   assert.ok(f.member('r').reviewStale);
 });
+
+for(const expiry of ['dismiss','ttl'])test('v142 '+expiry+' cannot revive stale shared checkout through history or forks',async t=>{
+  const f=await relayFixture(t,[developer('a'),observer('p',['a']),developer('b',['p'])]);
+  await f.complete('a','A');await f.complete('p');await f.complete('b','B');await f.settle();
+  const first=handoffId(f,'b');
+  f.c.codex.forkThread=async()=> 'fork';
+  const {newDispatchId:fork}=await f.c.forkSession(first,f.scope);
+  await f.follow('b','b2');await f.complete('b','stale');await f.settle();
+  const pre=relayPreview(f,'b');assert.ok(pre.fingerprint);
+  await f.follow('p','p2');await f.complete('p');await f.settle();
+  assert.ok(f.member('b').resultStale);
+  if(expiry==='dismiss')await f.act('dismiss');
+  else f.store.db.prepare('UPDATE task_batches SET updated_ms=? WHERE batch_id=?').run(Date.now()-86400000*8,'relay');
+  const db=new SupervisorStore(f.store.dataDir),c=new SupervisorCoordinator(db);
+  try{
+    c.setWorkspaceRoots([f.cwd]);assert.ok(!db.batchRows.get('relay'));
+    for(const d of [first,fork,'b2']){
+      assert.ok(!c.applyWorktreeChanges(d,'preview',f.scope).fingerprint);
+      assert.equal(c.applyWorktreeChanges(d,'apply',f.scope,pre.fingerprint).ok,false);
+    }
+    assert.equal(f.read('main.txt'),'base\n');
+  }finally{await c.shutdown();db.close();}
+});
+
+test('v142 valid completed handoff remains verifiable after removing the group',async t=>{
+  const f=await relayFixture(t,[developer('a'),developer('b',['a'])]);
+  await f.complete('a','A');await f.complete('b','B');await f.settle();
+  const d=handoffId(f,'b');await f.act('dismiss');
+  const pre=f.c.applyWorktreeChanges(d,'preview',f.scope);
+  assert.ok(pre.fingerprint,pre.message);
+  assert.ok(f.c.applyWorktreeChanges(d,'apply',f.scope,pre.fingerprint).ok);
+  assert.equal(f.read('main.txt'),'B');
+});
+
+test('v142 a legacy mixed checkout without source evidence cannot be trusted after dismissal',async t=>{
+  const f=await relayFixture(t,[developer('a',[],'in-place'),developer('b',['a'],'worktree')]);
+  await f.complete('a','V1');const b=await f.running('b');f.write('derived','V1',b);
+  await f.complete('b');await f.settle();
+  const d=handoffId(f,'b');f.store.updateDispatch(d,row=>{delete row.codeSource});
+  await f.act('dismiss');f.write('main.txt','V2');
+  assert.ok(!f.c.applyWorktreeChanges(d,'preview',f.scope).fingerprint);
+  await assert.rejects(f.c.forkSession(d,f.scope),/来源|前置|过期/);
+});
+
+for(const change of ['clean','overlap','outside','commit','staged'])test('v142 independent merges from one in-place source: '+change,async t=>{
+  const f=await relayFixture(t,[developer('a',[],'in-place'),developer('b',['a'],'worktree'),developer('c',['a'],'worktree')]);
+  await f.complete('a','draft');
+  for(const id of ['b','c']){
+    const wt=await f.running(id);f.write(change==='overlap'?'pkg/file.txt':id+'.txt',id,wt);await f.complete(id);
+  }
+  await f.settle();
+  const old=relayPreview(f,'c');assert.ok(old.fingerprint);
+  assert.ok(f.c.applyWorktreeChanges(handoffId(f,'b'),'apply',f.scope,relayPreview(f,'b').fingerprint).ok);
+  if(change==='outside')f.write('new','unrelated');
+  if(change==='commit')git(f.cwd,'commit','--allow-empty','-qm','other');
+  if(change==='staged')git(f.cwd,'add','main.txt');
+  assert.equal(f.c.applyWorktreeChanges(handoffId(f,'c'),'apply',f.scope,old.fingerprint).ok,false);
+  const db=new SupervisorStore(f.store.dataDir),c=new SupervisorCoordinator(db);
+  try{
+    c.setWorkspaceRoots([f.cwd]);
+    const d=handoffId(f,'c'),pre=c.applyWorktreeChanges(d,'preview',f.scope);
+    if(change==='clean'){
+      assert.ok(pre.fingerprint,pre.message);
+      assert.match(pre.warning||pre.message,/并行|其他分支/);
+      const result=c.applyWorktreeChanges(d,'apply',f.scope,pre.fingerprint);
+      assert.ok(result.ok,result.message);
+      assert.equal(f.read('b.txt'),'b');assert.equal(f.read('c.txt'),'c');
+      assert.equal(f.read('main.txt'),'draft');
+      assert.equal(git(f.cwd,'diff','--cached','--name-only'),'');
+    }else assert.ok(!pre.fingerprint,change);
+  }finally{await c.shutdown();db.close();}
+});
+
+test('v142 restoring the seed mode to HEAD cannot hide an obsolete discard preview',async t=>{
+  const f=await relayFixture(t,[developer('a',[],'worktree')]);
+  git(f.cwd,'config','core.filemode','false');
+  const mode=(dir,value)=>fs.chmodSync(path.join(dir,'main.txt'),value);
+  mode(f.cwd,0o755);const a=await f.running('a');mode(a,0o644);await f.complete('a');await f.settle();
+  const d=handoffId(f,'a');
+  assert.ok(f.c.applyWorktreeChanges(d,'apply',f.scope,relayPreview(f,'a').fingerprint).ok);
+  const pre=f.c.applyWorktreeChanges(d,'preview_discard',f.scope);assert.ok(pre.fingerprint,pre.warning);
+  mode(f.cwd,0o755);
+  assert.equal(f.c.applyWorktreeChanges(d,'discard',f.scope,pre.fingerprint).ok,false);
+  assert.ok(fs.existsSync(a));
+});
+
+test('v142 in-place handoff rejects silent line ending conversion',async t=>{
+  const f=await relayFixture(t,[developer('a',[],'in-place'),developer('b',['a'],'worktree')]);
+  const a=await f.running('a');git(a,'config','core.autocrlf','input');
+  await f.complete('a','V1\r\n');await f.wait(()=>f.turn('b')||f.state().status==='failed');
+  if(f.turn('b')){
+    const b=await f.complete('b');assert.equal(f.read('main.txt',b),'V1\r\n');
+  }else assert.match(f.member('b').error,/快照|基线|交接|字节/);
+  assert.equal(f.read('main.txt'),'V1\r\n');
+});
+
+for(const role of ['review','report','plan-change'])test('v142 rechecks approvals and steering for '+role,async t=>{
+  const plan=role==='plan-change';
+  const f=await relayFixture(t,plan
+    ? [developer('a'),observer('p',['a']),developer('b',['a','p'])]
+    : [developer('a'),developer('b',['a']),observer('r',['b'],'b'),observer('p',['r'])]);
+  const a=await f.complete('a','A');
+  if(plan)await f.complete('p');
+  const b=plan ? await f.running('b') : await f.complete('b','B');
+  if(role==='report')await f.complete('r');
+  const id=plan?'b':role==='report'?'p':'r';
+  await f.running(id);
+  const d=handoffId(f,id),h=f.c.activeCodex.get(d),scope={...f.scope,fromUi:true};
+  const calls=[];
+  h.steer=async()=>{calls.push('steer');return {ok:true}};
+  h.answerQuestion=async(_,answer)=>{calls.push(answer);return true};
+  const ask=questionId=>f.turn(id).cb.onQuestion({questionId,kind:'approval',title:'approve',prompt:'test',options:[]});
+  const steer=()=>f.c.steerDispatch({...scope,dispatchId:d,message:'follow'});
+  ask('before-change');
+  assert.ok((await f.c.replyQuestion('before-change','accept',scope)).ok);
+  assert.ok((await steer()).ok);
+  ask('after-change');
+  if(plan){
+    await f.follow('p','p2');await f.complete('p');assert.ok(f.member('b').resultStale);
+  }else f.write('main.txt','new',role==='review'?b:a);
+  await assert.rejects(f.c.replyQuestion('after-change','accept',scope),/前置|审查|上游/);
+  await assert.rejects(steer(),/前置|审查|上游/);
+  await f.c.replyQuestion('after-change','decline',scope);
+  assert.deepEqual(calls,['accept','steer','decline']);
+  f.done(d);await f.settle();
+  assert.ok(f.member(id).reviewStale || f.member(id).resultStale);
+});
+
+test('v142 an unreviewed report cannot consume or notify an inherited obsolete result',async t=>{
+  const f=await relayFixture(t,[developer('a'),developer('b',['a']),observer('hold'),observer('p',['b','hold'])],3);
+  const a=await f.complete('a','A');await f.complete('b','B');
+  f.write('main.txt','manual edit',a);await f.complete('hold');
+  await f.wait(()=>f.turn('p') || f.state().status==='failed');
+  assert.ok(!f.turn('p'));assert.ok(f.member('b').resultStale);
+  const [notice]=f.store.listPendingNotifications();
+  assert.doesNotMatch(notice.message,/b result/);
+  assert.match(notice.message,/hold result/);
+});
+
+test('v142 a shared directory report uses the latest in-place writer and recovers on renewed output',async t=>{
+  const f=await relayFixture(t,[developer('a',[],'in-place'),developer('b',[],'in-place'),observer('hold'),observer('p',['a','b','hold'])],2);
+  await f.complete('a','A');await f.complete('b','B');
+  f.write('main.txt','edited outside');await f.complete('hold');
+  await f.wait(()=>f.turn('p') || f.state().status==='failed');
+  assert.ok(!f.turn('p'));assert.ok(!f.member('a').resultStale);assert.ok(f.member('b').resultStale);
+  await f.follow('b','b2');await f.complete('b','new version');await f.settle();
+  await f.act('retry');await f.complete('p');await f.settle();
+  assert.equal(f.state().status,'completed');assert.ok(!f.member('p').resultStale);
+});
+
+test('v142 sampling a queued ancestor does not expire its downstream review after cancellation',async t=>{
+  const f=await relayFixture(t,[developer('a'),developer('b',['a']),observer('r',['b'],'b')],1);
+  for(const id of ['a','b','r'])await f.complete(id);
+  await f.settle();await f.submit('busy',{mode:'read-only'});
+  const pending=await f.follow('a','a2');assert.equal(pending.status,'pending');
+  const invalidate=(g,d,i)=>f.c.automation.batches.markReviewStale(f.scope,g,d,i);
+  await f.c.reviews.audit(f.scope,[f.state()],invalidate,true);
+  assert.equal((await f.c.reviews.verify(f.scope,f.state,invalidate)).reviewsVerified,false);
+  assert.ok(!f.member('r').reviewStale);
+  await f.c.cancelDispatch('a2','cancel',{...f.scope,onlyIfMemberQueued:true,expectedInstanceId:pending.instanceId});
+  f.done('busy');await f.settle();
+  assert.equal((await f.c.reviews.verify(f.scope,f.state,invalidate)).reviewsVerified,true);
+  assert.equal(f.member('a').turnCount,1);
+});
+
+test('v142 wait for siblings, then allow an independent merge after audit without certifying combined code',async t=>{
+  const f=await relayFixture(t,[developer('a',[],'in-place'),observer('r',['a'],'a'),
+    developer('b',['r'],'worktree'),developer('c',['r'],'worktree'),observer('s',['c'],'c')]);
+  await f.complete('a','A');await f.complete('r');
+  const b=await f.running('b');f.write('b.txt','B',b);await f.complete('b');
+  const c=await f.running('c');f.write('c.txt','C',c);
+  assert.ok(!relayPreview(f,'b').fingerprint);
+  await f.complete('c');await f.complete('s');await f.settle();
+  const invalidate=(g,d,i)=>f.c.automation.batches.markReviewStale(f.scope,g,d,i);
+  assert.equal((await f.c.reviews.verify(f.scope,f.state,invalidate)).reviewsVerified,true);
+  const apply=id=>f.c.applyWorktreeChanges(handoffId(f,id),'apply',f.scope,relayPreview(f,id).fingerprint);
+  assert.ok(apply('b').ok);
+  await f.c.reviews.audit(f.scope,[f.state()],invalidate,true);
+  const state=await f.c.reviews.verify(f.scope,f.state,invalidate);
+  assert.equal(state.reviewsVerified,false);
+  assert.equal(state.tasks.find(t=>t.id==='r').reviewVerification.status,'unverified');
+  assert.ok(!f.member('c').resultStale);assert.ok(apply('c').ok);
+  assert.equal(f.read('b.txt'),'B');assert.equal(f.read('c.txt'),'C');
+});
+
+test('v142 pre-upgrade mixed worktrees require evidence of byte-exact handoff',async t=>{
+  const f=await relayFixture(t,[developer('a',[],'in-place'),developer('b',['a'],'worktree'),observer('r',['b'],'b')]);
+  await f.complete('a','one');await f.complete('b','two');await f.complete('r');await f.settle();
+  const d=handoffId(f,'b');
+  assert.ok(f.store.getDispatch(d).codeSource.rawVerified);
+  f.store.updateDispatch(d,row=>{delete row.codeSource.rawVerified});
+  assert.equal((await f.c.reviews.verify(f.scope,f.state,()=>{})).reviewsVerified,false);
+  assert.ok(!relayPreview(f,'b').fingerprint);
+  await f.act('dismiss');assert.ok(!f.c.applyWorktreeChanges(d,'preview',f.scope).fingerprint);
+});
+
+for(const [consumer,queued] of [['b','a'],['r','a'],['p','a'],['p','b'],['p','r']]){
+  test('v142 finish '+consumer+' while '+queued+' is queued and then withdrawn',async t=>{
+    const review=consumer==='r' || queued==='r';
+    const f=await relayFixture(t,[developer('a'),developer('b',['a']),
+      ...(review?[observer('r',['b'],'b')]:[]),
+      ...(consumer==='p'?[observer('p',[review?'r':'b'])]:[])],1);
+    await f.complete('a','one');
+    if(consumer!=='b')await f.complete('b','two');
+    if(queued==='r')await f.complete('r');
+    await f.running(consumer);
+    const pending=await f.follow(queued,'queued-turn');assert.equal(pending.status,'pending');
+    f.done(handoffId(f,consumer));
+    await f.c.cancelDispatch('queued-turn','cancel',{...f.scope,onlyIfMemberQueued:true,expectedInstanceId:pending.instanceId});
+    await f.settle();
+    assert.equal(f.member(queued).turnCount,1);assert.ok(!f.turns.has('queued-turn'));
+    assert.ok(f.state().tasks.every(t=>t.status==='completed' && !t.resultStale && !t.reviewStale));
+    if(review)assert.equal((await f.c.reviews.verify(f.scope,f.state,()=>{})).reviewsVerified,true);
+    assert.ok(relayPreview(f,'b').fingerprint);
+  });
+}
+
+for(const change of ['edit','activation'])test('v142 queued ancestor never masks a real '+change+' at finish',async t=>{
+  const f=await relayFixture(t,[developer('a'),developer('b',['a']),observer('p',['b'])],1);
+  const a=await f.complete('a','one');await f.complete('b','two');await f.running('p');
+  const pending=await f.follow('a','a2');assert.equal(pending.status,'pending');
+  if(change==='edit')f.write('main.txt','external change',a);
+  f.done(handoffId(f,'p'));
+  if(change==='edit')await f.c.cancelDispatch('a2','cancel',{...f.scope,onlyIfMemberQueued:true,expectedInstanceId:pending.instanceId});
+  else await f.complete('a','updated');
+  await f.settle();assert.ok(f.member('p').resultStale);
+  assert.ok(!relayPreview(f,'b').fingerprint);
+});
+
+for(const order of ['cd','dc'])test('v142 independent multi-hop siblings merge in either order '+order,async t=>{
+  const f=await relayFixture(t,[developer('a',[],'in-place'),developer('b',['a'],'worktree'),
+    developer('c',['b'],'worktree'),developer('d',['a'],'worktree')]);
+  await f.complete('a','draft');
+  for(const id of 'bcd'){
+    const dir=await f.running(id);f.write(id+'.txt',id,dir);await f.complete(id);
+  }
+  await f.settle();
+  for(const id of order){
+    const pre=relayPreview(f,id);assert.ok(pre.fingerprint,pre.message);
+    assert.ok(f.c.applyWorktreeChanges(handoffId(f,id),'apply',f.scope,pre.fingerprint).ok);
+  }
+  for(const id of 'bcd')assert.equal(f.read(id+'.txt'),id);
+  assert.equal(f.read('main.txt'),'draft');
+});

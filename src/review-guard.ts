@@ -16,6 +16,10 @@ export interface ReviewInput {
 }
 
 type Invalidate = (group:string,id:string,instance:string)=>void;
+// A queued turn has reserved the member slot but has not superseded its
+// previous output. Block new consumers until it starts or is withdrawn.
+export class SourcePending extends DependencyChanged {}
+class SourceMerged extends DependencyChanged {}
 interface ReviewVerification {
   status:'matched'|'stale'|'unverified';
   checkedAtMs?:number;
@@ -65,24 +69,34 @@ export class ReviewGuard {
 
   // Follow immutable creator references, including through failed retries and
   // forks. Only accept records from the original scope and incarnation.
-  sources(scope:BatchScope, source?:CodeSource) {
+  sources(scope:BatchScope, source?:CodeSource, finishing=false) {
     const chain: Array<{dir:string; base:string; ref:CodeSource}>=[];
     const group=source && this.store.batchRows.get(source.batchId);
     const changed=()=>new DependencyChanged('前置代码已变化，原工作树未同步。请保留改动并重新派单。');
     while (source) {
       if(chain.length>=16 || !source.tree || !source.version)throw changed();
       const ref=source;
+      if(ref.inPlace && !ref.rawVerified)throw new DependencyChanged('旧版原地交接缺少逐字节核验记录，请保留工作树并重新派单。');
       const row=this.store.batchRows.state(ref.dispatchId);
       if(!row || row.instanceId!==ref.instanceId || row.batchId!==ref.batchId || row.meta.batchMemberId!==ref.memberId ||
           row.conversationId!==scope.conversationId || row.sourceCwd!==scope.cwd ||
           (ref.inPlace ? row.workspaceKind!=='in-place' || row.workdir!==scope.cwd : row.workspaceKind!=='worktree') ||
           row.mode!=='write' || row.status!=='completed' || row.meta.resultStale || row.meta.reviewStale)throw changed();
       if(group){
-        const item=group.tasks.find(t=>t.id===ref.memberId);
+        let item=group.tasks.find(t=>t.id===ref.memberId);
+        if(item?.deferred && item.status==='pending' &&
+            item.prior?.instanceId===ref.instanceId && item.prior.dispatchId===ref.dispatchId) {
+          if(!finishing)throw new SourcePending('上游追问仍在排队，请等待启动或撤销后再核对。');
+          // A running consumer finishes against the generation it actually
+          // read. Activation removes prior and invalidates all dependents.
+          if(item.turnCount!==ref.turn+1 || item.workdir!==row.workdir)throw changed();
+          item={...item,...item.prior,status:row.status,turnCount:ref.turn};
+        }
         if(group.batchId!==ref.batchId || group.conversationId!==scope.conversationId || group.cwd!==scope.cwd ||
            !item || item.dispatchId!==ref.dispatchId || item.instanceId!==ref.instanceId || (item.turnCount||1)!==ref.turn ||
            item.status!=='completed' || item.resultStale || item.reviewStale || (item.codeFrom && !row.meta.codeSource))throw changed();
-      } else if(this.store.findLatestInLineage(ref.dispatchId)?.instanceId!==ref.instanceId)throw changed();
+      } else if(!this.store.batchRows.archivedWriter(ref.dispatchId,ref.instanceId,ref.turn) ||
+          this.store.findLatestInLineage(ref.dispatchId)?.instanceId!==ref.instanceId)throw changed();
       assertWorktreeIdentity(row);
       chain.push({dir:row.workdir,base:row.baseCommit,ref});
       source=row.meta.codeSource;
@@ -90,19 +104,20 @@ export class ReviewGuard {
     return chain;
   }
 
-  async checkSources(rec:DispatchRecord):Promise<void> {
-    await this.checkChain({conversationId:rec.conversationId,cwd:rec.sourceCwd},rec.codeSource);
+  async checkSources(rec:DispatchRecord, finishing=false):Promise<void> {
+    await this.checkChain({conversationId:rec.conversationId,cwd:rec.sourceCwd},rec.codeSource,undefined,finishing);
   }
 
-  async checkChain(scope:BatchScope,source?:CodeSource,checked=new Map<string,string>()):Promise<void> {
+  async checkChain(scope:BatchScope,source?:CodeSource,checked=new Map<string,string>(),finishing=false):Promise<void> {
     if(!source)return;
-    for(const {dir,ref} of this.sources(scope,source)){
+    for(const {dir,ref} of this.sources(scope,source,finishing)){
       const version=checked.get(dir) ?? await this.fingerprint(dir);
       checked.set(dir,version);
+      if(ref.inPlace && this.merged(ref,version))throw new SourceMerged('原地上游已合回分支，请重新核对组合结果。');
       if(version!==ref.version)
         throw new DependencyChanged('上游工作树已变更，请保留改动并重新派单。');
     }
-    this.sources(scope,source);
+    this.sources(scope,source,finishing);
   }
 
   async prepare(scope:BatchScope,batchId:string,writer:{dispatchId:string;instanceId:string;id:string},
@@ -160,7 +175,14 @@ export class ReviewGuard {
     catch { return; }
     const key=JSON.stringify([review.dispatchId,review.instanceId,writer.dispatchId,writer.instanceId,
       target.turn,target.version,row.workdir,chain]);
-    return {key,dir:row.workdir,version:target.version,chain};
+    return {key,dir:row.workdir,version:target.version,chain,target};
+  }
+
+  // A verified sibling patch changes main without changing the snapshots
+  // already copied to other branches. Never certify the combined output on
+  // the strength of the old review, or invalidate a separate merge by polling.
+  private merged(target:ReviewTarget,version?:string){
+    return !!version && this.store.batchRows.siblingMerge(target.dispatchId,target.instanceId,target.version)?.current===version;
   }
 
   // Explicit acceptance checks bypass the panel's sampling/cooldown. All
@@ -200,11 +222,15 @@ export class ReviewGuard {
       for(const parent of target.chain){
         const checked=scans.get(parent.dir);
         if(!checked)return {status:'unverified',reason:'无法核实上游代码版本。'};
+        if(parent.ref.inPlace && this.merged(parent.ref,checked.version))
+          return {status:'unverified',reason:'主目录已合回分支，请核对组合结果并重新测试。'};
         if(checked.version!==parent.ref.version)return {status:'stale',reason:'继承的上游代码已变化。'};
       }
       const scan=scans.get(target.dir);
       if(!scan)return {status:'unverified',reason:busy?'已有核验正在进行。':
         budget.aborted?'本次核验超时。':'无法完整核验审查目录。'};
+      if(target.dir===scope.cwd && this.merged(target.target,scan.version))
+        return {status:'unverified',reason:'主目录已合回分支，请核对组合结果并重新测试。'};
       return {status:scan.version===target.version?'matched':'stale',checkedAtMs:scan.checkedAtMs};
     };
     // Persist confirmed changes, then re-read: invalidation can also expire
@@ -262,14 +288,22 @@ export class ReviewGuard {
         if(this.lastCheck.size>256)this.lastCheck.delete(this.lastCheck.keys().next().value!);
         const version=await this.fingerprint(dir).catch(()=>'');
         if(this.shutdown.signal.aborted || this.store.isClosed)return;
+        if(!version)continue;
         checked.set(dir,version);
         for(const t of entries){
           const row=this.store.batchRows.state(t.id);
           if(row?.instanceId!==t.instance)continue;
+          if(dir===scope.cwd && row.meta.reviewTarget && this.merged(row.meta.reviewTarget,version))continue;
           let matches=t.version===version;
           if(matches && row.meta.codeSource){
             try { await this.checkChain(scope,row.meta.codeSource,checked); }
-            catch { matches=false; }
+            catch (error) {
+              // A cancelled reservation restores the same member and files.
+              // A transient scan failure is also not evidence of a new version.
+              if(error instanceof SourcePending || !(error instanceof DependencyChanged))continue;
+              if(error instanceof SourceMerged)continue;
+              matches=false;
+            }
           }
           if(this.shutdown.signal.aborted || this.store.isClosed)return;
           if(!matches)invalidate(t.group,t.id,t.instance);

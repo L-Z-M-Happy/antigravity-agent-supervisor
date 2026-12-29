@@ -312,14 +312,19 @@ export function startGitReview(dir: string, baseline?: 'HEAD' | { commit: string
         // Reverse-apply may only warn on a mode mismatch. Obtain the
         // expected modes from Git trees, never from human-readable patches.
         const appliedModes=new Map<string,string>();
-        if(seedParent || previous?.length){
-          const raw=git(dir,[...flags,'--raw','-z',seedParent || before,from,'--','.'],env).split('\0');
+        const collectModes=(start:string,end:string)=>{
+          const raw=git(dir,[...flags,'--raw','-z',start,end,'--','.'],env).split('\0');
           for(let i=0;i<raw.length-1;i+=2){
             const mode=raw[i].split(' ')[1];
             if(!raw[i+1] || !/^\d{6}$/.test(mode))throw new Error('无法核对已合回文件的权限。');
             if(mode==='100644' || mode==='100755')appliedModes.set(raw[i+1],mode);
+            else appliedModes.delete(raw[i+1]);
           }
-        }
+        };
+        // Preserve paths whose two changes cancel in a direct HEAD-to-final
+        // diff. The applied patch supersedes the draft, including deletions.
+        if(seedParent)collectModes(seedParent,before);
+        if(previous?.length)collectModes(before,from);
         return { files, data, blobs, appliedModes, cumulative: previous?.length ? patchFrom(before) : data, seedAndApplied, preview, nested, tree: after };
       },
       close,

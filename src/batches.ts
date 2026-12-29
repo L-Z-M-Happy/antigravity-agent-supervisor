@@ -89,6 +89,15 @@ export class BatchStore {
       );
       CREATE INDEX IF NOT EXISTS idx_members_batch ON batch_members(batch_id);
       CREATE INDEX IF NOT EXISTS idx_members_instance ON batch_members(instance_id);
+      CREATE TABLE IF NOT EXISTS sibling_merges (
+        dispatch_id TEXT PRIMARY KEY REFERENCES dispatches(dispatch_id) ON DELETE CASCADE,
+        instance_id TEXT NOT NULL, source_version TEXT NOT NULL, current_version TEXT NOT NULL,
+        paths_json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS archived_batch_writers (
+        dispatch_id TEXT PRIMARY KEY REFERENCES dispatches(dispatch_id) ON DELETE CASCADE,
+        instance_id TEXT NOT NULL, turn INTEGER NOT NULL
+      );
     `);
     this.clearOldHistory();
   }
@@ -136,12 +145,46 @@ export class BatchStore {
   }
 
   private clearOldHistory() {
-    this.db.prepare(`DELETE FROM task_batches WHERE active=0 AND (updated_ms < ? OR batch_id IN
+    const expired=this.db.prepare(`SELECT batch_id FROM task_batches WHERE active=0 AND (updated_ms < ? OR batch_id IN
       (SELECT batch_id FROM task_batches WHERE active=0 ORDER BY updated_ms DESC,rowid DESC LIMIT -1 OFFSET 64))`)
-      .run(Date.now()-HISTORY_TTL);
+      .all(Date.now()-HISTORY_TTL);
+    for(const row of expired)this.remove(String(row.batch_id));
   }
 
+  siblingMerge(id:string,instance:string,version:string){
+    const row=this.db.prepare(`SELECT current_version,paths_json FROM sibling_merges
+      WHERE dispatch_id=? AND instance_id=? AND source_version=?`).get(id,instance,version);
+    return row && {current:String(row.current_version),paths:JSON.parse(String(row.paths_json)) as string[]};
+  }
+
+  recordSiblingMerge(id:string,instance:string,version:string,current:string,paths:string[]){
+    this.db.prepare('INSERT OR REPLACE INTO sibling_merges VALUES (?,?,?,?,?)')
+      .run(id,instance,version,current,JSON.stringify(paths));
+  }
+
+  archivedWriter(id:string,instance:string,turn?:number):boolean {
+    const row=this.db.prepare('SELECT turn FROM archived_batch_writers WHERE dispatch_id=? AND instance_id=?').get(id,instance);
+    return !!row && (turn===undefined || row.turn===turn);
+  }
+
+  // Retain only the last eligible incarnation, never the prompts or results.
+  // Removal and expiry run in the same transaction as this positive record.
   remove(id:string):void {
+    const group=this.get(id);
+    if(group && terminal(group.status) && !group.removed){
+      for(const task of group.tasks){
+        if(task.config.mode!=='write' || !task.instanceId || task.status!=='completed' ||
+           task.resultStale || task.reviewStale || task.deferred)continue;
+        const row=this.state(task.dispatchId);
+        if(!row || row.instanceId!==task.instanceId || row.status!=='completed' ||
+           row.batchId!==id || row.meta.batchMemberId!==task.id || row.mode!=='write' ||
+           row.sourceCwd!==group.cwd || row.conversationId!==group.conversationId ||
+           row.meta.resultStale || row.meta.reviewStale || row.workspaceKind==='discarded' ||
+           (task.codeFrom && row.meta.codeSource?.memberId!==task.codeFrom))continue;
+        this.db.prepare('INSERT OR REPLACE INTO archived_batch_writers VALUES (?,?,?)')
+          .run(task.dispatchId,task.instanceId,task.turnCount||1);
+      }
+    }
     this.db.prepare('DELETE FROM task_batches WHERE batch_id=?').run(id);
   }
 
@@ -157,7 +200,7 @@ export class BatchStore {
   }
 
   state(id:string) {
-    const row = this.db.prepare(`SELECT conversation_id,source_cwd,instance_id,parent_dispatch_id,status,
+    const row = this.db.prepare(`SELECT conversation_id,source_cwd,instance_id,parent_dispatch_id,ended_ms,status,
       substr(error,1,360) error,tokens_json,turn_meta,workspace_kind,workdir,batch_id,mode,base_commit,worktree_identity FROM dispatches WHERE dispatch_id=?`).get(id);
     if (!row) return;
     const meta:TurnMetadata=JSON.parse(String(row.turn_meta || '{}'));
@@ -165,7 +208,7 @@ export class BatchStore {
     try { tokens = Number(JSON.parse(String(row.tokens_json))?.total) || 0; } catch { /* pre-upgrade data */ }
     return {
       conversationId:String(row.conversation_id), sourceCwd:String(row.source_cwd),
-      instanceId:String(row.instance_id), parentDispatchId:String(row.parent_dispatch_id||''), status:row.status as TaskStatus, tokens,
+      instanceId:String(row.instance_id), parentDispatchId:String(row.parent_dispatch_id||''), endedMs:Number(row.ended_ms||0), status:row.status as TaskStatus, tokens,
       batchId:String(row.batch_id),mode:String(row.mode),baseCommit:String(row.base_commit),
       worktreeIdentity:String(row.worktree_identity),error:String(row.error || ''),meta,workdir:String(row.workdir),workspaceKind:row.workspace_kind as WorkspaceKind,
     };
@@ -545,6 +588,11 @@ export class BatchManager {
     const g=this.rows.get(parent.batchId);
     if(!g || !scopeMatches(g,{conversationId:parent.conversationId,cwd:parent.sourceCwd})) {
       if(parent.reviewTarget) throw new Error('审查所属任务组已移除，请新建审查。');
+      if(parent.workspaceKind==='worktree' && parent.mode==='write'){
+        if(!this.rows.archivedWriter(parent.dispatchId,parent.instanceId))
+          throw new Error('原任务组已移除，无法核实前置来源，请保留改动并重新派单。');
+        child.checkoutOwner={dispatchId:parent.dispatchId,instanceId:parent.instanceId};
+      }
       return; // An archived group must never be revived by a normal conversation.
     }
     const t=g.tasks.find(t=>t.dispatchId===parent.dispatchId && t.instanceId===parent.instanceId);

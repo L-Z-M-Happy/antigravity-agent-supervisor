@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { parallelMerge } from './parallel-merge.js';
 import { gitReviewFingerprintSync } from './review-evidence.js';
 import { ReviewGuard, type ReviewInput } from './review-guard.js';
 import { CapacityChanged, MemberCancelled, ReviewChanged, DependencyChanged } from './batches.js';
@@ -1127,7 +1128,7 @@ export class SupervisorCoordinator {
       });
       if(seed && plan.inheritedTree){
         record.codeSource={...seed.target,batchId:input.batchId!,tree:plan.inheritedTree,
-          inPlace:seed.workspaceKind==='in-place' || undefined};
+          inPlace:seed.workspaceKind==='in-place' || undefined,rawVerified:true};
       }
       record.sourceCwd = plan.sourceCwd;
       record.workdir = plan.workdir;
@@ -1494,7 +1495,10 @@ export class SupervisorCoordinator {
       const openCode = this.activeOpenCode.get(did);
       if (!codex && !openCode) throw new Error('当前执行器尚未就绪，请稍后重试。');
       assertWorktreeIdentity(rec);
-      if(rec.codeSource)await this.checkActiveSources(rec);
+      if(rec.batchId || rec.reviewTarget || rec.codeSource) {
+        await this.checkActiveSources(rec);
+        checkSettings(this.store.getChatSettings(rec.conversationId), opts.settingsRevision);
+      }
       this.checkDispatchTarget(rec);
       const batch = saveAttachments(this.store.dataDir, rec, uploads, false);
       const message = opts.message.trim() || !uploads.length ? opts.message : '请查看本条消息中的附件。';
@@ -1661,9 +1665,10 @@ export class SupervisorCoordinator {
     if (!active) throw new Error('请在发起任务的窗口中处理此审批或提问。');
     if (dispatchRec && answers !== 'decline' && answers !== 'reject' && answers !== 'cancel') {
       assertWorktreeIdentity(dispatchRec);
-      if(dispatchRec.codeSource)await this.checkActiveSources(dispatchRec);
+      if(dispatchRec.batchId || dispatchRec.reviewTarget || dispatchRec.codeSource)
+        await this.checkActiveSources(dispatchRec);
       this.checkDispatchTarget(dispatchRec);
-      if(dispatchRec.codeSource && (this.answering.has(questionId) || !this.store.isQuestionOpen(questionId) || this.questionWrites.get(questionId)?.resolving))
+      if(this.answering.has(questionId) || !this.store.isQuestionOpen(questionId) || this.questionWrites.get(questionId)?.resolving)
         throw new Error('审批状态已变化，请刷新。');
     }
     this.answering.add(questionId);
@@ -1878,10 +1883,13 @@ export class SupervisorCoordinator {
           (rec.checkoutOwner && row.instanceId!==rec.checkoutOwner.instanceId) ||
           row.meta.resultStale || row.meta.reviewStale)throw stale();
       if(row.batchId){
-        const member=this.store.batchRows.get(row.batchId)?.tasks.find(t=>t.id===row.meta.batchMemberId);
-        if(member?.resultStale || (member?.codeFrom && !rec.codeSource) ||
-           (row.meta.codeSource && !rec.codeSource) ||
-           (id!==rec.dispatchId && member && member.instanceId!==row.instanceId))throw stale();
+        const group=this.store.batchRows.get(row.batchId);
+        const member=group?.tasks.find(t=>t.id===row.meta.batchMemberId);
+        if(group ? !member || group.cwd!==rec.sourceCwd || group.conversationId!==rec.conversationId ||
+            member.resultStale || member.reviewStale || member.dispatchId!==id || member.instanceId!==row.instanceId ||
+            (member.codeFrom && member.codeFrom!==rec.codeSource?.memberId)
+          : !this.store.batchRows.archivedWriter(id,row.instanceId))throw stale();
+        if(row.meta.codeSource && !rec.codeSource)throw stale();
         return {dispatchId:id,instanceId:row.instanceId};
       }
       id=row.parentDispatchId;
@@ -2212,13 +2220,21 @@ export class SupervisorCoordinator {
     this.store.assertSessionsFree(shared);
     // A still-open dialog cannot authorize a merge after the producer
     // advances, even when neither the receiving files nor this tree changed.
+    let parallel:ReturnType<typeof parallelMerge>|undefined;
     if (action==='preview' || action==='apply') {
       try {
         this.checkoutOwner(rec);
         const deadline=Date.now()+8000;
         for(const {dir,base,ref} of this.reviews.sources({conversationId:rec.conversationId,cwd:rec.sourceCwd},rec.codeSource)){
+          if(ref.inPlace){
+            const group=this.store.batchRows.get(ref.batchId);
+            if(group && !['completed','failed','aborted'].includes(group.status))
+              throw new Error('请等同组任务全部结束后再逐项合回，以免改变运行中的原地来源。');
+            parallel=parallelMerge(this.store.batchRows,dir,ref,deadline);
+            continue;
+          }
           if(gitReviewFingerprintSync(dir,deadline)!==ref.version)throw new Error('上游目录版本已变化。');
-          if(!ref.inPlace)verifyInheritedTree(dir,base,ref.tree);
+          verifyInheritedTree(dir,base,ref.tree);
         }
       } catch(error) {
         return {ok:false,appliedFiles:[],message:'无法确认上游代码，已阻止合回。'+String(error).slice(0,240)};
@@ -2231,11 +2247,18 @@ export class SupervisorCoordinator {
       baseCommit: rec.baseCommit,
       action,
       fingerprint,
+      beforeApply:parallel?.check,
       sign: digest => crypto.createHmac('sha256', this.previewKey).update(JSON.stringify([
-        did, rec.conversationId, scope?.cwd, rec.workdir, rec.sourceCwd, rec.codeSource, digest,
+        did, rec.conversationId, scope?.cwd, rec.workdir, rec.sourceCwd, rec.codeSource, parallel?.version, digest,
         shared.map(t => [t.dispatchId, t.status, t.createdMs, t.executor, t.nativeSessionId, t.title]),
       ])).digest('hex'),
     });
+    if(action==='apply' && result.ok && result.appliedFiles.length && parallel){
+      // A post-apply check can only withhold permission for later merges.
+      // Never ask the user to replay a patch that has already been written.
+      try { parallel.record(); }
+      catch { result.message+=' 无法核实合回后的完整版本，其他分支请先保留并人工核对。'; }
+    }
     if ((action === 'preview_discard' || action === 'preview') && result.ok) {
       const sessions = new Map<string,string>();
       for (const t of shared) {
@@ -3078,9 +3101,19 @@ export class SupervisorCoordinator {
   }
 
   private async checkActiveSources(rec:DispatchRecord):Promise<void> {
-    await this.reviews.checkSources(rec);
+    const scope={conversationId:rec.conversationId,cwd:rec.sourceCwd};
+    if(rec.batchId && rec.batchMemberId)await this.automation.verifyInputs(scope,rec.batchId,rec.batchMemberId);
+    if(rec.codeSource)await this.reviews.checkSources(rec);
+    if(rec.reviewTarget && await this.reviews.fingerprint(rec.workdir)!==rec.reviewTarget.version)
+      throw new DependencyChanged('审查目标已变化，不能批准或追加消息。请先核对代码。');
     if(this.closing || this.liveTasks.get(rec.dispatchId)?.instanceId!==rec.instanceId || this.finishing.has(rec.dispatchId) ||
        this.stoppingDispatches.has(rec.dispatchId))throw new Error('任务正在停止或结束，已暂停发送。');
+    // During the disk scan another window may have replaced a text input.
+    if(rec.batchId){
+      const member=this.store.batchRows.get(rec.batchId)?.tasks.find(t=>t.instanceId===rec.instanceId && t.dispatchId===rec.dispatchId);
+      if(!member || member.resultStale || member.reviewStale)
+        throw new DependencyChanged('前置任务已变化，请先核对最新结果。');
+    }
     assertWorktreeIdentity(rec);
   }
 
@@ -3264,12 +3297,13 @@ export class SupervisorCoordinator {
     const snapshot = this.closing ? undefined : this.gitReviews.get(did)?.read();
     const capture=!this.closing && ((live.reviewTarget && status!=='aborted') ||
       (status==='completed' && live.batchId && live.batchMemberId && live.mode==='write' &&
-       (live.workspaceKind==='worktree' || this.store.batchRows.get(live.batchId)?.tasks.some(t=>t.reviewOf===live.batchMemberId || (t.config.mode==='write' && t.config.workspace==='worktree')))));
+       (live.workspaceKind==='worktree' || this.store.batchRows.get(live.batchId)?.tasks.some(t=>
+         t.dependsOn.includes(live.batchMemberId!) || (t.config.mode==='write' && t.config.workspace==='worktree')))));
     const inputs=!this.closing && status==='completed' && live.mode==='read-only' && live.batchId && live.batchMemberId
-      ? this.automation.verifyInputs({conversationId:live.conversationId,cwd:live.sourceCwd},live.batchId,live.batchMemberId)
+      ? this.automation.verifyInputs({conversationId:live.conversationId,cwd:live.sourceCwd},live.batchId,live.batchMemberId,live.instanceId)
       : undefined;
     const verify=!this.closing && status==='completed' && live.codeSource
-      ? Promise.all([inputs,this.reviews.checkSources(live)]) : inputs;
+      ? Promise.all([inputs,this.reviews.checkSources(live,true)]) : inputs;
     let checking=Boolean(capture || verify);
     let delay = 150;
     const persist = () => {

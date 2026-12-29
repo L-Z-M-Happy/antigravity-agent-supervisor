@@ -406,3 +406,92 @@ test('preview and confirmation re-read same-size changes even when Git stat data
   assert.ok(result.ok,result.message);
   assert.equal(f.read('a.txt'),'another\n');
 });
+
+function sharedCheckout(f, requestedCwd=f.main) {
+  return planWorkspace({
+    dataDir:f.dataDir, conversationId:'A', dispatchId:'shared', requestedCwd,
+    mode:'write', workspaceMode:'worktree', activeWriteDirs:[], sharedInput:true,
+  });
+}
+
+test('in-place handoff checks physical bytes before and after Git conversion and cleans up rejected copies',()=>{
+  const f=fixture();
+  const before=git(f.main,'worktree','list','--porcelain');
+  git(f.main,'config','core.autocrlf','input');
+  f.write('a.txt','source\r\n',f.main);
+  assert.throws(()=>sharedCheckout(f),/原地代码快照/);
+  assert.equal(f.read('a.txt'),'source\r\n');
+  assert.equal(git(f.main,'worktree','list','--porcelain'),before);
+
+  // This time the source matches the stored blob, but checkout converts it.
+  f.write('a.txt','initial\n',f.main);
+  git(f.main,'config','core.autocrlf','true');
+  assert.throws(()=>sharedCheckout(f),/原地代码快照/);
+  assert.equal(f.read('a.txt'),'initial\n');
+  assert.equal(git(f.main,'worktree','list','--porcelain'),before);
+});
+
+test('in-place handoff verifies only the authorized subtree, including modes and non-ignored new paths',()=>{
+  const f=fixture();
+  git(f.main,'config','core.autocrlf','input');
+  git(f.main,'config','core.filemode','false');
+  f.write('a.txt','outside\r\n',f.main);
+  const scoped=path.join(f.main,'tracked');
+  f.write('source.txt','inner\r\n',scoped);
+  assert.throws(()=>sharedCheckout(f,scoped),/原地代码快照/);
+  f.write('source.txt','inner\n',scoped);
+  fs.chmodSync(path.join(scoped,'source.txt'),0o755);
+  fs.symlinkSync('source.txt',path.join(scoped,'link'));
+  f.write('private.local','ignored\r\n',scoped);
+  const {workdir}=sharedCheckout(f,scoped);
+  assert.equal(f.read('source.txt',workdir),'inner\n');
+  assert.ok(fs.statSync(path.join(workdir,'source.txt')).mode&0o100);
+  assert.equal(fs.readlinkSync(path.join(workdir,'link')),'source.txt');
+  assert.ok(!fs.existsSync(path.join(workdir,'private.local')));
+  assert.equal(f.read('a.txt'),'outside\r\n');
+});
+
+test('discard checks the final mode even when a seed and its applied patch cancel each other out',()=>{
+  const f=fixture();
+  git(f.main,'config','core.filemode','false');
+  const mainFile=path.join(f.main,'a.txt');
+  fs.chmodSync(mainFile,0o755);
+  const plan=sharedCheckout(f);
+  const act=(action,fingerprint)=>applyWorktreeToMain({
+    ...plan,dataDir:f.dataDir,action,fingerprint,sign:digest=>digest,
+  });
+  fs.chmodSync(path.join(plan.workdir,'a.txt'),0o644);
+  assert.ok(act('apply',act('preview').fingerprint).ok);
+  assert.equal(fs.statSync(mainFile).mode&0o100,0);
+  const pre=act('preview_discard');
+  assert.ok(pre.fingerprint,pre.warning);
+  fs.chmodSync(mainFile,0o755);
+  assert.equal(act('discard',pre.fingerprint).ok,false);
+  assert.match(act('preview_discard').warning,/权限/);
+  assert.ok(fs.existsSync(plan.workdir));
+  fs.chmodSync(mainFile,0o644);
+  assert.ok(act('discard',act('preview_discard').fingerprint).ok);
+});
+
+test('incremental reversals retain the protected mode even when the cumulative patch becomes empty',()=>{
+  const f=fixture();
+  const name='a.txt';
+  const chmod=(dir,mode)=>fs.chmodSync(path.join(dir,name),mode);
+  git(f.main,'config','core.filemode','false');
+  for(const mode of [0o755,0o644]){
+    chmod(f.wt,mode);
+    assert.ok(f.apply(f.preview()).ok);
+    assert.equal(fs.statSync(path.join(f.main,name)).mode&0o100,mode&0o100);
+  }
+  const pre=f.act('preview_discard');
+  assert.ok(pre.fingerprint,pre.warning);
+  chmod(f.main,0o755);
+  assert.ok(!f.act('discard',pre.fingerprint).ok);
+  chmod(f.main,0o644);
+  f.write('b.txt','unrelated\n');
+  assert.ok(f.apply(f.preview()).ok);
+  chmod(f.main,0o755);
+  assert.match(f.act('preview_discard').warning,/权限/);
+  chmod(f.main,0o644);
+  assert.ok(f.act('discard',f.act('preview_discard').fingerprint).ok);
+});

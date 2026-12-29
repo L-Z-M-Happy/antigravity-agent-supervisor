@@ -304,14 +304,24 @@ export function planWorkspace(opts: {
     }
   }
 
+  const finalWorkdir = relSubdir && relSubdir !== '.' ? path.join(wtPath, relSubdir) : wtPath;
+  if (!fs.existsSync(finalWorkdir) || resolveRealOrAbs(finalWorkdir) !== resolveRealOrAbs(wtPath) + (relSubdir ? path.sep + relSubdir : '')) {
+    removeWorktreeIfManaged(opts.dataDir, wtPath, sourceCwd);
+    throw new Error('隔离工作树缺少对应子目录，已拒绝扩大工作范围。');
+  }
   if(opts.sharedInput){
-    // The main baseline is already on the receiving side of a later merge.
-    // Verify a fresh private index against the copy, including staged files.
-    const review=startGitReview(gitRoot,{commit:effectiveBaseCommit});
+    // A Git diff alone cannot see line-ending or clean/smudge conversions.
+    // Read the private index relative to the authorized directory and check
+    // both on-disk versions against its file names, modes and raw bytes.
+    const review=startGitReview(sourceCwd,{commit:effectiveBaseCommit});
     try {
+      if(fs.realpathSync(sourceCwd)!==sourceCwd || fs.realpathSync(finalWorkdir)!==finalWorkdir)
+        throw new Error('交接目录已变化。');
       const snap=review.patch();
-      if(snap.files.some(file=>!relSubdir || file.startsWith(relSubdir+'/')))
-        throw new Error('工作树基线与原地文件不同。');
+      if(snap.files.length || snap.nested.length ||
+          physicalMismatch(sourceCwd,snap.blobs,ignoredPaths(sourceCwd)) ||
+          physicalMismatch(finalWorkdir,snap.blobs))
+        throw new Error('原地文件与工作树基线无法逐字节核对，请检查执行权限、换行转换和 Git 过滤器。');
       inheritedTree=checkedGit(wtPath,['rev-parse','HEAD^{tree}']).trim();
     } catch(err) {
       removeWorktreeIfManaged(opts.dataDir,wtPath,sourceCwd);
@@ -319,11 +329,6 @@ export function planWorkspace(opts: {
     } finally {review.close();}
   }
 
-  const finalWorkdir = relSubdir && relSubdir !== '.' ? path.join(wtPath, relSubdir) : wtPath;
-  if (!fs.existsSync(finalWorkdir) || resolveRealOrAbs(finalWorkdir) !== resolveRealOrAbs(wtPath) + (relSubdir ? path.sep + relSubdir : '')) {
-    removeWorktreeIfManaged(opts.dataDir, wtPath, sourceCwd);
-    throw new Error('隔离工作树缺少对应子目录，已拒绝扩大工作范围。');
-  }
   return {
     sourceCwd,
     workdir: finalWorkdir,
@@ -391,6 +396,7 @@ interface WorktreeOptions {
   action: WorktreeAction;
   fingerprint?: string;
   sign: (digest: string) => string;
+  beforeApply?: (files:string[],prefix:string,blobs:Map<string,GitBlob>)=>string|undefined;
 }
 
 function failWorktree(message: string): WorktreeResult {
@@ -481,31 +487,36 @@ function physicalMismatch(root:string, blobs:Map<string,GitBlob>, ignored?:Set<s
       const st=fs.lstatSync(file);
       if (st.isDirectory()) { pending.push(rel); continue; }
       const blob=remaining.get(rel);
-      const mode=st.isSymbolicLink()?'120000':st.isFile()?(st.mode&0o100?'100755':'100644'):'';
-      if (!blob || blob.mode!==mode || (budget-=st.size)<0) return rel;
-      const {oid}=blob;
-      const hash=crypto.createHash(oid.length===64?'sha256':'sha1');
-      hash.update('blob '+st.size+'\0');
-      if(st.isSymbolicLink())hash.update(fs.readlinkSync(file,{encoding:'buffer'}));
-      else {
-        const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
-        try {
-          const opened=fs.fstatSync(fd);
-          if(!opened.isFile() || opened.dev!==st.dev || opened.ino!==st.ino) return rel;
-          for(let left=st.size;left>0;){
-            const n=fs.readSync(fd,chunk,0,Math.min(left,chunk.length),null);
-            if(!n)return rel;
-            hash.update(chunk.subarray(0,n));
-            left-=n;
-          }
-          if(fs.fstatSync(fd).ctimeMs!==st.ctimeMs)return rel;
-        } finally {fs.closeSync(fd);}
-      }
-      if(hash.digest('hex')!==oid)return rel;
+      if (!blob || (budget-=st.size)<0 || !matchesBlob(file,st,blob,chunk))return rel;
       remaining.delete(rel);
     }
   }
   return remaining.keys().next().value;
+}
+
+export function matchesBlob(file:string,st:fs.Stats,blob:GitBlob,chunk:Buffer):boolean {
+  const mode=st.isSymbolicLink()?'120000':st.isFile()?(st.mode&0o100?'100755':'100644'):'';
+  if (blob.mode!==mode) return false;
+  const {oid}=blob;
+  const hash=crypto.createHash(oid.length===64?'sha256':'sha1');
+  hash.update('blob '+st.size+'\0');
+  if(st.isSymbolicLink())hash.update(fs.readlinkSync(file,{encoding:'buffer'}));
+  else {
+    const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+    try {
+      const opened=fs.fstatSync(fd);
+      if(!opened.isFile() || opened.dev!==st.dev || opened.ino!==st.ino) return false;
+      for(let left=st.size;left>0;){
+        const n=fs.readSync(fd,chunk,0,Math.min(left,chunk.length),null);
+        if(!n)return false;
+        hash.update(chunk.subarray(0,n));
+        left-=n;
+      }
+      if(fs.fstatSync(fd).ctimeMs!==st.ctimeMs)return false;
+    } finally {fs.closeSync(fd);}
+  }
+  if(hash.digest('hex')!==oid)return false;
+  return true;
 }
 
 // The apply API is synchronous. Read the producer's private Git tree again
@@ -526,6 +537,29 @@ function ignoredPaths(root:string):Set<string> {
     .split('\0').filter(Boolean).map(n=>n.replace(/\/$/,'')));
 }
 
+// After successive approvals even a non-empty change can disappear from the
+// cumulative patch. Keep the last approved file modes beside that patch. A
+// pre-upgrade worktree may only have the patch, which review.patch restores.
+const MODE_LIMIT = 16 * 1024 * 1024;
+const patchDigest = (data:Buffer)=>crypto.createHash('sha256').update(data).digest('hex');
+
+function readAppliedModes(file:string, patch:Buffer|undefined, modes:Map<string,string>) {
+  const st=fs.lstatSync(file,{throwIfNoEntry:false});
+  if(!st)return;
+  const invalid=()=>new Error('上次合回的文件权限记录不可用。');
+  if(!patch || !st.isFile() || st.size>MODE_LIMIT)throw invalid();
+  const saved=JSON.parse(fs.readFileSync(file,'utf8'));
+  if(saved?.digest!==patchDigest(patch) || !Array.isArray(saved.modes))throw invalid();
+  for(const entry of saved.modes){
+    if(!Array.isArray(entry) || entry.length!==2)throw invalid();
+    const [name,mode]=entry;
+    if(typeof name!=='string' || !name || path.normalize(name)!==name || path.isAbsolute(name) ||
+        hasParentTraversal(name) || isGitMetadataPath(name) ||
+        (mode!=='100644' && mode!=='100755') || (modes.has(name) && modes.get(name)!==mode))throw invalid();
+    modes.set(name,mode);
+  }
+}
+
 function reviewWorktree(opts: WorktreeOptions, main: string, wt: string, admin: string, subdir: string): WorktreeResult {
   const discard = opts.action === 'preview_discard' || opts.action === 'discard';
   const previewing = opts.action === 'preview' || opts.action === 'preview_discard';
@@ -537,11 +571,12 @@ function reviewWorktree(opts: WorktreeOptions, main: string, wt: string, admin: 
     if (paths.some(file => !file.startsWith(prefix))) return failWorktree('变更涉及授权子目录之外的路径。');
   }
   // A linked checkout has its own Git administration directory, outside the
-  // checkout. Only the approved cumulative patch is saved there, never staged
-  // or committed to either checkout. Git removes it with the linked worktree.
+  // checkout. Git removes both the approved patch and its mode list with it.
   const checkpoint = path.join(admin, 'agent-supervisor-applied.patch');
   const pending = checkpoint + '.pending';
-  if (fs.lstatSync(pending, { throwIfNoEntry: false })) {
+  const modeFile = checkpoint + '.modes';
+  const pendingModes = modeFile + '.pending';
+  if (fs.lstatSync(pending, { throwIfNoEntry: false }) || fs.lstatSync(pendingModes, { throwIfNoEntry: false })) {
     return failWorktree('上次合回意外中断，请手动核对主目录并保留工作树中的文件。');
   }
   const stat = fs.lstatSync(checkpoint, { throwIfNoEntry: false });
@@ -558,6 +593,7 @@ function reviewWorktree(opts: WorktreeOptions, main: string, wt: string, admin: 
     const seeded = subject === 'supervisor-worktree-seed';
     if (seeded && !/^[0-9a-f]{40,64}$/.test(parent || '')) return failWorktree('无法核对初始工作区的草稿。');
     const { files, preview, data, nested, tree, cumulative, seedAndApplied, blobs, appliedModes } = review.patch(prior, seeded ? parent : undefined);
+    readAppliedModes(modeFile,prior,appliedModes);
     const hash = crypto.createHash('sha256');
     const head = checkedGit(wt, ['rev-parse', '--verify', 'HEAD']).trim();
     hash.update(JSON.stringify([discard, opts.baseCommit, head, main, wt, subdir, tree, Boolean(prior)]));
@@ -674,6 +710,10 @@ function reviewWorktree(opts: WorktreeOptions, main: string, wt: string, admin: 
         blocked = true;
       }
     }
+    if(!discard && !blocked && files.length){
+      const note=opts.beforeApply?.(files,prefix,blobs);
+      if(note)warnings.push(note);
+    }
     hash.update(JSON.stringify(warnings));
     const fingerprint = opts.sign(hash.digest('hex'));
     const version = tree.slice(0, 10);
@@ -696,13 +736,23 @@ function reviewWorktree(opts: WorktreeOptions, main: string, wt: string, admin: 
     if (!files.length) return { ok: true, appliedFiles: [], message };
     // Leave a marker after a crash between git apply and committing our
     // checkpoint. Replaying a patch with a missing acknowledgement is unsafe.
+    for(const file of files){
+      const mode=blobs.get(file)?.mode;
+      if(mode==='100644' || mode==='100755')appliedModes.set(file,mode);
+      else appliedModes.delete(file);
+    }
+    const modeData=JSON.stringify({digest:patchDigest(cumulative),modes:[...appliedModes]});
+    if(Buffer.byteLength(modeData)>MODE_LIMIT)return failWorktree('合回文件过多，无法保存权限记录。');
     fs.writeFileSync(pending, cumulative, { flag: 'wx', mode: 0o600 });
+    fs.writeFileSync(pendingModes, modeData, {flag:'wx',mode:0o600});
     const applied = runGit(main, ['apply', '--whitespace=nowarn', '-'], data);
     if (!applied.ok) {
+      fs.rmSync(pendingModes, { force: true });
       fs.rmSync(pending, { force: true });
       return failWorktree('补丁应用失败，请核对主目录。' + applied.stderr.trim().slice(0, 600));
     }
     try {
+      fs.renameSync(pendingModes, modeFile);
       fs.renameSync(pending, checkpoint);
     } catch {
       return { ok: false, appliedFiles: files, message: '主目录已应用补丁，但保存合回记录失败。请核对两个目录，勿重复合回。' };

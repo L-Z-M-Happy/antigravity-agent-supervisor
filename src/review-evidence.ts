@@ -79,7 +79,12 @@ function entryStamp(name:string,st:fs.BigIntStats){
 
 // Confirmation runs inside a synchronous SQLite transaction. Use the same
 // inventory as the async admission check, with one deadline for the chain.
-export function gitReviewFingerprintSync(workdir:string,deadline:number):string {
+export interface GitInventory {
+  index:string;
+  entries:Map<string,string>;
+}
+
+export function gitReviewFingerprintSync(workdir:string,deadline:number,capture?:GitInventory):string {
   const {identity,hash,names,addRecords}=inventory(workdir);
   const remaining=()=>{
     const ms=deadline-Date.now();
@@ -91,7 +96,9 @@ export function gitReviewFingerprintSync(workdir:string,deadline:number):string 
     maxBuffer:MAX_NAMES,windowsHide:true,stdio:['ignore','pipe','pipe'],
   });
   hash.update(read(headArgs));
-  for(const tracked of [true,false])addRecords(tracked,read(listArgs(tracked)));
+  addRecords(true,read(listArgs(true)));
+  if(capture)capture.index=hash.copy().digest('hex');
+  addRecords(false,read(listArgs(false)));
   const checked=new Set([workdir]);
   for(const name of names){
     remaining();
@@ -101,9 +108,12 @@ export function gitReviewFingerprintSync(workdir:string,deadline:number):string 
         if(fs.realpathSync(parent)!==parent)throw new Error(INVALID);
         checked.add(parent);
       }
-      hash.update('\0'+entryStamp(name,fs.lstatSync(file,{bigint:true})));
+      const stamp=entryStamp(name,fs.lstatSync(file,{bigint:true}));
+      capture?.entries.set(name,stamp);
+      hash.update('\0'+stamp);
     } catch(error){
       if(!['ENOENT','ENOTDIR'].includes((error as NodeJS.ErrnoException).code||''))throw error;
+      capture?.entries.set(name,'missing');
       hash.update('\0'+name+'\0missing');
     }
   }

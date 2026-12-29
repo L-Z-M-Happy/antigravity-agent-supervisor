@@ -316,6 +316,8 @@ export interface CodeSource extends ReviewTarget {
   batchId: string;
   tree: string;
   inPlace?: boolean;
+  /** Present only after a byte-for-byte comparison during handoff. */
+  rawVerified?: true;
 }
 
 export interface TurnMetadata {
