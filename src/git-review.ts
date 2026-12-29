@@ -10,11 +10,13 @@ export interface DiffSnapshot {
   warning?: string;
 }
 
+export interface GitBlob { oid: string; mode: string }
+
 export interface GitReview {
   read(): DiffSnapshot;
   readAsync(): Promise<DiffSnapshot>;
   patch(previous?: Buffer, seedParent?: string): {
-    seedAndApplied?: Buffer; blobs: Map<string,string>;
+    seedAndApplied?: Buffer; blobs: Map<string,GitBlob>;
     files: string[]; data: Buffer; cumulative: Buffer; preview: DiffSnapshot; nested: string[]; tree: string;
   };
   close(): void;
@@ -33,7 +35,9 @@ export function gitEnvironment(): NodeJS.ProcessEnv {
 }
 
 function gitArgs(dir: string, args: string[]) {
-  return ['-C', dir, '-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false',
+  // Read the executable bit for the private index even if the checkout
+  // was originally configured on a filesystem that ignores it.
+  return ['-C', dir, '-c', 'core.filemode=true', '-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false',
     '-c', 'core.splitIndex=false', '-c', 'core.hooksPath=' + os.devNull, ...args];
 }
 
@@ -277,7 +281,7 @@ export function startGitReview(dir: string, baseline?: 'HEAD' | { commit: string
         }
         const preview = compareSync(dir, from, after, env, false);
         const files = preview.files.map(f => f.path);
-        const blobs = new Map<string,string>();
+        const blobs = new Map<string,GitBlob>();
         const links = (tree: string) => {
           const nested: string[] = [];
           for (const entry of git(dir, ['ls-tree', '-rz', tree], env).split('\0')) {
@@ -285,7 +289,10 @@ export function startGitReview(dir: string, baseline?: 'HEAD' | { commit: string
             const sep = entry.indexOf('\t');
             const name = entry.slice(sep+1);
             if (entry.startsWith('160000 ')) nested.push(name);
-            else if (tree === after) blobs.set(name,entry.slice(0,sep).split(' ')[2]);
+            else if (tree === after) {
+              const [mode,,oid] = entry.slice(0,sep).split(' ');
+              blobs.set(name,{mode,oid});
+            }
           }
           return nested;
         };

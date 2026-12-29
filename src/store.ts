@@ -64,8 +64,8 @@ export type DispatchSummary = Pick<DispatchRecord,
 // Keep per-turn binding and observed permission metadata small. Scope, identity
 // and native session fields always come from the typed dispatch columns.
 function turnMetadata(rec:TurnMetadata):string {
-  const {batchMemberId,effectiveSandbox,effectiveApproval,reviewTarget,reviewStale,resultStale,memberQueued,outputVersion}=rec;
-  return JSON.stringify({batchMemberId,effectiveSandbox,effectiveApproval,reviewTarget,reviewStale,resultStale,memberQueued,outputVersion});
+  const {batchMemberId,effectiveSandbox,effectiveApproval,reviewTarget,reviewStale,resultStale,memberQueued,outputVersion,codeSource}=rec;
+  return JSON.stringify({batchMemberId,effectiveSandbox,effectiveApproval,reviewTarget,reviewStale,resultStale,memberQueued,outputVersion,codeSource});
 }
 
 function safeJson<T>(raw: unknown, fallback: T): T {

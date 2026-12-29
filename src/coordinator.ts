@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { ReviewGuard, type ReviewInput } from './review-guard.js';
-import { CapacityChanged, MemberCancelled, ReviewChanged } from './batches.js';
+import { CapacityChanged, MemberCancelled, ReviewChanged, DependencyChanged } from './batches.js';
 import { AutomationService, automationPrompt } from './dispatch-automation.js';
 import { projectIdentity, assertProjectIdentity, assertWorktreeIdentity } from './project-identity.js';
 import type { ResolvedAutomation } from './automation-types.js';
@@ -33,7 +33,7 @@ import { buildDispatchedPrompt } from './plan-utils.js';
 import { executeCleanup, planCleanup, sessionKey, type CleanupPlan } from './session-cleanup.js';
 import { SupervisorStore, type DispatchSummary } from './store.js';
 import {
-  applyWorktreeToMain,
+  applyWorktreeToMain, verifyInheritedTree,
   type WorktreeAction,
   type WorktreeResult,
   mergeDiffLists,
@@ -81,6 +81,7 @@ export interface SubmitDispatchInput {
   batchMemberId?: string;
   review?: ReviewInput;
   seed?: ReviewInput;
+  sharedInput?: boolean;
   conversationId: string;
   dispatchId?: string;
   prompt: string;
@@ -1095,6 +1096,7 @@ export class SupervisorCoordinator {
       record.baseCommit=source.baseCommit;
       record.worktreeIdentity=source.worktreeIdentity;
       record.reviewTarget=source.target;
+      record.codeSource=source.codeSource;
       assertWorktreeIdentity(record);
       if(await this.reviews.fingerprint(record.workdir)!==source.target.version) {
         throw new ReviewChanged('交接期间代码已变化，请重新审查。');
@@ -1106,7 +1108,7 @@ export class SupervisorCoordinator {
         .map((d) => d.workdir);
       const seed = input.seed;
       if (seed) {
-        if (!auto || !input.batchId || effectiveWsMode!=='worktree' || record.mode!=='write' ||
+        if (!auto || !input.batchId || effectiveWsMode==='in-place' || record.mode!=='write' ||
             seed.workspaceKind!=='worktree' || activeWriteDirs.some(dir=>pathsOverlap(dir,seed.workdir))) {
           throw new Error('前置工作树正在使用或交接配置已改变。');
         }
@@ -1114,14 +1116,17 @@ export class SupervisorCoordinator {
         if (await this.reviews.fingerprint(seed.workdir)!==seed.target.version) throw new ReviewChanged('交接时前置代码已变化。');
       }
       const plan = planWorkspace({
-        seed, dataDir: this.store.dataDir,
+        seed, sharedInput:input.sharedInput, dataDir: this.store.dataDir,
         conversationId,
         dispatchId,
         requestedCwd: activeCwd,
         mode: record.mode,
-        workspaceMode: effectiveWsMode,
+        workspaceMode: seed ? 'worktree' : effectiveWsMode,
         activeWriteDirs,
       });
+      if(seed && plan.inheritedTree){
+        record.codeSource={...seed.target,batchId:input.batchId!,tree:plan.inheritedTree};
+      }
       record.sourceCwd = plan.sourceCwd;
       record.workdir = plan.workdir;
       record.workspaceKind = plan.workspaceKind;
@@ -1320,6 +1325,8 @@ export class SupervisorCoordinator {
 
     if(parent.status==='pending')throw new Error('本成员仍有排队中的消息，请等待或撤销后继续。');
     checkFollowUp(parent,opts);
+    if(parent.codeSource && parent.resultStale)throw new Error('前置代码已更新，原工作树未同步，请保留改动并重新派单。');
+    if(parent.codeSource && !parent.batchId)await this.reviews.checkSources(parent);
     if(parent.reviewTarget) {
       if(parent.reviewStale || await this.reviews.fingerprint(parent.workdir)!==parent.reviewTarget.version){
         if(parent.batchId && parent.instanceId)this.automation.batches.markReviewStale(
@@ -1380,7 +1387,7 @@ export class SupervisorCoordinator {
       sourceCwd,
       workdir,
       workspaceKind,
-      worktreeIdentity: parent.worktreeIdentity, reviewTarget:parent.reviewTarget,
+      worktreeIdentity: parent.worktreeIdentity, reviewTarget:parent.reviewTarget, codeSource:parent.codeSource,
       sourceIdentity: parent.sourceIdentity,
       workspaceModeRequested: '',
       baseCommit,
@@ -1872,7 +1879,7 @@ export class SupervisorCoordinator {
         dispatchId:newDispatchId, parentDispatchId:did, conversationId:rec.conversationId,
         executor:rec.executor, automation:rec.automation, mode:rec.mode, sourceCwd:rec.sourceCwd, workdir:rec.workdir,
         workspaceKind:rec.workspaceKind, workspaceModeRequested:rec.workspaceModeRequested,
-        sourceIdentity:rec.sourceIdentity, worktreeIdentity:rec.worktreeIdentity, baseCommit:rec.baseCommit, model:rec.model, effort:rec.effort, codexSandbox:rec.codexSandbox,
+        sourceIdentity:rec.sourceIdentity, worktreeIdentity:rec.worktreeIdentity, codeSource:rec.codeSource, baseCommit:rec.baseCommit, model:rec.model, effort:rec.effort, codexSandbox:rec.codexSandbox,
         codexApproval:rec.codexApproval, codexSpeed:rec.codexSpeed, opencodeAgent:rec.opencodeAgent,
         status:'completed', title:('[分叉] ' + rec.title).slice(0,72), prompt:'分叉会话',
         nativeSessionId:newSessionId, nativeTurnId:'', nativeOwned:true, notifyParent:false,
@@ -2165,6 +2172,19 @@ export class SupervisorCoordinator {
       throw new Error('工作树仍在压缩会话，请稍后重试。');
     }
     this.store.assertSessionsFree(shared);
+    // A still-open dialog cannot authorize a merge after the producer
+    // advances, even when neither the receiving files nor this tree changed.
+    if (action==='preview' || action==='apply') {
+      const member=rec.batchId && this.store.batchRows.get(rec.batchId)?.tasks.find(t=>t.id===rec.batchMemberId);
+      if (rec.resultStale || (member && (member.resultStale || (member.codeFrom && !rec.codeSource))))
+        return {ok:false,appliedFiles:[],message:'前置代码已更新或来源无法核实，已阻止合回。请保留工作树并重新核对。'};
+      try {
+        for(const {dir,base,ref} of this.reviews.sources({conversationId:rec.conversationId,cwd:rec.sourceCwd},rec.codeSource))
+          verifyInheritedTree(dir,base,ref.tree);
+      } catch(error) {
+        return {ok:false,appliedFiles:[],message:'无法确认上游代码，已阻止合回。'+String(error).slice(0,240)};
+      }
+    }
     const result = applyWorktreeToMain({
       dataDir: this.store.dataDir,
       workdir: rec.workdir,
@@ -2173,7 +2193,7 @@ export class SupervisorCoordinator {
       action,
       fingerprint,
       sign: digest => crypto.createHmac('sha256', this.previewKey).update(JSON.stringify([
-        did, rec.conversationId, scope?.cwd, rec.workdir, rec.sourceCwd, digest,
+        did, rec.conversationId, scope?.cwd, rec.workdir, rec.sourceCwd, rec.codeSource, digest,
         shared.map(t => [t.dispatchId, t.status, t.createdMs, t.executor, t.nativeSessionId, t.title]),
       ])).digest('hex'),
     });
@@ -3020,6 +3040,7 @@ export class SupervisorCoordinator {
 
   private checkDispatchTarget(rec:DispatchRecord):void {
     verifyProject(rec);
+    if (rec.codeSource)this.reviews.sources({conversationId:rec.conversationId,cwd:rec.sourceCwd},rec.codeSource);
     if (rec.batchId) {
       const grant=this.automation.batches.checkRunningMember({conversationId:rec.conversationId,cwd:rec.sourceCwd},
         rec.batchId,rec.dispatchId,rec.instanceId || '');
@@ -3043,6 +3064,7 @@ export class SupervisorCoordinator {
       await this.automation.checkLaunch(rec.automation,rec.sourceCwd,settings);
       if(this.closing)return;
       assertWorktreeIdentity(rec);
+      if(rec.codeSource)await this.reviews.checkSources(rec);
       if(rec.reviewTarget && rec.reviewTarget.version!==await this.reviews.fingerprint(rec.workdir)) {
         throw new Error('审查版本已变化，请重新审查。');
       }
@@ -3074,6 +3096,7 @@ export class SupervisorCoordinator {
           d.status='failed';d.endedMs=Date.now();delete d.memberQueued;
           d.error=String(err instanceof Error ? err.message : err).slice(0,360);
           if(d.reviewTarget)d.reviewStale=true;
+          if(d.codeSource && err instanceof DependencyChanged)d.resultStale=true;
         });
       });
       this.automation.batches.wake();
@@ -3093,6 +3116,7 @@ export class SupervisorCoordinator {
       this.automation.check(rec.automation, {conversationId:rec.conversationId,cwd:rec.sourceCwd});
     }
     if (rec.status !== 'running') return;
+    if(rec.codeSource)this.reviews.sources({conversationId:rec.conversationId,cwd:rec.sourceCwd},rec.codeSource);
     // All single dispatches, confirmations and continuations share the
     // scheduler budget. Batch members have already reserved their slot.
     if (!rec.batchId) this.automation.batches.assertCapacity(this.automation.policy());
@@ -3146,7 +3170,7 @@ export class SupervisorCoordinator {
           const latest=this.store.findLatestInLineage(target.latest.dispatchId);
           if(latest?.instanceId!==target.latest.instanceId)throw new Error('成员轮次已变化，未重复发送。');
           this.automation.batches.follow(target.latest,rec,instanceId,rec.mode==='write' && this.reviewed(rec.workdir),target.directGrant);
-        }else if (rec.batchId) this.automation.batches.assertCanLaunch(rec.dispatchId,rec.batchId,instanceId,rec.reviewTarget);
+        }else if (rec.batchId) this.automation.batches.assertCanLaunch(rec.dispatchId,rec.batchId,instanceId,rec.reviewTarget,rec.reviewTarget ? undefined : rec.codeSource);
         this.checkWriteConflict(rec);
         this.store.createDispatch(rec, instanceId);
         // Only rename staged files inside the transaction. A second window
@@ -3192,7 +3216,7 @@ export class SupervisorCoordinator {
     const snapshot = this.closing ? undefined : this.gitReviews.get(did)?.read();
     const capture=!this.closing && ((live.reviewTarget && status!=='aborted') ||
       (status==='completed' && live.batchId && live.batchMemberId && live.mode==='write' &&
-       this.store.batchRows.get(live.batchId)?.tasks.some(t=>t.reviewOf===live.batchMemberId || t.codeFrom===live.batchMemberId)));
+       (live.workspaceKind==='worktree' || this.store.batchRows.get(live.batchId)?.tasks.some(t=>t.reviewOf===live.batchMemberId))));
     const verify=!this.closing && status==='completed' && live.mode==='read-only' && live.batchId && live.batchMemberId
       ? this.automation.verifyInputs({conversationId:live.conversationId,cwd:live.sourceCwd},live.batchId,live.batchMemberId)
       : undefined;
@@ -3300,14 +3324,15 @@ export class SupervisorCoordinator {
     const assertBeforePrompt = rec.batchId && rec.batchMemberId ? () => {
       if(checkBeforePrompt()===false)return false as const;
       const checks=this.automation.verifyInputs({conversationId:rec.conversationId,cwd:rec.sourceCwd},rec.batchId!,rec.batchMemberId!);
-      if(!checks && !rec.reviewTarget)return;
+      if(!checks && !rec.reviewTarget && !rec.codeSource)return;
       return (async()=>{
         await checks;
+        if(rec.codeSource)await this.reviews.checkSources(rec);
         if(rec.reviewTarget && await this.reviews.fingerprint(rec.workdir)!==rec.reviewTarget.version)
           throw new Error('原生会话启动期间审查目标已变化，请重新审查。');
         return checkBeforePrompt();
       })();
-    } : checkBeforePrompt;
+    } : rec.codeSource ? async()=>{await this.reviews.checkSources(rec);return checkBeforePrompt();} : checkBeforePrompt;
     this.liveTasks.set(did, structuredClone(rec));
     // Only update this turn's recorded execution. Keep the user's defaults
     // and the original request / automation policy untouched.

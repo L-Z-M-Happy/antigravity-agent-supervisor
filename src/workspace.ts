@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import type { DiffFile, TaskMode, WorkspaceKind, WorkspaceMode } from './types.js';
-import { gitEnvironment, inspectGitDiff, startGitReview } from './git-review.js';
+import { type GitBlob, gitEnvironment, inspectGitDiff, startGitReview } from './git-review.js';
 import { worktreeIdentity } from './project-identity.js';
 
 function hasParentTraversal(relPath: string): boolean {
@@ -67,7 +67,7 @@ function assertNoSymlinkParentEscape(rootDir: string, relPath: string, replacing
 const applyingMainRepos = new Set<string>();
 
 function runGit(cwd: string, args: string[], input?: Buffer | string): { ok: boolean; stdout: string; stderr: string } {
-  const res = spawnSync('git', ['-C', cwd, ...args], {
+  const res = spawnSync('git', ['-C', cwd, '-c', 'core.filemode=true', ...args], {
     input,
     timeout: 30_000,
     env: gitEnvironment(),
@@ -109,6 +109,7 @@ export interface WorkspacePlan {
   workdir: string;
   workspaceKind: WorkspaceKind;
   worktreeIdentity?: string;
+  inheritedTree?: string;
   baseCommit: string;
 }
 
@@ -120,6 +121,7 @@ export function planWorkspace(opts: {
   mode: TaskMode;
   workspaceMode: WorkspaceMode;
   activeWriteDirs: string[];
+  sharedInput?: boolean;
   seed?: { workdir:string; baseCommit:string };
 }): WorkspacePlan {
   let sourceCwd = opts.requestedCwd?.trim();
@@ -180,6 +182,8 @@ export function planWorkspace(opts: {
     };
   }
 
+  if (opts.sharedInput && hasConflict)
+    throw new Error('上游代码仍在原地工作区，当前存在并发写入，请等写入完成后重试。');
   const shouldIsolate = opts.workspaceMode === 'worktree' || (opts.workspaceMode === 'auto' && hasConflict);
   if (!shouldIsolate) {
     return {
@@ -209,6 +213,7 @@ export function planWorkspace(opts: {
   // then record an internal baseline commit in the detached worktree so diffs & applyWorktreeToMain
   // capture ONLY the executor's own edits (never re-applying main's pre-existing dirty state!).
   let effectiveBaseCommit = headCommit;
+  let inheritedTree: string | undefined;
   if (opts.seed) {
     // Copy the approved producer's complete Git delta, including non-ignored
     // untracked files. Keep its base so the final patch includes both stages.
@@ -220,11 +225,10 @@ export function planWorkspace(opts: {
       const source = startGitReview(parent,{commit:headCommit});
       try {
         const snap = source.patch();
+        inheritedTree = snap.tree;
         if (snap.nested.length || (relSubdir && snap.files.some(f=>!f.startsWith(relSubdir+'/'))))
           throw Error('前置改动涉及子模块或超出授权目录。');
-        const ignored = new Set(checkedGit(parent,['ls-files','--others','--ignored','--exclude-standard','--directory','-z'])
-          .split('\0').filter(Boolean).map(n=>n.replace(/\/$/,'')));
-        if (physicalMismatch(parent,snap.blobs,ignored)) throw Error('源工作树与 Git 快照不一致。');
+        if (physicalMismatch(parent,snap.blobs,ignoredPaths(parent))) throw Error('源工作树与 Git 快照不一致。');
         if (snap.data.length && !runGit(wtPath,['apply','--whitespace=nowarn','-'],snap.data).ok)
           throw Error('复制前置改动失败。');
         const clone = startGitReview(wtPath,{commit:headCommit});
@@ -245,12 +249,12 @@ export function planWorkspace(opts: {
     let seededAny = false;
     const patchRes = spawnSync(
       'git',
-      ['-C', gitRoot, '-c', 'core.quotepath=false', 'diff', '--no-color', '--binary', '--src-prefix=a/', '--dst-prefix=b/', '--no-ext-diff', '--no-textconv', headCommit, ...scope],
+      ['-C', gitRoot, '-c', 'core.filemode=true', '-c', 'core.quotepath=false', 'diff', '--no-color', '--binary', '--src-prefix=a/', '--dst-prefix=b/', '--no-ext-diff', '--no-textconv', headCommit, ...scope],
       { env: gitEnvironment(), maxBuffer: 24 * 1024 * 1024, windowsHide: true },
     );
     if (patchRes.status !== 0) failSeed(patchRes.stderr?.toString() || 'Git 补丁超出限制');
     if (patchRes.stdout && patchRes.stdout.length > 0) {
-      const appliedSeed = spawnSync('git', ['-C', wtPath, 'apply', '--whitespace=nowarn', '-'], {
+      const appliedSeed = spawnSync('git', ['-C', wtPath, '-c', 'core.filemode=true', 'apply', '--whitespace=nowarn', '-'], {
         env: gitEnvironment(), input: patchRes.stdout,
         maxBuffer: 16 * 1024 * 1024,
         windowsHide: true,
@@ -310,7 +314,7 @@ export function planWorkspace(opts: {
     workdir: finalWorkdir,
     workspaceKind: 'worktree',
     worktreeIdentity: worktreeIdentity(sourceCwd,finalWorkdir),
-    baseCommit: effectiveBaseCommit,
+    baseCommit: effectiveBaseCommit, inheritedTree,
   };
 }
 
@@ -447,7 +451,7 @@ export function applyWorktreeToMain(opts: WorktreeOptions): WorktreeResult {
 
 // Git's clean filters and case folding may hide the only copy of a file.
 // Verify byte-for-byte against the private index before allowing removal.
-function physicalMismatch(root:string, blobs:Map<string,string>, ignored?:Set<string>): string | undefined {
+function physicalMismatch(root:string, blobs:Map<string,GitBlob>, ignored?:Set<string>): string | undefined {
   const remaining = new Map(blobs);
   const pending = [''];
   const chunk = Buffer.allocUnsafe(128*1024);
@@ -461,8 +465,10 @@ function physicalMismatch(root:string, blobs:Map<string,string>, ignored?:Set<st
       const file=path.join(root,rel);
       const st=fs.lstatSync(file);
       if (st.isDirectory()) { pending.push(rel); continue; }
-      const oid=remaining.get(rel);
-      if (!oid || (!st.isFile() && !st.isSymbolicLink()) || (budget-=st.size)<0) return rel;
+      const blob=remaining.get(rel);
+      const mode=st.isSymbolicLink()?'120000':st.isFile()?(st.mode&0o100?'100755':'100644'):'';
+      if (!blob || blob.mode!==mode || (budget-=st.size)<0) return rel;
+      const {oid}=blob;
       const hash=crypto.createHash(oid.length===64?'sha256':'sha1');
       hash.update('blob '+st.size+'\0');
       if(st.isSymbolicLink())hash.update(fs.readlinkSync(file,{encoding:'buffer'}));
@@ -485,6 +491,24 @@ function physicalMismatch(root:string, blobs:Map<string,string>, ignored?:Set<st
     }
   }
   return remaining.keys().next().value;
+}
+
+// The apply API is synchronous. Read the producer's private Git tree again
+// at preview and confirmation, including untracked files and mode bits.
+export function verifyInheritedTree(workdir:string, baseCommit:string, expected:string):void {
+  const root=findGitRoot(workdir);
+  if(!root || !expected)throw new Error('无法核对上游工作树。');
+  const review=startGitReview(root,{commit:baseCommit});
+  try {
+    const snapshot=review.patch();
+    if(snapshot.tree!==expected || physicalMismatch(root,snapshot.blobs,ignoredPaths(root)))
+      throw new Error('上游工作树内容已变化，请重新核对代码来源。');
+  } finally { review.close(); }
+}
+
+function ignoredPaths(root:string):Set<string> {
+  return new Set(checkedGit(root,['ls-files','--others','--ignored','--exclude-standard','--directory','-z'])
+    .split('\0').filter(Boolean).map(n=>n.replace(/\/$/,'')));
 }
 
 function reviewWorktree(opts: WorktreeOptions, main: string, wt: string, admin: string, subdir: string): WorktreeResult {

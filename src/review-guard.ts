@@ -1,12 +1,13 @@
-import type { DispatchRecord, ReviewTarget } from './types.js';
+import type { CodeSource, DispatchRecord, ReviewTarget } from './types.js';
 import type { BatchScope, BatchTaskView, BatchView } from './automation-types.js';
 import type { SupervisorStore } from './store.js';
 import { assertProjectIdentity, assertWorktreeIdentity } from './project-identity.js';
 import { reviewFingerprint, reviewManifest } from './review-evidence.js';
-import { ReviewChanged } from './batches.js';
+import { ReviewChanged, DependencyChanged } from './batches.js';
 
 export interface ReviewInput {
   target:ReviewTarget;
+  codeSource?:CodeSource;
   workdir:string;
   workspaceKind:DispatchRecord['workspaceKind'];
   worktreeIdentity?:string;
@@ -62,8 +63,43 @@ export class ReviewGuard {
     }
   }
 
+  // Follow immutable creator references, including through failed retries and
+  // forks. Only accept records from the original scope and incarnation.
+  sources(scope:BatchScope, source?:CodeSource) {
+    const chain: Array<{dir:string; base:string; ref:CodeSource}>=[];
+    const group=source && this.store.batchRows.get(source.batchId);
+    const changed=()=>new DependencyChanged('前置代码已变化，原工作树未同步。请保留改动并重新派单。');
+    while (source) {
+      if(chain.length>=16 || !source.tree || !source.version)throw changed();
+      const ref=source;
+      const row=this.store.batchRows.state(ref.dispatchId);
+      if(!row || row.instanceId!==ref.instanceId || row.batchId!==ref.batchId || row.meta.batchMemberId!==ref.memberId ||
+          row.conversationId!==scope.conversationId || row.sourceCwd!==scope.cwd || row.workspaceKind!=='worktree' ||
+          row.mode!=='write' || row.status!=='completed' || row.meta.resultStale || row.meta.reviewStale)throw changed();
+      if(group){
+        const item=group.tasks.find(t=>t.id===ref.memberId);
+        if(group.batchId!==ref.batchId || group.conversationId!==scope.conversationId || group.cwd!==scope.cwd ||
+           !item || item.dispatchId!==ref.dispatchId || item.instanceId!==ref.instanceId || (item.turnCount||1)!==ref.turn ||
+           item.status!=='completed' || item.resultStale || item.reviewStale || (item.codeFrom && !row.meta.codeSource))throw changed();
+      } else if(this.store.findLatestInLineage(ref.dispatchId)?.instanceId!==ref.instanceId)throw changed();
+      assertWorktreeIdentity(row);
+      chain.push({dir:row.workdir,base:row.baseCommit,ref});
+      source=row.meta.codeSource;
+    }
+    return chain;
+  }
+
+  async checkSources(rec:DispatchRecord):Promise<void> {
+    const scope={conversationId:rec.conversationId,cwd:rec.sourceCwd};
+    for(const {dir,ref} of this.sources(scope,rec.codeSource)){
+      if(await this.fingerprint(dir)!==ref.version)
+        throw new DependencyChanged('上游工作树已变更，请保留改动并重新派单。');
+    }
+    this.sources(scope,rec.codeSource);
+  }
+
   async prepare(scope:BatchScope,batchId:string,writer:{dispatchId:string;instanceId:string;id:string},
-    turn:number, recheck:boolean):Promise<ReviewInput> {
+    turn:number, recheck:boolean, reviewedVersion?:string):Promise<ReviewInput> {
     const rec=this.store.getDispatch(writer.dispatchId);
     if(!rec || rec.batchId!==batchId || rec.instanceId!==writer.instanceId || rec.batchMemberId!==writer.id ||
        rec.sourceCwd!==scope.cwd || rec.conversationId!==scope.conversationId || rec.status!=='completed' ||
@@ -73,11 +109,16 @@ export class ReviewGuard {
     }
     assertProjectIdentity(rec.sourceCwd,rec.sourceIdentity);
     assertWorktreeIdentity(rec);
+    if(rec.resultStale || rec.reviewStale)throw new DependencyChanged('上游结果已过期。');
+    if(!rec.codeSource && this.store.batchRows.get(batchId)?.tasks.find(t=>t.id===writer.id)?.codeFrom)
+      throw new Error('旧工作树缺少上游版本记录，无法确认代码来源，请核对后重新派单。');
+    if(rec.codeSource)await this.checkSources(rec);
     const version=await this.fingerprint(rec.workdir);
-    if(!recheck && (!rec.outputVersion || version!==rec.outputVersion)) {
+    if(!recheck && version!==(reviewedVersion || rec.outputVersion)) {
       throw new ReviewChanged('写入结束后代码发生变化或缺少版本，请核对后重新审查。');
     }
     return {
+      codeSource:rec.codeSource,
       target:{memberId:writer.id,dispatchId:rec.dispatchId,instanceId:writer.instanceId,turn,version},
       workdir:rec.workdir,workspaceKind:rec.workspaceKind,worktreeIdentity:rec.worktreeIdentity,baseCommit:rec.baseCommit,
       manifest:'本轮为只读审查，当前工作目录就是上游第 '+turn+' 轮的实际工作目录。请直接读取实际文件并结合以下变更清单核对。'+
@@ -106,9 +147,13 @@ export class ReviewGuard {
     const source=current(writer);
     if(!source || source.workdir!==row.workdir || source.workspaceKind!==row.workspaceKind ||
         (row.workdir!==scope.cwd && row.workspaceKind!=='worktree'))return;
+    if(writer.codeFrom && !source.meta.codeSource)return;
+    let chain;
+    try { chain=this.sources(scope,source.meta.codeSource); }
+    catch { return; }
     const key=JSON.stringify([review.dispatchId,review.instanceId,writer.dispatchId,writer.instanceId,
-      target.turn,target.version,row.workdir]);
-    return {key,dir:row.workdir,version:target.version};
+      target.turn,target.version,row.workdir,chain]);
+    return {key,dir:row.workdir,version:target.version,chain};
   }
 
   // Explicit acceptance checks bypass the panel's sampling/cooldown. All
@@ -120,7 +165,10 @@ export class ReviewGuard {
     const dirs=new Set<string>();
     for(const task of initial.tasks)if(task.reviewOf){
       const target=this.binding(scope,initial,task);
-      if(target){bindings.add(target.key);dirs.add(target.dir);}
+      if(target){
+        bindings.add(target.key);dirs.add(target.dir);
+        for(const parent of target.chain)dirs.add(parent.dir);
+      }
     }
     const busy=this.verifying;
     const budget=AbortSignal.timeout(10_000);
@@ -142,6 +190,11 @@ export class ReviewGuard {
       if(task.reviewStale || task.resultStale)return {status:'stale',reason:'审查或前置结果已过期。'};
       const target=this.binding(scope,batch,task);
       if(!target || !bindings.has(target.key))return {status:'unverified',reason:'审查尚未完成或关联的轮次、实例或目录已变化。'};
+      for(const parent of target.chain){
+        const checked=scans.get(parent.dir);
+        if(!checked)return {status:'unverified',reason:'无法核实上游代码版本。'};
+        if(checked.version!==parent.ref.version)return {status:'stale',reason:'继承的上游代码已变化。'};
+      }
       const scan=scans.get(target.dir);
       if(!scan)return {status:'unverified',reason:busy?'已有核验正在进行。':
         budget.aborted?'本次核验超时。':'无法完整核验审查目录。'};

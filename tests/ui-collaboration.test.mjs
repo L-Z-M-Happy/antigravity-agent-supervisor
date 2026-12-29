@@ -279,3 +279,23 @@ panelTest('group counts use decimal K, M and B, promote rounded units and retain
     check(label.innerText.includes('1.23B tokens') && label.title==='1,234,567,890 tokens','inconsistent stats');
   }
 });
+
+panelTest('stale inherited worktree blocks resubmission and both merge buttons but keeps the discard preview',async ({
+  $,state,task,show,flush,click,check,input,get,
+})=>{
+  const config={executor:'codex',model:'cx',mode:'write',role:'develop',permission:'native',agent:'',
+    codexSandbox:'workspace-write',codexApproval:'on-request',workspace:'worktree',settingsRevision:1,schemaVersion:2};
+  const item={id:'b',dispatchId:'b2',instanceId:'v2',status:'failed',title:'Build',
+    prompt:'',dependsOn:['a'],codeFrom:'a',config,turnCount:2,resultStale:true,workspaceKind:'worktree'};
+  const b={batchId:'g',title:'Test',revision:5,createdMs:1,stopped:false,status:'failed',totalTokens:5,tasks:[item]};
+  state.tasks=[{...task,dispatchId:item.dispatchId,instanceId:item.instanceId,status:item.status,workspaceKind:'worktree',
+    nativeSessionId:'old',batchId:'g',batchMemberId:item.id,automation:config,mode:'write',title:item.title,resultStale:true}];
+  state.batches=[b];state.batch=b;show();await flush();delete state.batch;
+  check(!$('[data-batch-action=retry]'),'offered unsafe retry');
+  click('.batch-text[data-id=b] [data-batch-action=view]');await flush();
+  input('#composer-input','continue');
+  check($('#composer-send').disabled && $('#composer-guard').innerText.includes('重新派单'),'stale input enabled');
+  check($('[data-wt-act=preview]').disabled && !$('[data-wt-act=preview_discard]').disabled,'worktree controls');
+  click('#tab-diff');await flush();
+  check($('[data-wt-act=preview]').disabled && !get('apply_worktree').length,'diff merge enabled');
+});

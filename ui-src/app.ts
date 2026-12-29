@@ -2023,12 +2023,21 @@ function draftTargetMatches(d: ComposerDraft, task: DispatchRecord | null): bool
     t.workdir === task?.workdir && t.mode === task?.mode && (!t.session || t.session === task?.nativeSessionId);
 }
 
+function staleCheckout(task:DispatchRecord | null) {
+  if(!task || task.reviewTarget || task.workspaceKind!=='worktree')return false;
+  const member=memberOf(task)?.member;
+  return !!(task.resultStale || member?.resultStale || (member?.codeFrom && !task.codeSource));
+}
+
+const handoffWarning='上游代码已变化或无法核实。请保留工作树中的改动，核对来源后重新派单。';
+
 function composerBlock(task: DispatchRecord | null): string {
   if (!state) return '';
   if (inOverview()) return '请进入具体成员会话后再发送。';
   const member=memberOf(task);
   if (composerMode === 'auto' && task) {
     if (task.memberQueued) return '本轮正在排队，请等待启动或撤销本轮。';
+    if (staleCheckout(task)) return handoffWarning;
     if (member?.group.stopped || (member?.group.status==='aborted' && member.group.stopped!==false)) return '此组已停止。请核对已有改动，切换到新会话后再派单。';
     if (task.reviewTarget && !member) return '此审查的任务组已移除，请新建审查。';
     if (task.reviewStale || member?.member.reviewStale) return member ? '审查对象已变化，请返回协作安排复审。' : '审查已过期，请重新发起审查。';
@@ -3763,7 +3772,7 @@ function renderTasksTab(container: HTMLElement): void {
   const diffTotal = taskDiffCount(task);
   const isWorktreeActionable = task.workspaceKind === 'worktree' && !task.reviewTarget && !task.memberQueued && task.status !== 'running';
   const worktreeBtns = isWorktreeActionable
-    ? `<button type="button" class="btn sm subtle" data-wt-act="preview" data-wt-id="${esc(task.dispatchId)}">预览合回</button>
+    ? `<button type="button" class="btn sm subtle" data-wt-act="preview" data-wt-id="${esc(task.dispatchId)}" ${staleCheckout(task)?'disabled':''}>预览合回</button>
        <button type="button" class="btn sm danger" data-wt-act="preview_discard" data-wt-id="${esc(task.dispatchId)}">清理 Worktree</button>`
     : '';
 
@@ -3789,7 +3798,7 @@ function renderTasksTab(container: HTMLElement): void {
       }
     </div>
     ${reviewOrigin(task)}
-    ${resultStale && !outdated ? '<div class="diff-warning" role="alert">前置结果已更新，旧回复仅供参考。请在前置任务完成后追问本成员重新核对。</div>' : ''}
+    ${staleCheckout(task) ? '<div class="diff-warning" role="alert">'+handoffWarning+'</div>' : resultStale && !outdated ? '<div class="diff-warning" role="alert">前置结果已更新，旧回复仅供参考。请在前置任务完成后追问本成员重新核对。</div>' : ''}
     ${outdated ? '<div class="diff-warning" role="alert">代码已更新，本轮审查已过期。'+
       (member && member.group.status!=='aborted'?'请返回协作安排复审。':'请重新发起审查。')+'</div>' : ''}
     ${task.memberQueued ? `<div class="review-origin">${esc(member?.member.currentStep || member?.group.message || '等待审查结束或并发空位，启动后可继续追加消息。')}</div>` : ''}
@@ -4323,11 +4332,12 @@ function renderDiffTab(container: HTMLElement, cardsOnly = false): void {
   };
   const wtApply =
     task?.workspaceKind === 'worktree' && !task.reviewTarget && !task.memberQueued && task.status !== 'running'
-      ? `<button type="button" class="btn sm primary" data-wt-act="preview" data-wt-id="${esc(task.dispatchId)}">预览合回</button>`
+      ? `<button type="button" class="btn sm primary" data-wt-act="preview" data-wt-id="${esc(task.dispatchId)}" ${staleCheckout(task)?'disabled':''}>预览合回</button>`
       : '';
 
   const toolbar = `<div class="card">
     ${task?.reviewTarget ? reviewOrigin(task) : ''}
+    ${staleCheckout(task) ? '<div class="diff-warning" role="alert">'+handoffWarning+'</div>' : ''}
     ${task && (task.reviewStale || memberOf(task)?.member.reviewStale) ? '<div class="diff-warning">代码已更新，审查结论已过期。</div>' : ''}
     <div class="diff-toolbar">
       <strong>${workspace || !task ? '当前工作区' : task.status === 'running' ? '本轮变更' : '本轮结束快照'}</strong>

@@ -311,7 +311,14 @@ export interface ReviewTarget {
   turn: number;
 }
 
+// Bound to the inherited checkout, not to the last (possibly unsent) prompt.
+export interface CodeSource extends ReviewTarget {
+  batchId: string;
+  tree: string;
+}
+
 export interface TurnMetadata {
+  codeSource?: CodeSource;
   batchMemberId?: string;
   effectiveSandbox?: CodexSandbox;
   effectiveApproval?: CodexApproval;

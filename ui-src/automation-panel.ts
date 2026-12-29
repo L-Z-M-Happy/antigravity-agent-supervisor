@@ -889,7 +889,7 @@ function groupPanel(api:PanelApi) {
           :item.status==='queued'?item.currentStep || (blocking.length?'等待 '+blocking.map(id=>jobNumber(batch,id)).join('、')+' 完成'
             :batch.message||(batch.serializeWrites && config.mode==='write' && batch.tasks.some(t=>t.config.mode==='write'&&['running','starting'].includes(t.status))?'等待上一项写入完成':'等待并发空位'))
           :item.status==='running'?item.currentStep||'正在执行'
-          :item.resultStale?'前置结果已更新，请进入对话重新核对':item.status==='completed'?item.result||'任务已完成'
+          :item.resultStale?(item.codeFrom?'上游代码已变化，请保留改动后重新派单':'前置结果已更新，请进入对话重新核对'):item.status==='completed'?item.result||'任务已完成'
           :item.error||'';
         line.append(header);
         if(plan && item.prompt && item.prompt!==jobName(item)){
@@ -972,7 +972,7 @@ function groupPanel(api:PanelApi) {
         buttons.append(control('stop','停止全部',()=>review(target,'stop'),'danger'));
       }else{
         buttons.append(control('dismiss','移除任务组',()=>review(target,'dismiss')));
-        if(batch.status==='failed' && !needsReview(batch))buttons.append(control('retry','重试失败项',()=>review(target,'retry'),'primary'));
+        if(batch.status==='failed' && !needsReview(batch) && !batch.tasks.some(t=>t.codeFrom && t.resultStale))buttons.append(control('retry','重试失败项',()=>review(target,'retry'),'primary'));
       }
       controls.append(error,buttons);
       node.append(controls);

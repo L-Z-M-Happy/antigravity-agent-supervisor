@@ -95,7 +95,7 @@ export class BatchStore {
 
   get(id: string): Group | undefined {
     const row = this.db.prepare('SELECT snapshot FROM task_batches WHERE batch_id=?').get(id);
-    return row ? JSON.parse(String(row.snapshot)) : undefined;
+    return row ? this.decode(row.snapshot) : undefined;
   }
 
   list(scope?: BatchScope): Group[] {
@@ -103,11 +103,21 @@ export class BatchStore {
       ? this.db.prepare(`SELECT snapshot FROM task_batches WHERE conversation_id=? AND cwd=?
           ORDER BY active DESC,updated_ms DESC,rowid DESC LIMIT 16`).all(scope.conversationId,scope.cwd)
       : this.db.prepare('SELECT snapshot FROM task_batches WHERE active=1 ORDER BY updated_ms,rowid').all();
-    return rows.map(row=>JSON.parse(String(row.snapshot)));
+    return rows.map(row=>this.decode(row.snapshot));
   }
 
   isBusy(): boolean {
     return !!this.db.prepare('SELECT 1 FROM task_batches WHERE active=1 LIMIT 1').get();
+  }
+
+  private decode(snapshot:unknown):Group {
+    const g=JSON.parse(String(snapshot)) as Group;
+    // v1.3.9 sometimes marked an unstarted writer as a stale reviewer.
+    for(const t of g.tasks)if(t.reviewStale && !t.reviewOf && t.config.mode==='write' && !t.instanceId) {
+      delete t.reviewStale;
+      if(g.status==='failed')g.message='代码交接中断，请核对上游版本后重试。';
+    }
+    return g;
   }
 
   private clearOldHistory() {
@@ -133,7 +143,7 @@ export class BatchStore {
 
   state(id:string) {
     const row = this.db.prepare(`SELECT conversation_id,source_cwd,instance_id,status,
-      substr(error,1,360) error,tokens_json,turn_meta,workspace_kind,workdir FROM dispatches WHERE dispatch_id=?`).get(id);
+      substr(error,1,360) error,tokens_json,turn_meta,workspace_kind,workdir,batch_id,mode,base_commit,worktree_identity FROM dispatches WHERE dispatch_id=?`).get(id);
     if (!row) return;
     const meta:TurnMetadata=JSON.parse(String(row.turn_meta || '{}'));
     let tokens = 0;
@@ -141,7 +151,8 @@ export class BatchStore {
     return {
       conversationId:String(row.conversation_id), sourceCwd:String(row.source_cwd),
       instanceId:String(row.instance_id), status:row.status as TaskStatus, tokens,
-      error:String(row.error || ''),meta,workdir:String(row.workdir),workspaceKind:row.workspace_kind as WorkspaceKind,
+      batchId:String(row.batch_id),mode:String(row.mode),baseCommit:String(row.base_commit),
+      worktreeIdentity:String(row.worktree_identity),error:String(row.error || ''),meta,workdir:String(row.workdir),workspaceKind:row.workspace_kind as WorkspaceKind,
     };
   }
 
@@ -529,7 +540,7 @@ export class BatchManager {
     if(t.reviewStale || parent.reviewStale)throw new Error('审查已过期，请在协作总览重新审查。');
     const waiting = this.waitingOnInput(g,t);
     if (!waiting) this.dependencies(g,t);
-    if (t.codeFrom && (t.resultStale || parent.resultStale)) {
+    if (t.codeFrom && (!parent.codeSource || t.resultStale || parent.resultStale)) {
       throw new Error('前置代码已更新，原工作树未同步，请核对改动后重新派单。');
     }
     const actual=this.rows.state(parent.dispatchId);
@@ -583,6 +594,7 @@ export class BatchManager {
       t.status='pending';
       t.currentStep=reason;
       t.deferred=true;
+      this.assertNoWaitCycle(g);
     }else this.replaceOutput(g,t);
     g.status='running';
     delete g.message;
@@ -659,7 +671,7 @@ export class BatchManager {
     if(this.waitingOnInput(g,t))throw new CapacityChanged('等待前置任务结束');
     this.dependencies(g,t);
     if(t.codeFrom && t.prior && this.rows.state(t.prior.dispatchId)?.meta.resultStale)
-      throw new Error('前置代码已更新，请核对原工作树后重新派单。');
+      throw new DependencyChanged('前置代码已更新，请核对原工作树后重新派单。');
     this.verifyReview(g,t,rec.reviewTarget);
     this.replaceOutput(g,t);
     t.status='running';
@@ -699,7 +711,7 @@ export class BatchManager {
 
   // Invoked by the coordinator in the dispatch insertion / pending approval
   // transaction, after slow CLI lookups and before spawning any writer.
-  assertCanLaunch(dispatchId:string,batchId:string,instanceId:string,target?:ReviewTarget):void {
+  assertCanLaunch(dispatchId:string,batchId:string,instanceId:string,target?:ReviewTarget,seed?:ReviewTarget):void {
     const g=this.rows.get(batchId);
     const t=g?.tasks.find(t=>t.dispatchId===dispatchId);
     if (this.closed || !g || !t || t.stopping || !instanceId || g.removed || g.withdrawn || g.status==='stopping' || !alive(g.pid,g.birth) ||
@@ -716,16 +728,45 @@ export class BatchManager {
     this.dependencies(g,t);
     this.verifyReview(g,t,target);
     if(target)t.reviewTurn=target.turn;
+    if(seed) {
+      const writer=g.tasks.find(w=>w.id===seed.memberId);
+      if(t.config.mode!=='write' || t.config.workspace==='in-place' || writer?.instanceId!==seed.instanceId ||
+          writer.dispatchId!==seed.dispatchId || writer.status!=='completed' || writer.resultStale)
+        throw new DependencyChanged('工作树交接期间前置版本已变化。');
+      t.codeFrom=seed.memberId;
+    }
     t.instanceId=instanceId;
     t.runner=this.owner;
     this.rows.save(g);
     this.wake();
   }
 
-  private waitingOnInput(g:Group,t:Task):boolean {
-    return g.tasks.some(dep=>t.dependsOn.includes(dep.id) &&
+  // A write waits for previously queued readers. Include those reverse
+  // edges when admitting a follow-up, inside the child insert transaction.
+  private assertNoWaitCycle(g:Group):void {
+    const queued=g.tasks.filter(t=>t.deferred && !t.stopping);
+    const visiting=new Set<string>(), seen=new Set<string>();
+    const visit=(t:Task)=>{
+      if(seen.has(t.id))return;
+      if(visiting.has(t.id))throw new Error('这条追问会导致循环等待，未加入队列。请等现有追问结束再发送。');
+      visiting.add(t.id);
+      for(const dep of queued) {
+        if(this.waitsFor(t,dep) || (t.config.mode==='write' && dep.reviewOf===t.id))visit(dep);
+      }
+      visiting.delete(t.id);
+      seen.add(t.id);
+    };
+    queued.forEach(visit);
+  }
+
+  private waitsFor(t:Task,dep:Task):boolean {
+    return t.dependsOn.includes(dep.id) &&
       !(dep.deferred && t.reviewOf===dep.id && t.instanceId) &&
-      ['pending','queued','starting','running'].includes(dep.status));
+      ['pending','queued','starting','running'].includes(dep.status);
+  }
+
+  private waitingOnInput(g:Group,t:Task):boolean {
+    return g.tasks.some(dep=>this.waitsFor(t,dep));
   }
 
   private dependencies(g:Group,t:Task): Dependency[] {
@@ -769,11 +810,13 @@ export class BatchManager {
       g.status=g.tasks.every(t=>t.status==='completed') ? 'completed'
         : g.status!=='stopping' && !g.withdrawn && g.tasks.some(t=>t.status==='failed'||t.blockedByReview) ? 'failed' : 'aborted';
       if (g.status==='completed') {
-        if(g.tasks.some(t=>t.reviewStale))g.message='代码已变化，请重新审查。';
+        if(g.tasks.some(t=>t.codeFrom && t.resultStale))g.message='前置代码已更新，请保留工作树并重新派单。';
+        else if(g.tasks.some(t=>t.reviewStale))g.message='代码已变化，请重新审查。';
         else if(g.tasks.some(t=>t.resultStale))g.message='前置结果已更新，请进入标记的成员对话重新核对。';
         else delete g.message;
       }
-      if (g.status==='failed') g.message=g.tasks.some(t=>t.reviewStale)
+      if (g.status==='failed') g.message=g.tasks.some(t=>t.codeFrom && t.resultStale)
+        ? '前置代码已更新，请保留已有改动，核对来源后重新派单。' : g.tasks.some(t=>t.reviewStale)
         ? '代码已变化，复审前暂停后续任务。' : g.tasks.some(t=>t.status==='failed' && t.continuation)
           ? '追问失败，请进入原成员会话核对后重新发送。' : '部分任务失败。仅重试失败的成员及其受阻的下游任务。';
       if (g.status==='aborted' && !g.silentStop && !g.withdrawn && !g.removed && g.tasks.some(t=>t.status==='completed')) {
@@ -1035,7 +1078,7 @@ export class BatchManager {
       },scopeOf(group),deps);
     } catch(err) {
       deferred=err instanceof CapacityChanged;
-      stale=err instanceof ReviewChanged;
+      stale=!!task.reviewOf && err instanceof ReviewChanged;
       blocked=err instanceof DependencyChanged;
       failure=String(err instanceof Error ? err.message : err).slice(0,360);
     }

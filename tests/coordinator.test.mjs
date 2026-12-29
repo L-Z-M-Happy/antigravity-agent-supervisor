@@ -1541,6 +1541,8 @@ test('automated worktree follow-ups require the original checkout even when its 
   assert.match(rec.worktreeIdentity,/^[a-f0-9]{64}$/);
   assert.equal(store.getDispatch('restored').worktreeIdentity,rec.worktreeIdentity);
   done('restored');
+  await wait(()=>c.automation.batches.get(scope,batch.batchId).status==='completed');
+  assert.ok(store.getDispatch('restored').outputVersion);
 });
 
 test('worktree registration persists through pending confirmation, a second store and a fork',async t=>{
@@ -2473,4 +2475,152 @@ test('old OpenCode revert preview cannot be staged in a replacement project',asy
   fs.mkdirSync(cwd);git(cwd,'init','-q');
   await assert.rejects(call('stage',preview),/项目目录/);
   assert.equal(wire.stages,0);
+});
+
+// Real scheduler, SQLite, Git and prompt checks with disposable CLI handles.
+function developer(id,dependsOn=[],workspace) {
+  return {id,executor:'codex',mode:'write',prompt:'work '+id,options:{role:'develop',workspace},dependsOn,allowAfterCompletion:true};
+}
+function observer(id,dependsOn=[],reviewOf) {
+  return {id,executor:'codex',mode:'read-only',prompt:'read '+id,options:{role:reviewOf?'review':'plan'},dependsOn,reviewOf};
+}
+async function relayFixture(t,tasks,n=2) {
+  const f=automationFixture(t,{maxConcurrent:n});
+  const {c,scope,turns,done,write,wait}=f;
+  const state=()=>c.automation.batches.get(scope,'relay');
+  const member=id=>state().tasks.find(x=>x.id===id);
+  const act=(action,opts={})=>c.automation.control(scope,'relay',action,state().revision,opts);
+  await c.automation.submit(scope,{batchId:'relay',title:'Relay',notifyParent:true,tasks});
+  await act('approve');
+  const turn=id=>turns.get(member(id).dispatchId);
+  const running=async id=>{
+    await wait(()=>turn(id)&&member(id).status==='running');
+    assert.notEqual(await turn(id).opts.assertBeforePrompt?.(),false);
+    return turn(id).opts.workdir;
+  };
+  const complete=async (id,edit)=>{
+    const dir=await running(id);
+    if(edit)write('main.txt',edit,dir);
+    done(member(id).dispatchId,id+' result');
+    await wait(()=>member(id).status==='completed');
+    return dir;
+  };
+  const settle=()=>wait(()=>['completed','failed','aborted'].includes(state().status));
+  const follow=(id,next)=>f.follow(member(id).dispatchId,next);
+  return {...f,state,member,act,turn,running,complete,settle,follow};
+}
+
+test('a failed deferred handoff stays stale on resubmission and final review',async t=>{
+  const f=await relayFixture(t,[developer('a'),developer('b',['a']),observer('r',['b'],'b')],1);
+  await f.complete('a','v1');const b=await f.complete('b');await f.complete('r');await f.settle();
+  await f.submit('busy',{mode:'read-only'});
+  await f.follow('a','a2');await f.follow('b','b2');f.done('busy');
+  await f.complete('a','v2');await f.settle();
+  assert.equal(f.member('b').status,'failed');
+  await assert.rejects(f.follow('b','b3'),/前置代码|上游/);
+  assert.equal(f.turns.has('b3'),false);
+  assert.equal(f.read('main.txt',b),'v1');
+  const checked=await f.c.reviews.verify(f.scope,f.state,()=>{});
+  assert.notEqual(checked.reviewsVerified,true);
+});
+
+test('a superseded upstream invalidates an outstanding merge preview and a new one',async t=>{
+  const f=await relayFixture(t,[developer('a'),developer('b',['a'])]);
+  await f.complete('a','one');await f.complete('b','B-on-one');await f.settle();
+  const id=f.member('b').dispatchId;
+  const pre=f.c.applyWorktreeChanges(id,'preview',f.scope);assert.ok(pre.fingerprint);
+  await f.follow('a','a2');await f.complete('a','two');await f.settle();
+  assert.ok(f.member('b').resultStale);
+  assert.equal(f.c.applyWorktreeChanges(id,'apply',f.scope,pre.fingerprint).ok,false);
+  assert.ok(!f.c.applyWorktreeChanges(id,'preview',f.scope).fingerprint);
+  assert.equal(f.read('main.txt'),'base\n');
+});
+
+test('mixed auto and in-place never start on main after unexpected upstream isolation',async t=>{
+  const f=await relayFixture(t,[developer('a'),developer('b',['a'],'in-place')]);
+  await f.submit('occupy',{mode:'write',fromUi:true,workspaceMode:'in-place'});
+  const a=await f.running('a');assert.notEqual(a,f.cwd);
+  f.done('occupy');await f.complete('a','from-a');
+  await f.wait(()=>!!f.turn('b')||f.state().status==='failed');
+  assert.ok(!f.turn('b'));assert.match(f.member('b').error,/原地|实际工作/);
+  assert.equal(f.read('main.txt'),'base\n');
+});
+
+test('a fresh re-review authorizes the exact updated checkout for the unstarted downstream writer',async t=>{
+  const f=await relayFixture(t,[developer('a'),observer('r',['a'],'a'),developer('b',['r'])]);
+  const a=await f.complete('a','v1');await f.running('r');
+  f.write('main.txt','v2',a);f.done(f.member('r').dispatchId);await f.settle();
+  assert.ok(f.member('r').reviewStale);
+  await f.act('rereview',{taskId:'r'});
+  const r=await f.complete('r');assert.equal(f.read('main.txt',r),'v2');
+  await f.wait(()=>!!f.turn('b')||f.state().status==='failed');
+  assert.ok(f.turn('b'),f.member('b').error);
+  const b=await f.complete('b');assert.notEqual(a,b);assert.equal(f.read('main.txt',b),'v2');
+});
+
+test('combined review and dependency wait cycle rejects only the last follow-up',async t=>{
+  const f=await relayFixture(t,[developer('a'),observer('p',['a']),observer('r',['a','p'],'a')],1);
+  for(const id of ['a','p','r'])await f.complete(id);await f.settle();
+  await f.submit('busy',{mode:'read-only'});
+  for(const id of ['p','r'])assert.equal((await f.follow(id,id+'2')).status,'pending');
+  await assert.rejects(f.follow('a','a2'),/循环等待/);
+  assert.equal(f.store.getDispatch('a2'),null);
+  f.done('busy');await f.complete('p');await f.complete('r');await f.settle();
+  assert.equal(f.state().status,'completed');
+});
+
+test('a mode-only change survives handoff, preview and apply with core.filemode disabled',async t=>{
+  const f=await relayFixture(t,[developer('a'),developer('b',['a'])]);
+  const a=await f.running('a');git(a,'config','core.filemode','false');
+  fs.chmodSync(path.join(a,'main.txt'),0o755);await f.complete('a');
+  const b=await f.complete('b');await f.settle();
+  assert.ok(fs.statSync(path.join(b,'main.txt')).mode&0o100);
+  const discard=f.c.applyWorktreeChanges(f.member('a').dispatchId,'preview_discard',f.scope);
+  assert.ok(discard.files?.some(x=>x.path==='main.txt') || !discard.fingerprint);
+  const id=f.member('b').dispatchId;
+  const pre=f.c.applyWorktreeChanges(id,'preview',f.scope);
+  assert.ok(pre.fingerprint,pre.message);
+  const res=f.c.applyWorktreeChanges(id,'apply',f.scope,pre.fingerprint);
+  assert.ok(res.ok,res.message);assert.ok(fs.statSync(path.join(f.cwd,'main.txt')).mode&0o100);
+  assert.equal(git(f.cwd,'config','core.filemode').trim(),'false');
+});
+
+test('a manual upstream edit invalidates transitive approval and merge even after opening another store',async t=>{
+  const f=await relayFixture(t,[developer('a'),developer('b',['a']),developer('c',['b']),observer('r',['c'],'c')]);
+  const a=await f.complete('a','first');await f.complete('b','second');
+  const c=await f.complete('c','third');assert.equal(await f.complete('r'),c);await f.settle();
+  const verify=()=>f.c.reviews.verify(f.scope,f.state,()=>{});
+  assert.equal((await verify()).reviewsVerified,true);
+  const id=f.member('c').dispatchId;
+  const pre=f.c.applyWorktreeChanges(id,'preview',f.scope);
+  assert.ok(pre.fingerprint,pre.message);
+  f.write('main.txt','outside edit',a);
+  assert.equal((await verify()).reviewsVerified,false);
+  assert.equal(f.c.applyWorktreeChanges(id,'apply',f.scope,pre.fingerprint).ok,false);
+  const other=new SupervisorStore(f.store.dataDir);
+  const remote=new SupervisorCoordinator(other);
+  try {
+    assert.equal(other.getDispatch(id).codeSource.memberId,'b');
+    assert.equal(remote.applyWorktreeChanges(id,'preview',f.scope).ok,false);
+  } finally { await remote.shutdown();other.close(); }
+  assert.equal(f.read('main.txt'),'base\n');
+});
+
+test('writer with a changed source and no reviewer is retryable after the source is renewed',async t=>{
+  const f=await relayFixture(t,[developer('a'),observer('gate'),developer('b',['a','gate'])]);
+  const a=await f.complete('a','one');f.write('main.txt','manual',a);await f.complete('gate');await f.settle();
+  assert.equal(f.member('b').status,'failed');assert.ok(!f.member('b').reviewStale);
+  await f.follow('a','a2');await f.complete('a','two');await f.settle();
+  await f.act('retry');
+  const b=await f.complete('b');assert.equal(f.read('main.txt',b),'two');
+});
+
+test('runtime auto isolation feeds an independent downstream Worktree when a third writer requires in-place',async t=>{
+  const f=await relayFixture(t,[developer('a'),developer('b',['a'],'worktree'),developer('c',[],'in-place')]);
+  await f.submit('other',{mode:'write',fromUi:true,workspaceMode:'in-place'});
+  const a=await f.running('a');assert.notEqual(a,f.cwd);
+  f.done('other');await f.complete('a','from-a');
+  const b=await f.complete('b');assert.equal(f.read('main.txt',b),'from-a');
+  assert.equal(f.member('b').codeFrom,'a');assert.notEqual(a,b);
+  assert.equal(await f.complete('c'),f.cwd);await f.settle();
 });
