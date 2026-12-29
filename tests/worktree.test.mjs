@@ -367,3 +367,20 @@ test('directory replacement cannot follow a substituted symlink', () => {
   assert.equal(read('elsewhere/source.txt'),'base\n');
   assert.ok(fs.lstatSync(path.join(main,'tracked')).isSymbolicLink());
 });
+
+for (const filter of [false,true]) test('discard rejects physical changes hidden by '+(filter?'clean filter':'case folding'),()=>{
+  const f=fixture();
+  if(filter){
+    git(f.wt,'config','filter.nooutputs.clean',"sed '/^output=/d'");
+    const attr=git(f.wt,'rev-parse','--path-format=absolute','--git-common-dir').trim()+'/info/attributes';
+    fs.writeFileSync(attr,'a.txt filter=nooutputs\n');
+  }else git(f.wt,'config','core.ignoreCase','true');
+  const original=f.act('preview_discard');
+  assert.ok(original.fingerprint);
+  const file=filter?'a.txt':'A.txt';
+  f.write(file,filter?'initial\noutput=unique\n':'unique\n');
+  const after=f.act('preview_discard');
+  assert.ok(!after.fingerprint);
+  assert.equal(f.act('discard',original.fingerprint).ok,false);
+  assert.match(f.read(file,f.wt),/unique/);
+});

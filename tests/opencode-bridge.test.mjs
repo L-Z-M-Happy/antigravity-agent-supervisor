@@ -30,7 +30,7 @@ function setup(t) {
   const bridge = new OpenCodeBridge();
   const calls = [];
   const fixture = {
-    bridge, calls, models: [], session: { id: sid, location: { directory: workdir }, time: {} },
+    bridge, calls, usage: [], models: [], session: { id: sid, location: { directory: workdir }, time: {} },
     inbox: [], history: [], diffs: [], warnings: [], events: [], texts: [], plans: [], questions: [], resolved: [], ready: [], done: [],
     emit: (type, data = {}, meta = {}) => bridge.handleSseBlock('data: ' + JSON.stringify({
       type, ...meta, data: { sessionID: sid, ...data },
@@ -40,6 +40,7 @@ function setup(t) {
         dispatchId: 'd1', prompt: 'fixture', title: 'title', workdir, mode: 'write', ...opts,
       }, {
         onSessionReady: (...args) => fixture.ready.push(args),
+        onUsage:(ctx,tokens)=>fixture.usage.push({ctx,tokens}),
         onModel: (...args) => fixture.models.push(args),
         onEvent: (e) => fixture.events.push(e),
         onDiffs: files => fixture.diffs.push(files),
@@ -516,11 +517,20 @@ test('native cleanup protects a live or referenced tree and does not override an
   t.after(() => db.close());
   db.exec(`
     CREATE TABLE session_v2 (id TEXT PRIMARY KEY,parent_id TEXT,time_busy INTEGER,time_idle INTEGER);
-    INSERT INTO session_v2 VALUES('parent',NULL,100,101),('protected','parent',100,99),('leaf','protected',NULL,NULL)
+    ALTER TABLE session_v2 ADD COLUMN revert TEXT;
+    CREATE TABLE session_inbox(session_id TEXT);
+    INSERT INTO session_v2(id,parent_id,time_busy,time_idle) VALUES('parent',NULL,100,101),('protected','parent',100,99),('leaf','protected',NULL,NULL)
   `);
   const ids=()=>db.prepare('SELECT id FROM session_v2 ORDER BY id').all().map(r=>r.id);
   assert.ok((await b.deleteNativeSession('parent',()=>true)).error);
   db.exec('UPDATE session_v2 SET time_idle=101');
+  for(const condition of ["INSERT INTO session_inbox VALUES('leaf')","UPDATE session_v2 SET revert='{}' WHERE id='leaf'"]){
+    db.exec(condition);
+    assert.ok(b.pendingNativeSessions().has('parent'));
+    assert.ok((await b.deleteNativeSession('parent',()=>true)).error);
+    assert.equal(ids().length,3);
+    db.exec('DELETE FROM session_inbox; UPDATE session_v2 SET revert=NULL');
+  }
   assert.ok((await b.deleteNativeSession('parent',()=>false)).error);
   b.isServerAlive=()=>true;
   let attempts=0;
@@ -777,4 +787,53 @@ test('compacted text segments preserve order, corrections and final native repla
   f.emit('session.execution.succeeded');await flush();
   assert.equal(f.done[0].text,'first\ncorrected text\n\nlatest native answer');
   assert.equal(f.bridge.sessionListeners.size,0);
+});
+
+test('usage should not be overwritten with context', async t=>{
+ const f=setup(t);
+ f.bridge.getSessionContextUsage=async()=>({usedTokens:18000,lastOutput:80,lastReasoning:10,cacheRead:0,cacheWrite:0});
+ await f.start();
+ f.emit('session.usage.updated',{tokens:{input:1000,output:80,reasoning:10,cache:{read:0,write:0}},cost:0.035});
+ await flush();
+ f.emit('session.execution.succeeded'); await flush();
+ assert.equal(f.usage.at(-1).tokens.total,1090); assert.equal(f.usage.at(-1).tokens.costUsd,0.035); assert.equal(f.usage.at(-1).tokens.input,1000);
+});
+
+test('priority receipt lost, existing queued input delivered last', async t=>{
+ const f=setup(t);const h=await f.start();
+ const api=f.bridge.apiRequest;
+ let queued, urgent, queries=0;
+ f.bridge.apiRequest=async(method,url,body)=>{
+  if(url.endsWith('/prompt')){
+   if(body.delivery==='queue'){queued=body.id;return {data:{id:queued,sessionID:sid}};}
+   urgent=body.id;throw Error('timeout');
+  }
+  if(urgent&&url.endsWith('/message/'+urgent)){queries++;return {data:f.history.find(m=>m.id===urgent)};}
+  return api(method,url,body);
+ };
+ await h.steer('later','queue');
+ await assert.rejects(h.steer('first','steer'),/待核实/);
+ const now=Date.now();
+ f.history=[{type:'user',id:'msg_user',time:{created:1}},{type:'user',id:urgent,time:{created:now}},{type:'user',id:queued,time:{created:now+1}}];
+ f.inbox=[];f.session.time={busy:now+1,idle:now+5};f.session.outcome='succeeded';
+ f.emit('session.execution.succeeded');await flush();
+ for(let i=0;i<10;i++)await f.tick();
+ assert.ok(queries>0);
+ assert.equal(f.done[0]?.status,'completed');
+ assert.equal(f.bridge.getResourceState().busy,false);
+});
+
+test('OpenCode resume deducts prior session counters and separates context from usage',async t=>{
+  const f=setup(t);
+  f.session.tokens={input:1000,output:90,cache:{read:10,write:20}};
+  f.session.cost=0.03;
+  await f.start({resumeSessionId:sid});
+  f.session.tokens={input:2000,output:180,cache:{read:20,write:40}};
+  f.session.cost=0.06;
+  f.bridge.getSessionContextUsage=async()=>({usedTokens:32000});
+  f.emit('session.execution.succeeded');await flush();
+  const last=f.usage.at(-1);
+  assert.equal(last.tokens.total,1120);
+  assert.equal(last.tokens.costUsd,0.03);
+  assert.equal(last.ctx.usedTokens,32000);
 });

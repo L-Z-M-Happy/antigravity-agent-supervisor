@@ -345,12 +345,14 @@ export class UpdateService {
       // Only preview and supervisor upgrades require the GitHub REST API.
       const needsApi = settings.prerelease || (component === 'supervisor' && newer);
       const retryAtMs = Math.max(row?.retryAtMs || 0, needsApi ? apiResume : 0) || undefined;
-      const stale = !!(retryAtMs || row?.error);
       const previous=progress[component];
+      const installed = previous?.phase === 'success' && component === 'supervisor' &&
+        !!latest && previous.installedVersion === latest;
+      const stale = !installed && !!(retryAtMs || row?.error);
       const manualReason=component!=='supervisor' && cliVersionBlock(component,current,latest);
       const available = !stale && newer && !manualReason && previous?.phase!=='success';
       const item:UpdateItem = {component,current,source,latest,available,
-        checkedMs:latest ? row?.checkedMs : undefined, stale:stale || undefined,retryAtMs,
+        checkedMs:latest ? row?.checkedMs : undefined, stale:stale || undefined,retryAtMs:installed ? undefined : retryAtMs,
         notes:release?.notes,releaseUrl:latest ? releaseUrl(component,latest) : undefined,
         error:row?.error,...(stale && previous?.phase==='success' ? {message:'上次更新已完成。'} : previous)};
       if (manualReason) {
@@ -359,7 +361,7 @@ export class UpdateService {
       } else if ((!current || available) && item.phase!=='queued' && item.phase!=='installing') item.blocked = blocked || (!current ? '本机版本未确认，请重新检查。' :
         component === 'supervisor' && !release?.asset ? '该版本没有附带可核验的安装包。' :
         !job && available ? this.blocked(component) : undefined);
-      if (component==='supervisor' && current && (stale || (newer && !release?.asset))) {
+      if (!installed && component==='supervisor' && current && (stale || (newer && !release?.asset))) {
         // A tag is a link for the user, never a substitute for a verified catalog
         // entry. In particular, never combine a new tag with an older digest.
         const hint = row?.manualVersion ?? (retryAtMs || !release?.asset ? latest : null);
@@ -457,7 +459,7 @@ export class UpdateService {
             const archive = await downloadSupervisor(fresh,this.abort.signal);
             const warning=await installSelfUpdate({root:this.root,dataDir:this.store.dataDir,currentVersion:VERSION,
               targetVersion:fresh.version,archive,sha256:fresh.asset.sha256,progress});
-            job.progress[id]={phase:'success',message:`已成功更新至 v${fresh.version}。请重新打开面板，若仍显示旧版本，请在插件管理中重载监管器和通知 Sidecar。`+(warning || '')};
+            job.progress[id]={phase:'success',installedVersion:fresh.version,message:`已成功更新至 v${fresh.version}。请重新打开面板，若仍显示旧版本，请在插件管理中重载监管器和通知 Sidecar。`+(warning || '')};
           } else {
             await this.upgradeCli(id,local[id],fresh.version,progress);
             job.progress[id]={phase:'success',message:'版本和原生接口已验证。'};

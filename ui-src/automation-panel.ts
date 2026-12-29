@@ -242,7 +242,8 @@ function memberWorkspace(batch:BatchView,item:BatchTaskView,live?:DispatchRecord
     :kind?'项目目录'
     :source?'跟随工作区'
     :item.config.mode==='read-only'?'项目目录':workspaces[item.config.workspace];
-  const target=item.reviewOf?'审查 '+key+(item.reviewTurn?' 第 '+item.reviewTurn+' 轮':''):'';
+  const target=item.reviewOf?'审查 '+key+(item.reviewTurn?' 第 '+item.reviewTurn+' 轮':''):
+    item.codeFrom?'继承 '+jobNumber(batch,item.codeFrom)+' 的代码快照':'';
   return {label, path, target, source};
 }
 

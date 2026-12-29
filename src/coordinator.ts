@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { ReviewGuard, type ReviewInput } from './review-guard.js';
 import { CapacityChanged, MemberCancelled, ReviewChanged } from './batches.js';
 import { AutomationService, automationPrompt } from './dispatch-automation.js';
-import { assertProjectIdentity, assertWorktreeIdentity } from './project-identity.js';
+import { projectIdentity, assertProjectIdentity, assertWorktreeIdentity } from './project-identity.js';
 import type { ResolvedAutomation } from './automation-types.js';
 import dgram from 'node:dgram';
 import fs from 'node:fs';
@@ -80,6 +80,7 @@ export interface SubmitDispatchInput {
   batchId?: string;
   batchMemberId?: string;
   review?: ReviewInput;
+  seed?: ReviewInput;
   conversationId: string;
   dispatchId?: string;
   prompt: string;
@@ -221,6 +222,14 @@ function checkInstance(actual?: string, expected?: string): void {
   }
 }
 
+// Worktrees from versions before ordinary source bindings already include
+// the source identity in their verified checkout binding.
+function verifyProject(rec: DispatchRecord): void {
+  if (rec.sourceIdentity) return assertProjectIdentity(rec.sourceCwd,rec.sourceIdentity);
+  if (rec.workspaceKind==='worktree' && rec.worktreeIdentity) return assertWorktreeIdentity(rec);
+  throw new Error('旧派单缺少项目身份，请核对项目目录后新建任务。');
+}
+
 function checkSettings(settings: ChatSettings, expected?: number): void {
   if (expected !== undefined && settings.updatedMs !== expected) {
     throw new Error('当前会话配置已变化，请刷新并核对权限后再发送。');
@@ -344,7 +353,6 @@ export class SupervisorCoordinator {
   private queuedCompactions = new Set<string>();
   private compactingInFlight = new Map<string, string>();
   private pendingCompactionWrites = new Map<string, { save: () => void; timer?: NodeJS.Timeout }>();
-  private lastCwdByConv = new Map<string, string>();
   private workspaceRoots: string[] = [];
   private capabilityRevision = 1;
   private readonly cliRevisions = new Map<Executor,string>();
@@ -505,9 +513,9 @@ export class SupervisorCoordinator {
     if (!cid || cid === '_global' || !isExistingDir(dir)) return;
     const norm = normalizeDirPath(dir);
     if (!norm || isOverbroadOrSystemDir(norm)) return;
-    const kvKey = `explicit_workspace_grants_v2:${cid}`;
-    const existing = this.store.getKV<string[]>(kvKey)?.value || [];
-    const next = [norm, ...existing.filter((p) => typeof p === 'string' && p !== norm)].slice(0, 32);
+    const kvKey = `explicit_workspace_grants_v3:${cid}`;
+    const existing = this.store.getKV<{dir:string;identity:string}[]>(kvKey)?.value || [];
+    const next = [{dir:norm,identity:projectIdentity(norm)}, ...existing.filter(p => p.dir !== norm)].slice(0, 32);
     this.store.setKV(kvKey, next);
   }
 
@@ -533,9 +541,9 @@ export class SupervisorCoordinator {
         }
       }
       // Old implicit grants cannot establish a deliberate opt-in.
-      const userApproved = this.store.getKV<string[]>(`explicit_workspace_grants_v2:${conversationId}`)?.value || [];
+      const userApproved = this.store.getKV<{dir:string;identity:string}[]>(`explicit_workspace_grants_v3:${conversationId}`)?.value || [];
       for (const d of userApproved) {
-        if (typeof d === 'string' && isExistingDir(d)) roots.add(normalizeDirPath(d));
+        try { assertProjectIdentity(d.dir,d.identity); roots.add(d.dir); } catch { /* Replaced or missing project. */ }
       }
     }
     return Array.from(roots).filter(dir => !this.directories.internal(dir));
@@ -728,17 +736,7 @@ export class SupervisorCoordinator {
     return !!dir && isExistingDir(dir) && !isOverbroadOrSystemDir(dir) && !this.directories.internal(dir);
   }
 
-  rememberCwd(conversationId: string, cwd?: string): void {
-    if (this.usableProject(cwd)) {
-      if (this.lastCwdByConv.size >= 256) {
-        const oldest = this.lastCwdByConv.keys().next().value;
-        if (oldest) this.lastCwdByConv.delete(oldest);
-      }
-      this.lastCwdByConv.set(conversationId || '_global', normalizeDirPath(cwd!.trim()));
-    }
-  }
-
-  resolveActiveCwd(conversationId: string, requestedCwd?: string, opts: { remember?: boolean } = {}): string {
+  resolveActiveCwd(conversationId: string, requestedCwd?: string): string {
     const cid = this.resolveConversationId(conversationId);
     if (requestedCwd?.trim() && !isExistingDir(requestedCwd)) {
       throw new Error('指定的工作目录已不存在或不可访问，请重新选择目录。');
@@ -746,7 +744,6 @@ export class SupervisorCoordinator {
     if (isExistingDir(requestedCwd)) {
       this.directories.requireProject(requestedCwd!);
       const resolved = normalizeDirPath(requestedCwd!.trim());
-      if (opts.remember) this.rememberCwd(cid, resolved);
       return resolved;
     }
     const hookCtx = this.readActiveHookContext(cid);
@@ -758,22 +755,11 @@ export class SupervisorCoordinator {
     if (cid !== '_global') {
       const agConv = this.readConversation(cid);
       if (this.usableProject(agConv?.cwd)) return normalizeDirPath(agConv.cwd);
-      const remembered = this.lastCwdByConv.get(cid);
-      if (this.usableProject(remembered)) return normalizeDirPath(remembered!);
-      const recent = this.store.listDispatches({ conversationId: cid, limit: 10, summary: true });
-      for (const r of recent) {
-        // Never fall back to unconfirmed pending (or cancelled-before-start) dispatches' sourceCwd/workdir
-        if (r.status === 'pending' || !r.executor || r.startedMs == null) continue;
-        if (this.directories.internal(r.sourceCwd)) continue;
-        if (this.usableProject(r.sourceCwd)) return normalizeDirPath(r.sourceCwd);
-        if (this.usableProject(r.workdir)) return normalizeDirPath(r.workdir);
-      }
     }
     for (const root of this.workspaceRoots) {
       if (this.usableProject(root)) return normalizeDirPath(root);
     }
-    const fallbackRemembered = this.lastCwdByConv.get(cid);
-    if (this.usableProject(fallbackRemembered)) return normalizeDirPath(fallbackRemembered!);
+    // History can be browsed explicitly. It is never a launch target.
     // The host often starts the MCP process inside the plugin installation.
     return '';
   }
@@ -921,9 +907,6 @@ export class SupervisorCoordinator {
       }
       const safeExplicit = this.assertSafeCwd(explicitDir, conversationId);
       resolvedExplicitCwd = safeExplicit;
-      if (input.fromUi) {
-        this.rememberCwd(conversationId, safeExplicit);
-      }
     }
 
     const activeCwd = resolvedExplicitCwd || this.resolveActiveCwd(conversationId, undefined);
@@ -964,6 +947,7 @@ export class SupervisorCoordinator {
       return this.dispatchReceipt(existing,true);
     }
 
+    const sourceIdentity = auto?.projectIdentity ?? projectIdentity(activeCwd);
     const uploads = input.attachments || [];
     const prompt = input.prompt.trim() ? input.prompt : '请查看本条消息中的附件。';
     const settings = this.store.getChatSettings(conversationId);
@@ -1007,6 +991,7 @@ export class SupervisorCoordinator {
     if (this.store.getDispatch(dispatchId)) return this.submitDispatch({ ...input, conversationId, dispatchId });
     checkSettings(this.store.getChatSettings(conversationId), settings.updatedMs);
     checkDirectory();
+    assertProjectIdentity(activeCwd, sourceIdentity);
     if (normalizeDirPath(activeCwd) !== activeCwd) throw new Error('工作目录已变化，请重新确认。');
     const resumeSessionId = (input.resumeSessionId || '').trim();
     if (resumeSessionId) {
@@ -1051,7 +1036,7 @@ export class SupervisorCoordinator {
 
     const now = Date.now();
     const record: DispatchRecord = {
-      dispatchId, automation:auto, batchId:input.batchId, batchMemberId:input.batchMemberId, sourceIdentity:auto?.projectIdentity,
+      dispatchId, automation:auto, batchId:input.batchId, batchMemberId:input.batchMemberId, sourceIdentity,
       conversationId,
       parentDispatchId: input.parentDispatchId || '',
       requestHash: requestKey,
@@ -1119,8 +1104,17 @@ export class SupervisorCoordinator {
         .listRunningDispatches()
         .filter((d) => d.mode === 'write')
         .map((d) => d.workdir);
+      const seed = input.seed;
+      if (seed) {
+        if (!auto || !input.batchId || effectiveWsMode!=='worktree' || record.mode!=='write' ||
+            seed.workspaceKind!=='worktree' || activeWriteDirs.some(dir=>pathsOverlap(dir,seed.workdir))) {
+          throw new Error('前置工作树正在使用或交接配置已改变。');
+        }
+        assertWorktreeIdentity({...seed,sourceCwd:activeCwd});
+        if (await this.reviews.fingerprint(seed.workdir)!==seed.target.version) throw new ReviewChanged('交接时前置代码已变化。');
+      }
       const plan = planWorkspace({
-        dataDir: this.store.dataDir,
+        seed, dataDir: this.store.dataDir,
         conversationId,
         dispatchId,
         requestedCwd: activeCwd,
@@ -1138,6 +1132,12 @@ export class SupervisorCoordinator {
 
     let attachments: StoredAttachment[];
     try {
+      if(input.seed) {
+        const {workdir,target}=input.seed;
+        const parent=this.store.batchRows.state(target.dispatchId);
+        if (!parent || parent.instanceId!==target.instanceId || parent.workspaceKind!=='worktree' ||
+            await this.reviews.fingerprint(workdir)!==target.version) throw new ReviewChanged('交接时前置代码已变化。');
+      }
       attachments = this.createDispatchWithAttachments(record, uploads, settings);
     } catch (error) {
       if (createdWorktree) {
@@ -1170,6 +1170,7 @@ export class SupervisorCoordinator {
     if (!safeSourceCwd || safeSourceCwd !== rec.sourceCwd || !isExistingDir(safeSourceCwd)) {
       throw new Error('待确认的工作目录已变化，请重新派单。');
     }
+    verifyProject(rec);
     if (!rec.needsWorkspaceConfirmation && !this.isDirAuthorized(safeSourceCwd, rec.conversationId, true)) {
       this.store.updateDispatch(did, d => { d.needsWorkspaceConfirmation = true; });
       throw new Error('工作目录已不在当前授权范围，请核对面板中的目录后重新确认。');
@@ -1342,7 +1343,7 @@ export class SupervisorCoordinator {
     checkSettings(settings, opts.settingsRevision);
     // Single-dispatch overrides apply once. A follow-up uses live sidebar
     // controls, while retaining the original read-only and directory boundary.
-    if (parent.sourceIdentity) assertProjectIdentity(parent.sourceCwd,parent.sourceIdentity);
+    verifyProject(parent);
     const auto = parent.automation?.single ? undefined : parent.automation;
     if (auto) {
       this.automation.check(auto, {conversationId,cwd:parent.sourceCwd});
@@ -1764,6 +1765,7 @@ export class SupervisorCoordinator {
         return {state:'running',message:'该会话正在压缩上下文，请稍候。'};
       }
       assertWorktreeIdentity(latest);
+      verifyProject(latest);
       this.store.assertSessionsFree([latest]);
       if (active && latest.executor === 'codex') {
         this.queuedCompactions.add(did);
@@ -1856,6 +1858,7 @@ export class SupervisorCoordinator {
       if (rec.memberQueued) throw new Error('追问排队中，暂不能分叉。');
       if (rec.workspaceKind === 'discarded') throw new Error('原 Worktree 已清理，无法分叉，请新建会话。');
       assertWorktreeIdentity(rec);
+      verifyProject(rec);
       return {rec,token:this.store.claimSession(rec,'fork')};
     });
     try {
@@ -1920,7 +1923,14 @@ export class SupervisorCoordinator {
       return { ok: true, childDispatchId: child.dispatchId, message: child.message };
     }
     if (rec.mode === 'read-only') throw new Error('只读会话不能执行文件回滚。');
-    if (rec.worktreeIdentity) assertWorktreeIdentity(rec);
+    // Allow resolution of a pre-upgrade staged revert only with its existing
+    // native session, stage ID, file digest and a fresh preview. Never start one.
+    const checkProject = () => {
+      if (rec.sourceIdentity || rec.worktreeIdentity || opts.action==='revert_stage' ||
+          this.store.pendingRevert(sid)?.dispatchId!==did) verifyProject(rec);
+      assertWorktreeIdentity(rec);
+    };
+    checkProject();
     const action = opts.action === 'revert_preview' ? 'preview' : opts.action === 'revert_stage' ? 'stage'
       : opts.action === 'revert_commit' ? 'commit' : 'clear';
     const target = rec.nativeTurnId;
@@ -1946,7 +1956,7 @@ export class SupervisorCoordinator {
     });
     try {
       const authorize = (view: RevertState) => {
-        if (rec.worktreeIdentity) assertWorktreeIdentity(rec);
+        checkProject();
         const held = this.store.pendingRevert(sid);
         if (view.staged !== Boolean(held) || view.messageId !== target ||
             (!view.changes.length && action !== 'clear')) throw new Error('回滚目标已变化，请重新核对。');
@@ -2278,7 +2288,9 @@ export class SupervisorCoordinator {
     const active = range === 'current_chat' ? this.assertSafeCwd(cwd,conversationId) : '';
     const turns = range === 'all_dispatches' ? this.store.listDispatchSummaries() :
       this.store.listDispatchSummaries(conversationId).filter(t => this.matchesConversationAndDir(t,conversationId,active));
-    const plan = planCleanup(this.store,turns);
+    const held = turns.some(t=>t.executor==='opencode' && t.nativeSessionId)
+      ? this.opencode.pendingNativeSessions?.() : undefined;
+    const plan = planCleanup(this.store,turns,held);
     const hash = crypto.createHmac('sha256', this.previewKey);
     hash.update(JSON.stringify([range, conversationId, active || cwd]));
     for (const t of turns) {
@@ -2433,31 +2445,7 @@ export class SupervisorCoordinator {
     const historyScope: 'current' = 'current';
     const query = (opts.query || '').trim().slice(0, 160);
     // A panel may receive the host's installation path before a project is bound.
-    let activeCwd = opts.cwd && this.directories.internal(opts.cwd) ? '' : this.resolveActiveCwd(conversationId, opts.cwd);
-    if (activeCwd && !opts.cwd && !query && conversationId !== '_global') {
-      // When opening the side pane without an explicit cwd, if the conversation's default workspace
-      // directory has 0 tasks while this conversation has active/recent confirmed tasks in another
-      // directory (e.g. plugin development outside workspace), automatically point the view there.
-      const hasInDefault =
-        this.store.listDispatches({
-          conversationId,
-          limit: 5,
-          summary: true,
-          filter: (row) => this.matchesDir(row.sourceCwd || row.workdir || '', activeCwd),
-        }).length > 0;
-      if (!hasInDefault) {
-        const anyTasks = this.store.listDispatches({ conversationId, limit: 20, summary: true });
-        const isConfirmedStarted = (t: DispatchRecord) =>
-          t.status !== 'pending' && Boolean(t.executor) && t.startedMs != null && this.usableProject(t.sourceCwd || t.workdir);
-        const preferred =
-          anyTasks.find((t) => t.status === 'running' && isConfirmedStarted(t)) ||
-          anyTasks.find((t) => isConfirmedStarted(t));
-        const candidateDir = preferred ? normalizeDirPath(preferred.sourceCwd || preferred.workdir) : '';
-        if (candidateDir && !isOverbroadOrSystemDir(candidateDir)) {
-          activeCwd = candidateDir;
-        }
-      }
-    }
+    const activeCwd = opts.cwd && this.directories.internal(opts.cwd) ? '' : this.resolveActiveCwd(conversationId, opts.cwd);
     const focusId = (opts.focusDispatchId || '').trim();
     if (focusId && !isValidDispatchId(focusId)) throw new Error('focus_dispatch_id 格式无效。');
     const conversationTitle = conversationId === '_global'
@@ -3031,7 +3019,7 @@ export class SupervisorCoordinator {
   }
 
   private checkDispatchTarget(rec:DispatchRecord):void {
-    if (rec.sourceIdentity) assertProjectIdentity(rec.sourceCwd,rec.sourceIdentity);
+    verifyProject(rec);
     if (rec.batchId) {
       const grant=this.automation.batches.checkRunningMember({conversationId:rec.conversationId,cwd:rec.sourceCwd},
         rec.batchId,rec.dispatchId,rec.instanceId || '');
@@ -3100,7 +3088,7 @@ export class SupervisorCoordinator {
     this.directories.requireProject(rec.sourceCwd);
     this.directories.requireProject(rec.workdir);
     assertWorktreeIdentity(rec);
-    if (!rec.automation && rec.sourceIdentity) assertProjectIdentity(rec.sourceCwd,rec.sourceIdentity);
+    if (!rec.automation && rec.sourceIdentity) verifyProject(rec);
     if (rec.automation) {
       this.automation.check(rec.automation, {conversationId:rec.conversationId,cwd:rec.sourceCwd});
     }
@@ -3204,7 +3192,7 @@ export class SupervisorCoordinator {
     const snapshot = this.closing ? undefined : this.gitReviews.get(did)?.read();
     const capture=!this.closing && ((live.reviewTarget && status!=='aborted') ||
       (status==='completed' && live.batchId && live.batchMemberId && live.mode==='write' &&
-       this.store.batchRows.get(live.batchId)?.tasks.some(t=>t.reviewOf===live.batchMemberId)));
+       this.store.batchRows.get(live.batchId)?.tasks.some(t=>t.reviewOf===live.batchMemberId || t.codeFrom===live.batchMemberId)));
     const verify=!this.closing && status==='completed' && live.mode==='read-only' && live.batchId && live.batchMemberId
       ? this.automation.verifyInputs({conversationId:live.conversationId,cwd:live.sourceCwd},live.batchId,live.batchMemberId)
       : undefined;
@@ -3319,7 +3307,7 @@ export class SupervisorCoordinator {
           throw new Error('原生会话启动期间审查目标已变化，请重新审查。');
         return checkBeforePrompt();
       })();
-    } : auto || rec.sourceIdentity || rec.workspaceKind==='worktree' ? checkBeforePrompt : undefined;
+    } : checkBeforePrompt;
     this.liveTasks.set(did, structuredClone(rec));
     // Only update this turn's recorded execution. Keep the user's defaults
     // and the original request / automation policy untouched.

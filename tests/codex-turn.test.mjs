@@ -80,7 +80,7 @@ async function launch(t, options = {}, { thread = {}, start } = {}) {
       write({ id: msg.id, result: {} });
     }
   });
-  const log = { models: [], ready: [], events: [], diffs: [], questions: [], resolved: [], text: [], plans: [], done: [] };
+  const log = { usage: [], models: [], ready: [], events: [], diffs: [], questions: [], resolved: [], text: [], plans: [], done: [] };
   const handle = server.bridge.startTurn({
     dispatchId: 'test', prompt: 'test', workdir: tmp, mode: 'write', ...options,
   }, {
@@ -88,7 +88,7 @@ async function launch(t, options = {}, { thread = {}, start } = {}) {
     onModel: (...args) => log.models.push(args),
     onEvent: ev => log.events.push(ev),
     onDiffs: diffs => log.diffs.push(...diffs),
-    onUsage() {}, onCompaction() {},
+    onUsage(ctx,tokens) {log.usage.push({ctx,tokens})}, onCompaction() {},
     onTextDelta: text => log.text.push(text),
     onPlanUpdate: steps => log.plans.push(steps),
     onQuestion: q => log.questions.push(q),
@@ -526,4 +526,13 @@ test('native model metadata uses Codex thread defaults unless the turn sets an o
   assert.deepEqual(first.models,[['default-native','high']]);
   const second=await launch(t,{resumeSessionId:threadId,model:'new-model',effort:'medium'},{thread});
   assert.deepEqual(second.models,[['new-model','medium']]);
+});
+
+for (const prior of [0,8000]) test('turn tokens exclude previous turns and retain all model calls, baseline '+prior,async t=>{
+  const f=await launch(t,prior?{resumeSessionId:threadId}:{});
+  const sample=(last,total)=>notification('thread/tokenUsage/updated',{tokenUsage:{last:{totalTokens:last},total:{totalTokens:prior+total}}});
+  f.write(sample(1100,1100),sample(1700,2800),sample(1700,2800),completed('done'));
+  await tick();
+  assert.equal(f.usage.at(-1).ctx.usedTokens,1700);
+  assert.equal(f.usage.at(-1).tokens.total,2800);
 });

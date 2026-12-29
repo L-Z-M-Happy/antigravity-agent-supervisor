@@ -3,7 +3,7 @@ import type { DispatchSummary, SupervisorStore } from './store.js';
 export const sessionKey = (row: DispatchSummary) =>
   row.executor && row.nativeSessionId ? row.executor + ':' + row.nativeSessionId : '';
 
-export function planCleanup(store: SupervisorStore, rows: DispatchSummary[]) {
+export function planCleanup(store: SupervisorStore, rows: DispatchSummary[], heldOpenCode?: Set<string>) {
   const busy = store.busySessions();
   const protectedIds = new Set<string>();
   const index = new Map(rows.map(row => [row.dispatchId,row]));
@@ -15,7 +15,7 @@ export function planCleanup(store: SupervisorStore, rows: DispatchSummary[]) {
       group.push(row);
       groups.set(key,group);
     }
-    if (row.status === 'running' || row.compactingState === 'running' || row.compactingState === 'queued' ||
+    if ((row.executor === 'opencode' && heldOpenCode?.has(row.nativeSessionId)) || row.status === 'running' || row.compactingState === 'running' || row.compactingState === 'queued' ||
         (key && busy.has(key))) {
       if (key) busy.add(key);
       protectedIds.add(row.dispatchId);

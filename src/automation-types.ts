@@ -40,6 +40,8 @@ export interface BatchTask {
   id: string;
   title?: string;
   reviewOf?: string;
+  /** Unique upstream writer whose completed checkout seeds this member. */
+  codeFrom?: string;
   dispatchId: string;
   prompt: string;
   dependsOn: string[];

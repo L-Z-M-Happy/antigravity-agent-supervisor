@@ -14,7 +14,7 @@ export interface GitReview {
   read(): DiffSnapshot;
   readAsync(): Promise<DiffSnapshot>;
   patch(previous?: Buffer, seedParent?: string): {
-    seedAndApplied?: Buffer;
+    seedAndApplied?: Buffer; blobs: Map<string,string>;
     files: string[]; data: Buffer; cumulative: Buffer; preview: DiffSnapshot; nested: string[]; tree: string;
   };
   close(): void;
@@ -269,8 +269,18 @@ export function startGitReview(dir: string, baseline?: 'HEAD' | { commit: string
         }
         const preview = compareSync(dir, from, after, env, false);
         const files = preview.files.map(f => f.path);
-        const links = (tree: string) => git(dir, ['ls-tree', '-rz', tree], env).split('\0')
-          .filter(entry => entry.startsWith('160000 ')).map(entry => entry.slice(entry.indexOf('\t') + 1));
+        const blobs = new Map<string,string>();
+        const links = (tree: string) => {
+          const nested: string[] = [];
+          for (const entry of git(dir, ['ls-tree', '-rz', tree], env).split('\0')) {
+            if (!entry) continue;
+            const sep = entry.indexOf('\t');
+            const name = entry.slice(sep+1);
+            if (entry.startsWith('160000 ')) nested.push(name);
+            else if (tree === after) blobs.set(name,entry.slice(0,sep).split(' ')[2]);
+          }
+          return nested;
+        };
         const nested = [...new Set([...links(after), ...links(from)])];
         const patchFrom = (start: string, end = after) => {
           const result = spawnSync('git', gitArgs(dir, [
@@ -284,7 +294,7 @@ export function startGitReview(dir: string, baseline?: 'HEAD' | { commit: string
         const data = patchFrom(from);
         if (Boolean(files.length) !== Boolean(data.length)) throw new Error('Git 补丁与文件列表不一致');
         const seedAndApplied = seedParent ? patchFrom(seedParent, from) : undefined;
-        return { files, data, cumulative: previous?.length ? patchFrom(before) : data, seedAndApplied, preview, nested, tree: after };
+        return { files, data, blobs, cumulative: previous?.length ? patchFrom(before) : data, seedAndApplied, preview, nested, tree: after };
       },
       close,
     };

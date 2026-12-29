@@ -28,7 +28,7 @@ after(() => {
 await build({
   stdin: {
     resolveDir: fileURLToPath(new URL('../src/', import.meta.url)),
-    contents: "export { SupervisorCoordinator } from './coordinator.ts'; export { SupervisorStore } from './store.ts';",
+    contents: "export { projectIdentity } from './project-identity.ts'; export { SupervisorCoordinator } from './coordinator.ts'; export { SupervisorStore } from './store.ts';",
   },
   plugins: [{
     name: 'offline-bridges',
@@ -46,7 +46,7 @@ await build({
   }],
   bundle: true, platform: 'node', format: 'esm', target: 'node22', outfile: bundle,
 });
-const { SupervisorCoordinator, SupervisorStore } = await import(pathToFileURL(bundle));
+const { SupervisorCoordinator, SupervisorStore, projectIdentity } = await import(pathToFileURL(bundle));
 
 function fixture(t) {
   const data = mkdtempSync(join(temp, 'db-'));
@@ -59,7 +59,7 @@ function fixture(t) {
   const add = (id, overrides = {}) => store.createDispatch({
     dispatchId: id, conversationId: 'A', parentDispatchId: '', executor: 'codex',
     status: 'completed', mode: 'write', prompt: 'private request', title: id,
-    sourceCwd: scope.cwd, workdir: scope.cwd, workspaceKind: 'plain', workspaceModeRequested: '',
+    sourceIdentity:projectIdentity(scope.cwd), sourceCwd: scope.cwd, workdir: scope.cwd, workspaceKind: 'plain', workspaceModeRequested: '',
     baseCommit: '', model: '', effort: '', codexSpeed: 'inherit', codexSandbox: 'inherit',
     codexApproval: 'inherit', opencodeAgent: '', nativeSessionId: id, nativeTurnId: '', nativeOwned: true,
     events: [], diffs: [], contextUsage: null, tokens: null, finalMessage: 'private answer', error: '',

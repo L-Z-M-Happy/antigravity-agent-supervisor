@@ -1398,7 +1398,7 @@ test('retry supersedes only the previous pending report and invalidates its leas
   await wait(()=>current().status==='failed');
   const [previous]=store.listPendingNotifications();
   assert.match(previous.message,/old failure/);
-  const lease=store.claimNotification(previous.id,0);
+  const lease=store.claimNotification(previous.id,0,previous.deliveryId);
   assert.ok(lease);
   const retry=await control('retry');
   assert.ok(!store.notificationClaimActive(previous.id,lease));
@@ -1425,7 +1425,7 @@ for(const first of [true,false]) test('cleaning the '+(first?'first':'last')+' m
   const id=first?a:b;
   await c.deleteTask(id,false,false,scope,c.previewDeleteTask(id,scope).fingerprint);
   assert.deepEqual(store.listPendingNotifications(),[]);
-  assert.equal(store.claimNotification(report.id,0),null);
+  assert.equal(store.claimNotification(report.id,0,report.deliveryId),null);
   assert.equal(store.db.prepare('SELECT count(*) n FROM batch_notification_members').get().n,0);
 });
 
@@ -2362,4 +2362,114 @@ test('approval and queued launches recheck the confirmed model and effort withou
   await assert.rejects(c.automation.checkLaunch({...config,effort:'max'},scope.cwd,settings),/模型或思考档位/);
   assert.equal(turns.size,0);
   assert.equal(c.automation.batches.get(scope,group.batchId).status,'awaiting');
+});
+
+test('an empty newly selected project wins over the last used project and an explicit close wins over history',async t=>{
+  const {c,cwd,other,scope,store,submit,done}=fixture(t);
+  await submit('prior',{mode:'read-only'});done('prior');
+  const dir=path.join(store.dataDir,'workspace-contexts');
+  fs.mkdirSync(dir,{recursive:true});
+  for (const selected of [other,'']) {
+    fs.writeFileSync(path.join(dir,scope.conversationId+'.json'),JSON.stringify({
+      conversationId:scope.conversationId,cwd:selected,workspacePaths:selected?[selected]:[],workspaceKnown:true,
+    }));
+    const view=await c.buildSnapshot({conversationId:scope.conversationId,cwd:''});
+    assert.equal(view.activeCwd,selected);
+    assert.deepEqual(view.tasks,[]);
+  }
+  assert.equal((await c.buildSnapshot(scope)).activeCwd,cwd);
+});
+
+test('ordinary approval, stored grant and follow-up cannot follow a replacement project',async t=>{
+  const {c,other,scope,submit,done,turns}=fixture(t);
+  const outside={...scope,cwd:other,fromUi:true};
+  for (const id of ['pending','approved']) assert.equal((await submit(id,{cwd:other,mode:'write'})).status,'pending');
+  await c.confirmPendingDispatch('approved','codex',outside,true);done('approved');
+  fs.renameSync(other,other+'.old');fs.mkdirSync(other);
+  await assert.rejects(c.confirmPendingDispatch('pending','codex',outside),/项目目录/);
+  await assert.rejects(c.continueDispatch({...outside,parentDispatchId:'approved',reply:'continue'}),/项目目录/);
+  assert.equal((await submit('fresh',{cwd:other,mode:'write'})).status,'pending');
+  assert.equal(turns.size,1);
+});
+
+for (const executor of ['codex','opencode']) test('pending '+executor+' keeps the confirmed read-only mode on disk and follow-up',async t=>{
+  const {scope,store,c,turns,submit,done,save,follow}=fixture(t);
+  assert.equal((await submit('pick',{executor:'',mode:'write'})).status,'pending');
+  save(executor==='codex'?{codexSandbox:'read-only'}:{opencodeAgent:'plan'});
+  const approved=await c.confirmPendingDispatch('pick',executor,{...scope,fromUi:true});
+  assert.equal(approved.mode,'read-only');
+  assert.equal(store.getDispatch('pick').mode,'read-only');
+  done('pick');
+  save(executor==='codex'?{codexSandbox:'workspace-write'}:{opencodeAgent:'build'});
+  assert.equal(store.getDispatch('pick').mode,'read-only');
+  await follow('pick','again');
+  assert.equal(turns.get('again').opts.mode,'read-only');
+  done('again');
+});
+
+for(const fails of [false,true])test('a waiting downstream write rechecks a queued upstream follow-up, failure='+fails,async t=>{
+  const {c,scope,store,turns,submit,done,follow,wait}=automationFixture(t);
+  const state=()=>c.automation.batches.get(scope,'queue');
+  const b=await c.automation.submit(scope,{batchId:'queue',title:'audit',notifyParent:true,tasks:[
+    {id:'A',executor:'codex',prompt:'analyze',mode:'read-only',options:{role:'plan'},dependsOn:[]},
+    {id:'B',executor:'codex',prompt:'implement',mode:'write',options:{role:'develop'},allowAfterCompletion:true,dependsOn:['A']},
+  ]});
+  await c.automation.control(scope,'queue','approve',b.revision);
+  const [a,d]=b.tasks.map(x=>x.dispatchId);
+  await wait(()=>turns.has(a));done(a,'OLD_SUMMARY_A');
+  await wait(()=>turns.has(d));done(d,'OLD_REPORT_B');
+  await wait(()=>state().status==='completed');
+  await submit('busy',{mode:'read-only'});
+  assert.equal((await follow(a,'a2')).status,'pending');
+  assert.equal((await follow(d,'b2')).status,'pending');
+  done('busy');
+  await wait(()=>turns.has('a2'));
+  if(fails){
+    turns.get('a2').cb.onDone('failed','','failed analysis');
+    await wait(()=>state().status==='failed');
+    assert.ok(!turns.has('b2'));
+    assert.match(store.getDispatch('b2').error,/前置/);
+  }else{
+    done('a2','FRESH_A');
+    await wait(()=>turns.has('b2'));
+    assert.match(turns.get('b2').opts.prompt,/FRESH_A/);
+    assert.notEqual(await turns.get('b2').opts.assertBeforePrompt(),false);
+    done('b2');
+  }
+});
+
+test('dependent writers inherit the upstream checkout but keep independent worktrees and a cumulative patch',async t=>{
+  const {c,cwd,scope,turns,done,wait,write,read}=automationFixture(t);
+  const writer=(id,dependsOn=[])=>({id,executor:'codex',mode:'write',prompt:'work',options:{role:'develop'},dependsOn,allowAfterCompletion:true});
+  const proposal=(batchId,tasks)=>c.automation.submit(scope,{batchId,title:'chain',notifyParent:false,tasks});
+  await assert.rejects(proposal('many',[writer('a'),writer('b'),writer('c',['a','b'])]),/多份前置/);
+  const b=await proposal('chain',[writer('a'),writer('b',['a'])]);
+  const [a,d]=b.tasks.map(x=>x.dispatchId);
+  assert.equal(b.tasks[1].codeFrom,'a');
+  await c.automation.control(scope,'chain','approve',b.revision);
+  await wait(()=>turns.has(a));
+  const first=turns.get(a).opts.workdir;
+  write('main.txt','parent',first);write('added.txt','new',first);
+  done(a);
+  await wait(()=>turns.has(d));
+  const next=turns.get(d).opts.workdir;
+  assert.notEqual(next,first);assert.notEqual(next,cwd);
+  assert.equal(read('main.txt',next),'parent');
+  assert.equal(read('added.txt',next),'new');
+  write('main.txt','child',next);done(d);
+  await wait(()=>c.automation.batches.get(scope,'chain').status==='completed');
+  assert.equal(read('main.txt',first),'parent');assert.equal(read('main.txt'),'base\n');
+  const pre=c.applyWorktreeChanges(d,'preview',scope);
+  assert.ok(pre.fingerprint,pre.message);
+  assert.equal(c.applyWorktreeChanges(d,'apply',scope,pre.fingerprint).ok,true);
+  assert.equal(read('main.txt'),'child');assert.equal(read('added.txt'),'new');
+});
+
+test('old OpenCode revert preview cannot be staged in a replacement project',async t=>{
+  const {cwd,wire,call}=await rollbackFixture(t);
+  const preview=await call('preview');
+  fs.renameSync(cwd,cwd+'.old');
+  fs.mkdirSync(cwd);git(cwd,'init','-q');
+  await assert.rejects(call('stage',preview),/项目目录/);
+  assert.equal(wire.stages,0);
 });

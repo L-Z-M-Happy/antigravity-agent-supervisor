@@ -14,6 +14,7 @@ export interface UpdateItem {
   manualVersion?: string;
   manualOnly?: boolean;
   recovery?: boolean;
+  installedVersion?: string;
   notes?: string;
   releaseUrl?: string;
   blocked?: string;
@@ -41,5 +42,5 @@ export interface UpdateJob {
   birth: string;
   kind: 'check' | 'install';
   components: UpdateComponent[];
-  progress: Partial<Record<UpdateComponent, Pick<UpdateItem,'phase' | 'message' | 'recovery'>>>;
+  progress: Partial<Record<UpdateComponent, Pick<UpdateItem,'phase' | 'message' | 'recovery' | 'installedVersion'>>>;
 }

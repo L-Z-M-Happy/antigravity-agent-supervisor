@@ -1085,6 +1085,8 @@ export class CodexBridge {
     const readOnly = sandbox === 'read-only';
 
     let seq = 0;
+    let usageBaseline: Record<string,number> | undefined;
+    let lastUsage: Record<string,number> | undefined;
     let threadId = opts.resumeSessionId || '';
     let turnId = '';
     let finalMessage = '';
@@ -1680,13 +1682,23 @@ export class CodexBridge {
           compactions,
           updatedMs: Date.now(),
         };
+        // On resume, infer the pre-turn baseline from the first new call.
+        // Later events carry thread totals, so duplicate events do not add cost.
+        const sum = snap.total as Record<string,number> | undefined;
+        const keys=['inputTokens','outputTokens','reasoningOutputTokens','cachedInputTokens','totalTokens'];
+        if (sum && typeof sum.totalTokens === 'number') {
+          if (!usageBaseline || (lastUsage && sum.totalTokens < lastUsage.totalTokens)) {
+            usageBaseline = Object.fromEntries(keys.map(key=>[key, opts.resumeSessionId
+              ? Math.max(0, (sum[key] || 0) - Number(last[key] || 0)) : 0]));
+          }
+          lastUsage = sum;
+        }
+        const count = (key:string) => typeof sum?.[key] === 'number'
+          ? Math.max(0,sum[key] - (usageBaseline?.[key] || 0)) : Number(last[key] || 0);
         const tokens: TokenUsage = {
-          input: Number(last.inputTokens || 0),
-          output: Number(last.outputTokens || 0),
-          reasoning: Number(last.reasoningOutputTokens || 0),
-          cacheRead: Number(last.cachedInputTokens || 0),
-          cacheWrite: 0,
-          total,
+          input: count('inputTokens'), output: count('outputTokens'),
+          reasoning: count('reasoningOutputTokens'), cacheRead: count('cachedInputTokens'),
+          cacheWrite: 0, total: count('totalTokens'),
         };
         callbacks.onUsage(contextUsage, tokens);
       } else if (method === 'turn/completed') {

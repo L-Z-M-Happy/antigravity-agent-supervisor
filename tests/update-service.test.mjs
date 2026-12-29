@@ -739,3 +739,14 @@ test('unsupported legacy OpenCode and platform-specific Codex releases are block
   const ready=snapshot();
   assert.ok(ready.confirmation && ready.items[1].available && !ready.items[1].blocked);
 });
+
+test('API cooldown cannot hide a successful update or offer a redundant manual installation',async t=>{
+  const {store,status}=setup(t);
+  store.setKV('updates.stable',{supervisor:{checkedMs:Date.now(),release:{version:next}}});
+  store.setKV('updates.outcome',{at:Date.now(),progress:{supervisor:{phase:'success',installedVersion:next,message:'done'}}});
+  store.setKV('updates.apiResume',Date.now()+60000);
+  const item=(await status()).items[2];
+  assert.equal(item.phase,'success');
+  assert.equal(item.manualVersion,undefined);
+  assert.equal(item.available,false);
+});

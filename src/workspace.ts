@@ -120,6 +120,7 @@ export function planWorkspace(opts: {
   mode: TaskMode;
   workspaceMode: WorkspaceMode;
   activeWriteDirs: string[];
+  seed?: { workdir:string; baseCommit:string };
 }): WorkspacePlan {
   let sourceCwd = opts.requestedCwd?.trim();
   if (!sourceCwd) {
@@ -156,7 +157,7 @@ export function planWorkspace(opts: {
     };
   }
 
-  const headCommit = getHeadCommit(gitRoot);
+  const headCommit = opts.seed?.baseCommit || getHeadCommit(gitRoot);
   if (opts.mode === 'read-only') {
     return {
       sourceCwd,
@@ -208,7 +209,34 @@ export function planWorkspace(opts: {
   // then record an internal baseline commit in the detached worktree so diffs & applyWorktreeToMain
   // capture ONLY the executor's own edits (never re-applying main's pre-existing dirty state!).
   let effectiveBaseCommit = headCommit;
-  if (!hasConflict) {
+  if (opts.seed) {
+    // Copy the approved producer's complete Git delta, including non-ignored
+    // untracked files. Keep its base so the final patch includes both stages.
+    try {
+      const parent = findGitRoot(opts.seed.workdir);
+      if (!parent || path.relative(parent,opts.seed.workdir)!==relSubdir ||
+          checkedGit(parent,['rev-parse','--path-format=absolute','--git-common-dir']) !==
+          checkedGit(gitRoot,['rev-parse','--path-format=absolute','--git-common-dir'])) throw Error('前置仓库已变化。');
+      const source = startGitReview(parent,{commit:headCommit});
+      try {
+        const snap = source.patch();
+        if (snap.nested.length || (relSubdir && snap.files.some(f=>!f.startsWith(relSubdir+'/'))))
+          throw Error('前置改动涉及子模块或超出授权目录。');
+        const ignored = new Set(checkedGit(parent,['ls-files','--others','--ignored','--exclude-standard','--directory','-z'])
+          .split('\0').filter(Boolean).map(n=>n.replace(/\/$/,'')));
+        if (physicalMismatch(parent,snap.blobs,ignored)) throw Error('源工作树与 Git 快照不一致。');
+        if (snap.data.length && !runGit(wtPath,['apply','--whitespace=nowarn','-'],snap.data).ok)
+          throw Error('复制前置改动失败。');
+        const clone = startGitReview(wtPath,{commit:headCommit});
+        try {
+          if (clone.patch().tree !== snap.tree || physicalMismatch(wtPath,snap.blobs)) throw Error('复制后的文件版本不一致。');
+        } finally { clone.close(); }
+      } finally { source.close(); }
+    } catch (err) {
+      removeWorktreeIfManaged(opts.dataDir,wtPath,sourceCwd);
+      throw new Error('未能交接前置代码，已停止派单。'+String(err).slice(0,220));
+    }
+  } else if (!hasConflict) {
     const scope = relSubdir ? ['--', ':(literal)' + relSubdir.split(path.sep).join('/')] : [];
     const failSeed = (reason: string): never => {
       removeWorktreeIfManaged(opts.dataDir, wtPath, sourceCwd);
@@ -417,6 +445,48 @@ export function applyWorktreeToMain(opts: WorktreeOptions): WorktreeResult {
   }
 }
 
+// Git's clean filters and case folding may hide the only copy of a file.
+// Verify byte-for-byte against the private index before allowing removal.
+function physicalMismatch(root:string, blobs:Map<string,string>, ignored?:Set<string>): string | undefined {
+  const remaining = new Map(blobs);
+  const pending = [''];
+  const chunk = Buffer.allocUnsafe(128*1024);
+  let budget = 512*1024*1024;
+  while (pending.length) {
+    const dir = pending.pop()!;
+    for (const name of fs.readdirSync(path.join(root,dir))) {
+      if (!dir && name==='.git') continue;
+      const rel=path.join(dir,name);
+      if(ignored?.has(rel))continue;
+      const file=path.join(root,rel);
+      const st=fs.lstatSync(file);
+      if (st.isDirectory()) { pending.push(rel); continue; }
+      const oid=remaining.get(rel);
+      if (!oid || (!st.isFile() && !st.isSymbolicLink()) || (budget-=st.size)<0) return rel;
+      const hash=crypto.createHash(oid.length===64?'sha256':'sha1');
+      hash.update('blob '+st.size+'\0');
+      if(st.isSymbolicLink())hash.update(fs.readlinkSync(file,{encoding:'buffer'}));
+      else {
+        const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+        try {
+          const opened=fs.fstatSync(fd);
+          if(!opened.isFile() || opened.dev!==st.dev || opened.ino!==st.ino) return rel;
+          for(let left=st.size;left>0;){
+            const n=fs.readSync(fd,chunk,0,Math.min(left,chunk.length),null);
+            if(!n)return rel;
+            hash.update(chunk.subarray(0,n));
+            left-=n;
+          }
+          if(fs.fstatSync(fd).ctimeMs!==st.ctimeMs)return rel;
+        } finally {fs.closeSync(fd);}
+      }
+      if(hash.digest('hex')!==oid)return rel;
+      remaining.delete(rel);
+    }
+  }
+  return remaining.keys().next().value;
+}
+
 function reviewWorktree(opts: WorktreeOptions, main: string, wt: string, admin: string, subdir: string): WorktreeResult {
   const discard = opts.action === 'preview_discard' || opts.action === 'discard';
   const previewing = opts.action === 'preview' || opts.action === 'preview_discard';
@@ -448,7 +518,7 @@ function reviewWorktree(opts: WorktreeOptions, main: string, wt: string, admin: 
       : [];
     const seeded = subject === 'supervisor-worktree-seed';
     if (seeded && !/^[0-9a-f]{40,64}$/.test(parent || '')) return failWorktree('无法核对初始工作区的草稿。');
-    const { files, preview, data, nested, tree, cumulative, seedAndApplied } = review.patch(prior, seeded ? parent : undefined);
+    const { files, preview, data, nested, tree, cumulative, seedAndApplied, blobs } = review.patch(prior, seeded ? parent : undefined);
     const hash = crypto.createHash('sha256');
     const head = checkedGit(wt, ['rev-parse', '--verify', 'HEAD']).trim();
     hash.update(JSON.stringify([discard, opts.baseCommit, head, main, wt, subdir, tree, Boolean(prior)]));
@@ -475,6 +545,11 @@ function reviewWorktree(opts: WorktreeOptions, main: string, wt: string, admin: 
     }
     if (seedAndApplied?.length && !runGit(main, ['apply', '--check', '--reverse', '--whitespace=nowarn', '-'], seedAndApplied).ok) {
       warnings.push('主目录已变化，无法确认创建工作树时复制的草稿仍然存在。');
+    }
+    if (discard && !warnings.length) {
+      const mismatch=physicalMismatch(wt,blobs);
+      if(mismatch)warnings.push('磁盘内容无法与 Git 快照逐字节核对，已阻止清理。'+
+        (mismatch.startsWith(prefix)?JSON.stringify(mismatch.slice(prefix.length)):'请检查工作树中的其他目录。'));
     }
     const protectedContent = warnings.length > 0;
     if (protectedContent) warnings.push('上述内容无法随补丁完整迁移。请另外保留并手动处理后再清理工作树。');

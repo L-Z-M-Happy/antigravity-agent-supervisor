@@ -296,6 +296,7 @@ test('runtime documentation: the skill, guide and hook agree with the server on 
   for (const doc of [rules,skill,guide,client.getInstructions()]) {
     assert.match(doc,/status\.error/);
     assert.match(doc,/监管器安装目录/);
+    assert.match(doc,/codeFrom/);
   }
   for (const doc of [skill,guide]) assert.match(doc,/refresh=true/);
   for (const fields of [schema('open_supervisor').batch.properties,schema('dispatch_batch')]) {

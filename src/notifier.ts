@@ -135,7 +135,7 @@ async function processQueue(): Promise<void> {
           // A stopped member does not invalidate its siblings' results.
           const group = item.id.startsWith('batch:');
           if (item.kind === 'aborted' || (!group && store.getDispatchStatus(item.dispatchId) === 'aborted')) {
-            store.cancelNotification(item.id);
+            store.cancelNotification(item.id,item.deliveryId);
             idleSince.delete(item.conversationId);
             continue;
           }
@@ -143,7 +143,7 @@ async function processQueue(): Promise<void> {
           if (item.id.startsWith('q:')) {
             const qid = item.id.slice(2);
             if (!store.isQuestionOpen(qid)) {
-              store.cancelNotification(item.id);
+              store.cancelNotification(item.id,item.deliveryId);
               idleSince.delete(item.conversationId);
               continue;
             }
@@ -171,18 +171,19 @@ async function processQueue(): Promise<void> {
             continue;
           }
 
-          const lease = store.claimNotification(item.id, item.attemptedMs);
+          const lease = store.claimNotification(item.id, item.attemptedMs, item.deliveryId);
           if (!lease) {
+            needsQuickRetry = true;
             continue;
           }
           // Cleanup or retry can withdraw an already claimed report.
-          if (group && !store.notificationClaimActive(item.id, lease)) continue;
+          if (!store.notificationClaimActive(item.id, lease)) continue;
           if (
             item.kind === 'aborted' ||
             (!group && store.getDispatchStatus(item.dispatchId) === 'aborted') ||
             (item.id.startsWith('q:') && !store.isQuestionOpen(item.id.slice(2)))
           ) {
-            store.cancelNotification(item.id);
+            store.cancelNotification(item.id,item.deliveryId);
             idleSince.delete(item.conversationId);
             continue;
           }

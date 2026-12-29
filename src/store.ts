@@ -313,6 +313,12 @@ export class SupervisorStore {
     addColIfMissing(nCols, 'retry_count', 'ALTER TABLE notifications ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0');
     addColIfMissing(nCols, 'last_error', "ALTER TABLE notifications ADD COLUMN last_error TEXT NOT NULL DEFAULT ''");
 
+    addColIfMissing(nCols, 'delivery_id', "ALTER TABLE notifications ADD COLUMN delivery_id TEXT NOT NULL DEFAULT ''");
+    this.db.exec(`UPDATE notifications SET delivery_id=lower(hex(randomblob(16))) WHERE delivery_id='';
+      CREATE TRIGGER IF NOT EXISTS notification_delivery_id AFTER INSERT ON notifications
+      WHEN NEW.delivery_id='' BEGIN
+        UPDATE notifications SET delivery_id=lower(hex(randomblob(16))) WHERE id=NEW.id;
+      END;`);
     addColIfMissing(nCols, 'lease_token', "ALTER TABLE notifications ADD COLUMN lease_token TEXT NOT NULL DEFAULT ''");
     addColIfMissing(nCols, 'lease_until_ms', 'ALTER TABLE notifications ADD COLUMN lease_until_ms INTEGER NOT NULL DEFAULT 0');
 
@@ -797,7 +803,7 @@ export class SupervisorStore {
     this.db
       .prepare(
         `UPDATE dispatches SET
-          executor = ?, status = ?, workdir = ?, workspace_kind = ?, base_commit = ?, turn_meta = ?,
+          executor = ?, status = ?, mode = ?, workdir = ?, workspace_kind = ?, base_commit = ?, turn_meta = ?,
           model = ?, effort = ?, codex_speed = ?, codex_sandbox = ?, codex_approval = ?,
           opencode_agent = ?, native_session_id = ?, native_turn_id = ?, native_owned = ?, native_owned_verified = 1,
           events_json = ?, plan_json = ?, plan_explanation = ?, diffs_json = ?, context_json = ?, tokens_json = ?,
@@ -812,6 +818,7 @@ export class SupervisorStore {
       .run(
         current.executor,
         current.status,
+        current.mode,
         current.workdir,
         current.workspaceKind,
         current.baseCommit,
@@ -918,7 +925,7 @@ export class SupervisorStore {
     this.db
       .prepare(
         `UPDATE dispatches SET
-          executor = ?, status = ?, workdir = ?, workspace_kind = ?, base_commit = ?, turn_meta = ?,
+          executor = ?, status = ?, mode = ?, workdir = ?, workspace_kind = ?, base_commit = ?, turn_meta = ?,
           model = ?, effort = ?, codex_speed = ?, codex_sandbox = ?, codex_approval = ?,
           opencode_agent = ?, native_session_id = ?, native_turn_id = ?, native_owned = ?, native_owned_verified = 1,
           events_json = ?, plan_json = ?, plan_explanation = ?, diffs_json = ?, context_json = ?, tokens_json = ?,
@@ -931,6 +938,7 @@ export class SupervisorStore {
       .run(
         rec.executor,
         rec.status,
+        rec.mode,
         rec.workdir,
         rec.workspaceKind,
         rec.baseCommit,
@@ -1403,9 +1411,9 @@ export class SupervisorStore {
     return row?.status === 'open';
   }
 
-  cancelNotification(id: string): void {
+  cancelNotification(id: string, deliveryId?: string): void {
     if (this.closed) return;
-    this.db.prepare("UPDATE notifications SET status = 'cancelled' WHERE id = ? AND status = 'pending'").run(id);
+    this.db.prepare("UPDATE notifications SET status = 'cancelled' WHERE id = ? AND status = 'pending' AND (? IS NULL OR delivery_id=?)").run(id,deliveryId ?? null,deliveryId ?? null);
   }
 
   cancelPendingNotificationsForDispatch(dispatchId: string): void {
@@ -1519,8 +1527,8 @@ export class SupervisorStore {
     if (this.closed) return;
     this.db
       .prepare(
-        `INSERT OR IGNORE INTO notifications (id, dispatch_id, conversation_id, kind, message, status, attempted_ms, created_ms)
-         VALUES (?, ?, ?, ?, ?, 'pending', 0, ?)`,
+        `INSERT OR IGNORE INTO notifications (id, dispatch_id, conversation_id, kind, message, status, attempted_ms, created_ms, delivery_id)
+         VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, lower(hex(randomblob(16))))`,
       )
       .run(entry.id, entry.dispatchId, entry.conversationId, entry.kind, entry.message, Date.now());
   }
@@ -1534,6 +1542,7 @@ export class SupervisorStore {
     conversationId: string;
     kind: string;
     message: string;
+    deliveryId: string;
     attemptedMs: number;
     leaseUntilMs: number;
     retryCount: number;
@@ -1565,6 +1574,7 @@ export class SupervisorStore {
       conversationId: String(r.conversation_id),
       kind: String(r.kind),
       message: String(r.message),
+      deliveryId: String(r.delivery_id),
       attemptedMs: Number(r.attempted_ms || 0),
       leaseUntilMs: Number(r.lease_until_ms || 0),
       retryCount: Number(r.retry_count || 0),
@@ -1574,13 +1584,13 @@ export class SupervisorStore {
 
   // Allow the agentapi timeout (60s), termination and the acknowledgement
   // write to finish even when a replacement notifier is already listening.
-  claimNotification(id: string, expectedAttemptedMs: number): string | null {
+  claimNotification(id: string, expectedAttemptedMs: number, deliveryId: string): string | null {
     if (this.closed) return null;
     const token = randomUUID();
     const now = Date.now();
     const res = this.db.prepare(`UPDATE notifications SET attempted_ms=?, lease_token=?, lease_until_ms=?
-      WHERE id=? AND status='pending' AND attempted_ms=? AND lease_until_ms<=?`)
-      .run(now, token, now + 90_000, id, expectedAttemptedMs, now);
+      WHERE id=? AND status='pending' AND attempted_ms=? AND lease_until_ms<=? AND delivery_id=?`)
+      .run(now, token, now + 90_000, id, expectedAttemptedMs, now, deliveryId);
     return Number(res.changes) === 1 ? token : null;
   }
 

@@ -128,17 +128,18 @@ test('an in-flight retry stays leased across notifier handoff and only the lates
   let now = Date.now();
   t.mock.method(Date, 'now', () => now);
   a.enqueueNotification({id:'retry',conversationId:'example',dispatchId:'work',kind:'completed',message:'ok'});
-  const first = a.claimNotification('retry',0);
+  const { deliveryId } = a.listPendingNotifications()[0];
+  const first = a.claimNotification('retry',0,deliveryId);
   assert.ok(first);
   a.markNotificationRetryFailed('retry','network busy',10,first);
   now += 11000;
-  const second = a.claimNotification('retry',b.listPendingNotifications()[0].attemptedMs);
+  const second = a.claimNotification('retry',b.listPendingNotifications()[0].attemptedMs,deliveryId);
   assert.ok(second);
   const pending = b.listPendingNotifications()[0];
   now += 15000;
-  assert.equal(b.claimNotification('retry',pending.attemptedMs),null);
+  assert.equal(b.claimNotification('retry',pending.attemptedMs,deliveryId),null);
   now = pending.leaseUntilMs + 1;
-  const third = b.claimNotification('retry',pending.attemptedMs);
+  const third = b.claimNotification('retry',pending.attemptedMs,deliveryId);
   assert.ok(third);
   assert.equal(a.markNotificationDelivered('retry',second),false);
   a.markNotificationRetryFailed('retry','late error',1,second);
@@ -181,4 +182,19 @@ test('delivery acknowledgement during a write transaction in another MCP connect
  assert.equal(report().status,'delivered');
  assert.equal(report().retry_count,0);
  assert.equal(readFileSync(sent,'utf8').match(/acknowledged/g)?.length,1);
+});
+
+test('a stale queue listing cannot claim or cancel a replacement with the same key',t=>{
+  const store=new SupervisorStore(mkdtempSync(join(temp,'notices-')));
+  t.after(()=>store.close());
+  const put=message=>store.enqueueNotification({id:'done:x:completed',dispatchId:'x',conversationId:message,kind:'completed',message});
+  put('old');
+  const [old]=store.listPendingNotifications();
+  store.db.prepare('DELETE FROM notifications WHERE id=?').run(old.id);
+  put('now');
+  store.cancelNotification(old.id,old.deliveryId);
+  assert.equal(store.claimNotification(old.id,0,old.deliveryId),null);
+  const [fresh]=store.listPendingNotifications();
+  assert.equal(fresh.message,'now');
+  assert.ok(store.claimNotification(fresh.id,0,fresh.deliveryId));
 });

@@ -101,7 +101,28 @@ type NativeMessage = {
 
 type NativeRule = { action: string; resource: string; effect: 'allow' | 'deny' | 'ask' };
 type NativeRevert = { messageID: string; snapshot?: string; files?: RevertFile[] };
+function sessionCounters(value: Record<string, unknown>): TokenUsage | undefined {
+  if (!value.tokens || typeof value.tokens !== 'object') return;
+  const t = value.tokens as Record<string,unknown>;
+  const cache = t.cache as {read?:number;write?:number} | undefined;
+  const input = Number(t.input || 0), output = Number(t.output || 0), reasoning = Number(t.reasoning || 0);
+  const cacheRead = Number(cache?.read || 0), cacheWrite = Number(cache?.write || 0);
+  return {input,output,reasoning,cacheRead,cacheWrite,total:input+output+reasoning+cacheRead+cacheWrite,
+    costUsd:typeof value.cost==='number' ? value.cost : undefined};
+}
+
+function usageSince(now: TokenUsage, base?: TokenUsage): TokenUsage {
+  if (!base || now.total < base.total) return now;
+  const result = {...now};
+  for (const key of ['input','output','reasoning','cacheRead','cacheWrite','total','costUsd'] as const) {
+    if (now[key] !== undefined) result[key] = Math.max(0,now[key]! - (base[key] || 0));
+  }
+  return result;
+}
+
 type NativeSession = {
+  tokens?: unknown;
+  cost?: number;
   id?: string;
   agent?: string;
   time?: { idle?: number; busy?: number };
@@ -454,6 +475,10 @@ function parseStatsPayload(raw: Record<string, unknown>): OpenCodeUsageStats {
     updatedMs: Date.now(),
   };
 }
+
+const nativeBusy = `coalesce(time_busy,0) > coalesce(time_idle,0)
+  OR (revert IS NOT NULL AND revert <> 'null')
+  OR EXISTS (SELECT 1 FROM session_inbox WHERE session_id=session_v2.id)`;
 
 function opencodeDbPath(): string {
   const xdgData = process.env.XDG_DATA_HOME?.trim() || path.join(os.homedir(), '.local', 'share');
@@ -2098,6 +2123,7 @@ export class OpenCodeBridge {
     // OpenCode delivers steers before queued inputs, regardless of POST order.
     // Keep only receipt IDs, never prompt/attachment payloads, for cancellation.
     const accepted = new Set<string>();
+    const queuedIds = new Set<string>();
     // Preallocate a native message ID before POST. OpenCode persists this
     // client ID even when the response is lost. Text and timestamps alone
     // are never proof of ownership for cancelling an inbox entry.
@@ -2106,6 +2132,7 @@ export class OpenCodeBridge {
       pendingPromptId = 'msg_' + randomUUID().replaceAll('-', '');
       const receipt = await this.sendPrompt(sessionId, pendingPromptId, message, delivery, files);
       const id = recordPromptReceipt(receipt);
+      if (delivery === 'queue') queuedIds.add(id);
       pendingPromptId = '';
       return id;
     };
@@ -2119,7 +2146,10 @@ export class OpenCodeBridge {
     let sawBusySincePrompt = false;
     let unknownIdleCount = 0;
     let usageInFlight = false;
-    let latestTokens: TokenUsage;
+    // OpenCode reports cumulative session counters. Context occupancy is
+    // independent of consumption and must never replace the final usage.
+    let usageBase: TokenUsage | undefined;
+    let latestTokens: TokenUsage | undefined;
     let commandQuietPolls = 0;
     const plans = createPlanTracker(callbacks.onPlanUpdate);
 
@@ -2424,16 +2454,13 @@ export class OpenCodeBridge {
             status === 'completed' ? this.latestMessage(sessionId, 'assistant').catch(() => null) : null,
           ]);
           if (!opts.gitReview) publishDiff(diffs);
-          if (ctx) {
-            callbacks.onUsage(ctx, {
-              input: ctx.usedTokens,
-              output: ctx.lastOutput || 0,
-              reasoning: ctx.lastReasoning || 0,
-              cacheRead: ctx.cacheRead || 0,
-              cacheWrite: ctx.cacheWrite || 0,
-              total: ctx.usedTokens,
-            });
+          const finalUsage = await this.readSession(sessionId).then(sessionCounters).catch(() => undefined);
+          if (finalUsage) {
+            const delta = usageSince(finalUsage,usageBase);
+            if (!latestTokens || delta.total >= latestTokens.total) latestTokens = delta;
           }
+          if (latestTokens) callbacks.onUsage(ctx, latestTokens);
+          else if (ctx) callbacks.onContextUsage?.(ctx);
           if (last?.id && last.id !== priorLastAssistantId &&
               (messageTime(last) >= promptSentMs || textMessages.has(last.id))) {
             reportModel(last.model,last.agent);
@@ -2630,23 +2657,14 @@ export class OpenCodeBridge {
           refreshDiff();
         }
       } else if (type === 'session.usage.updated') {
-        const tok = (data.tokens && typeof data.tokens === 'object' ? data.tokens : {}) as Record<string, unknown>;
-        const cache = (tok.cache && typeof tok.cache === 'object' ? tok.cache : {}) as Record<string, unknown>;
-        const tokenUsage: TokenUsage = {
-          input: Number(tok.input || 0),
-          output: Number(tok.output || 0),
-          reasoning: Number(tok.reasoning || 0),
-          cacheRead: Number(cache.read || 0),
-          cacheWrite: Number(cache.write || 0),
-          total: Number(tok.input || 0) + Number(tok.output || 0) + Number(tok.reasoning || 0) + Number(cache.read || 0),
-          costUsd: typeof data.cost === 'number' ? data.cost : undefined,
-        };
-        latestTokens = tokenUsage;
+        const current = sessionCounters(data);
+        if (!current) return;
+        latestTokens = usageSince(current, usageBase);
         if (usageInFlight) return;
         usageInFlight = true;
         void this.getSessionContextUsage(sessionId, { allowSpawn: false })
           .then((ctx) => {
-            if (!finished) callbacks.onUsage(ctx, latestTokens);
+            if (!finished && latestTokens) callbacks.onUsage(ctx, latestTokens);
           })
           .catch(() => {})
           .finally(() => { usageInFlight = false; });
@@ -2754,7 +2772,16 @@ export class OpenCodeBridge {
       const outcome = session.outcome || session.idleOutcome || session.idle_outcome;
       const interrupted = outcome === 'interrupted' || (!outcome && event === 'aborted');
       if (!interrupted && (openPermissions.size || openForms.size)) return;
-      if (!interrupted && pendingPromptId && user?.id !== pendingPromptId) return;
+      // A steer with a lost POST receipt can precede a previously queued
+      // input. Prove delivery by its client-generated ID, not by position.
+      if (!interrupted && pendingPromptId) {
+        if (!user?.id || !target) {
+          if (user?.id !== pendingPromptId) return;
+        } else {
+          if (user.id !== pendingPromptId && !accepted.has(user.id)) return;
+          target.id = pendingPromptId;
+        }
+      }
       if (target && !interrupted) {
         if (!user?.id || messageTime(user) > idleTime(session)) return;
         if (!target.id) {
@@ -2762,11 +2789,12 @@ export class OpenCodeBridge {
         } else if (user.id !== target.id) {
           // A later steer may already be in history with the earlier queued
           // input delivered last. Prove *both* belong to this dispatch.
-          if (!accepted.has(user.id) || messageTime(user) < target.sent) return;
+          if (!accepted.has(user.id) || (!queuedIds.has(user.id) && messageTime(user) < target.sent)) return;
           const prior = await this.apiRequest<{data?: NativeMessage}>('GET',
             `/api/session/${encodeURIComponent(sessionId)}/message/${encodeURIComponent(target.id)}`);
           if (stale(revision) || prior?.data?.type !== 'user' || prior.data.id !== target.id ||
-              messageTime(prior.data) > messageTime(user)) return;
+              (prior.data.sessionID && prior.data.sessionID !== sessionId) ||
+              messageTime(prior.data) > idleTime(session)) return;
         }
         // An empty inbox by itself can be the hand-off between executions.
         // A steer may be consumed in the current execution, but a queued
@@ -2860,6 +2888,7 @@ export class OpenCodeBridge {
         const previous = sessionId ? await this.verifyContinuation(sessionId, opts.workdir) : undefined;
         if (finished) return;
         if (previous) {
+          usageBase = sessionCounters(previous);
           prevTimeIdle = idleTime(previous);
           priorLastAssistantId = (await this.latestMessage(sessionId, 'assistant'))?.id || '';
         }
@@ -3096,6 +3125,25 @@ export class OpenCodeBridge {
     return turn;
   }
 
+  // An idle timestamp does not guarantee that an external client has
+  // finished a revert or that a queued message has been delivered.
+  pendingNativeSessions(): Set<string> {
+    const file = opencodeDbPath();
+    let db: DatabaseSync | undefined;
+    try {
+      if (!fs.lstatSync(file,{throwIfNoEntry:false})?.isFile()) return new Set();
+      db = new DatabaseSync(file,{readOnly:true});
+      const rows = db.prepare(`WITH RECURSIVE held(id) AS (
+        SELECT id FROM session_v2 WHERE ${nativeBusy}
+        UNION SELECT s.parent_id FROM session_v2 s JOIN held ON s.id=held.id WHERE s.parent_id IS NOT NULL
+      ) SELECT id FROM held`).all();
+      return new Set(rows.map(row=>String(row.id)));
+    } catch {
+      // No writable fallback. Deletion independently verifies the schema.
+      return new Set();
+    } finally { db?.close(); }
+  }
+
   async deleteNativeSession(
     sessionId: string,
     canDeleteSessionId?: (id: string) => boolean,
@@ -3104,21 +3152,18 @@ export class OpenCodeBridge {
     if (!sid || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/.test(sid)) return { ok: false };
     const dbPath = opencodeDbPath();
     const unavailable = { ok: false, error: '无法确认 OpenCode 数据库，已保留监管器记录。' };
-    const reserved = { ok: false, error: 'OpenCode 会话正在使用或仍有关联派单，已保留记录。' };
+    const reserved = { ok: false, error: 'OpenCode 会话仍在使用、有关联派单、未决回滚或待发消息，已保留记录。' };
     if (!fs.existsSync(dbPath) || !fs.lstatSync(dbPath).isFile()) return unavailable;
     const protectedSession = (id: string) => this.sessionListeners.has(id) || canDeleteSessionId?.(id) === false;
     if (protectedSession(sid)) return reserved;
     const subtree = (db: DatabaseSync) => {
-      const cols = new Set(db.prepare('PRAGMA table_info(session_v2)').all().map(r => r.name));
-      const busy = cols.has('time_busy') && cols.has('time_idle')
-        ? 'coalesce(time_busy,0) > coalesce(time_idle,0)' : '0';
       return db.prepare(`
         WITH RECURSIVE sub(id) AS (
           SELECT id FROM session_v2 WHERE id = ?
           UNION
           SELECT s.id FROM session_v2 s JOIN sub ON s.parent_id = sub.id
         )
-        SELECT id, parent_id, ${busy} AS busy FROM session_v2 WHERE id IN sub`
+        SELECT id, parent_id, (${nativeBusy}) AS busy FROM session_v2 WHERE id IN sub`
       ).all(sid) as Array<{ id: string; parent_id: string | null; busy: number }>;
     };
 

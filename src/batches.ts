@@ -527,7 +527,11 @@ export class BatchManager {
       throw new Error('该组已停止或成员已更换，请查看最新轮次或新建会话。');
     }
     if(t.reviewStale || parent.reviewStale)throw new Error('审查已过期，请在协作总览重新审查。');
-    if (t.resultStale || parent.resultStale) this.dependencies(g,t);
+    const waiting = this.waitingOnInput(g,t);
+    if (!waiting) this.dependencies(g,t);
+    if (t.codeFrom && (t.resultStale || parent.resultStale)) {
+      throw new Error('前置代码已更新，原工作树未同步，请核对改动后重新派单。');
+    }
     const actual=this.rows.state(parent.dispatchId);
     if(!actual || actual.instanceId!==t.instanceId || !terminal(actual.status))throw new Error('成员仍在运行或已更换。');
     const policy=this.checkPolicy(g);
@@ -550,7 +554,7 @@ export class BatchManager {
     if(child.mode==='write' && g.tasks.some(r=>r.reviewOf===t.id && r.deferred))blockedByReview=true;
     child.batchId=g.batchId;
     child.batchMemberId=t.id;
-    const reason=blockedByReview ? '等待只读审查结束' : this.capacity(policy,t.dispatchId,g);
+    const reason=waiting ? '等待前置任务结束' : blockedByReview ? '等待只读审查结束' : this.capacity(policy,t.dispatchId,g);
     if(reason){
       t.prior={dispatchId:t.dispatchId,instanceId:parent.instanceId,continuation:t.continuation,directGrant:t.directGrant};
       t.queueOrder=g.revision+1;
@@ -595,7 +599,13 @@ export class BatchManager {
       for(const t of g.tasks){
         if(affected.has(t.id) || !t.dependsOn.some(id=>affected.has(id)))continue;
         affected.add(t.id);
-        if(!t.instanceId || t.reviewStale || t.deferred || t.status==='aborted')continue;
+        if(!t.instanceId || t.reviewStale || t.status==='aborted')continue;
+        // Pending follow-ups have not consumed anything yet. Invalidate
+        // the previous result so activation refreshes its dependency context.
+        if(t.deferred && t.prior) {
+          this.rows.expireResult(t.prior.dispatchId,t.prior.instanceId);
+          continue;
+        }
         t.resultStale=true;
         if(terminal(t.status))this.rows.expireResult(t.dispatchId,t.instanceId);
       }
@@ -646,6 +656,10 @@ export class BatchManager {
     if(!authorized && !t.directGrant)throw new Error('工作区授权已失效，追问未发送。请核对目录后手动重发。');
     const blocked=this.capacity(this.checkPolicy(g),rec.dispatchId,g);
     if(blocked)throw new CapacityChanged(blocked);
+    if(this.waitingOnInput(g,t))throw new CapacityChanged('等待前置任务结束');
+    this.dependencies(g,t);
+    if(t.codeFrom && t.prior && this.rows.state(t.prior.dispatchId)?.meta.resultStale)
+      throw new Error('前置代码已更新，请核对原工作树后重新派单。');
     this.verifyReview(g,t,rec.reviewTarget);
     this.replaceOutput(g,t);
     t.status='running';
@@ -708,9 +722,18 @@ export class BatchManager {
     this.wake();
   }
 
+  private waitingOnInput(g:Group,t:Task):boolean {
+    return g.tasks.some(dep=>t.dependsOn.includes(dep.id) &&
+      !(dep.deferred && t.reviewOf===dep.id && t.instanceId) &&
+      ['pending','queued','starting','running'].includes(dep.status));
+  }
+
   private dependencies(g:Group,t:Task): Dependency[] {
     return t.dependsOn.map(id=>{
-      const dep=g.tasks.find(task=>task.id===id);
+      const current=g.tasks.find(task=>task.id===id);
+      // A review already queued before a later write keeps its original target.
+      const dep=current?.deferred && current.prior && t.instanceId && t.reviewOf===id
+        ? {...current,...current.prior} : current;
       const state=dep?.instanceId && this.rows.state(dep.dispatchId);
       if (!dep || dep.reviewStale || dep.resultStale || !state || state.meta.reviewStale || state.meta.resultStale || state.instanceId!==dep.instanceId || state.conversationId!==g.conversationId ||
           state.sourceCwd!==g.cwd || state.status!=='completed') {
@@ -952,7 +975,7 @@ export class BatchManager {
           this.update(g);
           continue;
         }
-        const pending=g.tasks.filter(t=>t.status==='pending' && t.deferred && !t.stopping)
+        const pending=g.tasks.filter(t=>t.status==='pending' && t.deferred && !t.stopping && !this.waitingOnInput(g,t))
           .sort((a,b)=>(a.queueOrder||0)-(b.queueOrder||0))
           .find(t=>t.config.mode!=='write' || (!g.tasks.some(r=>r.reviewOf===t.id && r.deferred) &&
             (!t.workdir || this.hooks.canResume?.(t.workdir)!==false)));
@@ -1007,7 +1030,7 @@ export class BatchManager {
     let failure='', deferred=false, stale=false, blocked=false;
     try {
       await this.hooks.launch(group.batchId,{
-        id:task.id,title:task.title,recheck:task.recheck,reviewOf:task.reviewOf,dispatchId:task.dispatchId,prompt:task.prompt,dependsOn:task.dependsOn,
+        id:task.id,title:task.title,recheck:task.recheck,reviewOf:task.reviewOf,codeFrom:task.codeFrom,dispatchId:task.dispatchId,prompt:task.prompt,dependsOn:task.dependsOn,
         config:task.config,notifyParent:task.notifyParent,
       },scopeOf(group),deps);
     } catch(err) {
