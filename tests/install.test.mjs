@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { cleanRuntime } from '../scripts/install-runtime.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const name = 'agent-supervisor';
@@ -37,6 +39,10 @@ function fixture(t) {
 
 test('clean install and upgrade remove old runtime files but retain extras outside discovery', t => {
   const {run,src,target,backups,verifyData} = fixture(t);
+  for(const dir of ['.opencode','.codex']){
+    fs.mkdirSync(path.join(src,dir));
+    fs.writeFileSync(path.join(src,dir,'local.txt'),'local data');
+  }
   for (const extra of ['debug.log','local.sqlite','assets/test.svg','dist/development.mjs']) {
     fs.writeFileSync(path.join(src,extra),'not shipped');
   }
@@ -62,6 +68,85 @@ test('clean install and upgrade remove old runtime files but retain extras outsi
     assert.equal(fs.readFileSync(path.join(previous,file),'utf8'),'keep');
   }
   verifyData();
+});
+
+function goalResidue(base,owner={}) {
+  const goals=path.join(base,'.opencode/goals');
+  const sessions=path.join(goals,'state.json.sessions');
+  const session=path.join(sessions,'a'.repeat(64));
+  const createdAt=Date.now();
+  for(const parent of [goals,session]){
+    const lock=path.join(parent,'state.json.lock');
+    fs.mkdirSync(lock+'.claims-v2',{recursive:true});
+    fs.writeFileSync(lock,JSON.stringify({protocol:2,sentinel:true,
+      token:'opencode-goal-plugin-immutable-claims-v2',pid:1,hostname:'opencode-goal-plugin-v2.invalid',createdAt}));
+    const future=new Date(Date.UTC(2038,0,1));
+    fs.utimesSync(lock,future,future);
+  }
+  const token=randomUUID();
+  const claim=path.join(session,'state.json.lock.claims-v2','claim-'+token+'.json');
+  fs.writeFileSync(claim,JSON.stringify({protocol:2,token,pid:2_147_483_647,hostname:os.hostname(),createdAt,...owner}));
+  fs.writeFileSync(path.join(sessions,'.migration-v1-complete'),JSON.stringify({version:1,migratedAt:createdAt},null,2));
+  const state=path.join(session,'state.json');
+  const data={version:1,goals:[],results:[],archives:[],orderedSessions:[]};
+  fs.writeFileSync(state, JSON.stringify(data,null,2));
+  return {goals,state,session,data,claim};
+}
+
+test('successful manual update discards empty Goal snapshots with inactive local leases only in its own backup',t=>{
+  const {run,target,backups,verifyData}=fixture(t);
+  assert.equal(run().status,0);
+  goalResidue(target);
+  fs.mkdirSync(path.join(target,'.codex'));
+  const history=goalResidue(path.join(backups,'old/previous'));
+  const upgrade=run();
+  assert.equal(upgrade.status,0,upgrade.stderr);
+  assert.doesNotMatch(upgrade.stdout,/previous/);
+  assert.deepEqual(fs.readdirSync(backups),['old']);
+  assert.ok(fs.existsSync(history.state));
+  for (const dir of ['.codex','.opencode']) assert.ok(!fs.existsSync(path.join(target,dir)));
+  verifyData();
+});
+
+test('preserve the entire goal tree on user data, unrecognised files, active or unverifiable leases and links',t=>{
+  const {tmp}=fixture(t);
+  const external=path.join(tmp,'outside');
+  for(const fault of ['goals','results','archives','orderedSessions','future','ledger','lock','live','remote','invalid',
+    'symlink','hardlink','linked-dir','staging']){
+    const base=path.join(tmp,fault);
+    const owner=fault==='live'?{pid:process.pid}:fault==='remote'?{hostname:os.hostname()+'-other'}:
+      fault==='invalid'?{protocol:3}:{};
+    const {session,state,data,claim,goals}=goalResidue(base,owner);
+    if (Object.hasOwn(data,fault)||fault==='future') fs.writeFileSync(state,JSON.stringify({...data,[fault]:['keep']}));
+    if (fault==='ledger') fs.writeFileSync(path.join(goals,'ledger.jsonl'),'retain');
+    if (fault==='lock') fs.writeFileSync(path.join(goals,'state.json.lock'),'{}');
+    if (fault==='symlink'||fault==='hardlink'){
+      fs.renameSync(state,external);
+      if(fault==='symlink') fs.symlinkSync(external,state);
+      else fs.linkSync(external,state);
+    }
+    if(fault==='linked-dir'){
+      fs.renameSync(session,path.join(tmp,'other-session'));
+      fs.symlinkSync(path.join(tmp,'other-session'),session);
+    }
+    assert.ok(!cleanRuntime(base,fs.lstatSync(base),fault!=='staging'),fault);
+    assert.ok(fs.existsSync(state)&&fs.existsSync(claim)&&fs.existsSync(path.join(goals,'state.json.lock')),fault);
+  }
+});
+
+test('a Goal snapshot updated during lease inspection prevents cleanup',t=>{
+  const {tmp}=fixture(t);
+  const base=path.join(tmp,'previous');
+  const {state,claim,data}=goalResidue(base);
+  const updated=JSON.stringify({...data,results:['retain']});
+  t.mock.method(process,'kill',(pid,signal)=>{
+    assert.equal(signal,0);
+    fs.writeFileSync(state,updated);
+    throw Object.assign(Error('No owner'),{code:'ESRCH'});
+  });
+  assert.equal(cleanRuntime(base,fs.lstatSync(base),true),false);
+  assert.equal(fs.readFileSync(state,'utf8'),updated);
+  assert.ok(fs.existsSync(claim));
 });
 
 test('a damaged package or inconsistent bundled version never displaces the installed plugin', t => {

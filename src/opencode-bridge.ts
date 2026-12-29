@@ -847,7 +847,7 @@ export class OpenCodeBridge {
     await new Promise<void>((resolve, reject) => {
       this.serverConfigStamp = modelConfigStamp('opencode');
       const proc = this.processes.spawn(cli.path!, ['serve', '--hostname', '127.0.0.1', '--port', '0'], {
-        cwd: os.homedir(), windowsHide: true,
+        cwd: this.processes.probeCwd?.() ?? os.homedir(), windowsHide: true,
       }, 'serve');
       this.serverProc = proc;
       proc.stderr.resume();

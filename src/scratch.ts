@@ -5,7 +5,7 @@ const active = new Set<string>();
 const scanned = new Set<string>();
 const marker = '.agent-supervisor-owner';
 const graceMs = 15 * 60_000;
-type ScratchPrefix = 'agent-supervisor-diff-' | 'upload-';
+type ScratchPrefix = 'agent-supervisor-diff-' | 'upload-' | 'agent-supervisor-probe-';
 
 // A normal close removes its own directory immediately. After a crash only
 // recover private scratch directories with our marker and a confirmed dead owner.

@@ -1825,7 +1825,7 @@ function draftPolicy(): string {
 // Bind on the first edit, before a search, poll or host focus change can move the target.
 // A new edit gets its own identity. A late acknowledgement can only consume its own draft.
 function recordDraft(): void {
-  if (!state || inOverview() || state.conversationId === '_global') return;
+  if (!state?.activeCwd || inOverview() || state.conversationId === '_global') return;
   const text = $<HTMLTextAreaElement>('#composer-input').value;
   if (!text && !composerAttachments.length) {
     currentDraft = null;
@@ -2071,7 +2071,7 @@ function renderComposerControls(): void {
   if (!state || inOverview()) return;
   const unbound = state.conversationId === '_global';
   $('#dispatch-defaults').hidden = !unbound || (!defaultsDraft && !settingsQueue.has('_global'));
-  $('#btn-composer-mode').hidden = unbound;
+  $('#btn-composer-mode').hidden = unbound || !state.activeCwd;
   if (unbound) {
     $('#defaults-cancel').hidden = !defaultsDraft;
     const save = $<HTMLButtonElement>('#defaults-save');
@@ -2246,7 +2246,7 @@ function syncComposerActionButtons(): void {
   const task = getSelectedTask(exec);
   const stoppable = Boolean(task && (task.status === 'running' || task.status === 'pending'));
   const hasDraft = Boolean(input.value.trim() || composerAttachments.length);
-  const unbound = !state || inOverview() || state.conversationId === '_global';
+  const unbound = !state?.activeCwd || inOverview() || state.conversationId === '_global';
   const busy = unbound || Boolean(currentDraft?.job);
   const paused = composerMode==='auto' && !!(task?.memberQueued || task?.reviewStale || memberOf(task)?.member.reviewStale);
   renderParkedDrafts();
@@ -3588,6 +3588,10 @@ function renderTasksTab(container: HTMLElement): void {
     container.innerHTML = `<div class="empty-state">${HOME_LOGO}<h4>等待绑定当前对话</h4><p>可先在下方设置模型与权限，仅对未单独设置的对话生效。</p><p>只想设置本次对话？在目标对话中说<br>「打开监管器，先不要派单」。</p></div>`;
     return;
   }
+  if (!state.activeCwd) {
+    container.innerHTML = `<div class="empty-state">${HOME_LOGO}<h4>尚未选择项目目录</h4><p>请在反重力中打开目标项目，再回到当前对话派单。</p><p>你可以先查看模型、调整设置或检查更新。</p></div>`;
+    return;
+  }
   const exec = activeExecutor();
   const exName = exec === 'codex' ? 'Codex' : 'OpenCode';
   const grouped = groupedVisibleTasks(exec);
@@ -4256,6 +4260,10 @@ function buildDiffCardsHtml(task: DispatchRecord | null, filtered: DiffFile[], e
 }
 
 function renderDiffTab(container: HTMLElement, cardsOnly = false): void {
+  if (!state?.activeCwd) {
+    container.innerHTML = '<div class="empty-state"><h4>请先在反重力中打开项目，再查看代码变更。</h4></div>';
+    return;
+  }
   renderedTaskId = '';
   renderedTaskStatus = '';
   renderedQuestionSig = '';
@@ -4584,7 +4592,7 @@ async function loadDispatchPreview(): Promise<void> {
   const cwd = state.activeCwd;
   disarmSessionActions();
   dispatchPreview = null;
-  if (!global && cid === '_global') {
+  if (!cwd || (!global && cid === '_global')) {
     renderSessionsModal();
     return;
   }
@@ -4648,6 +4656,11 @@ function renderConversationRows(group: HTMLDetailsElement): void {
 function renderSessionsModal(): void {
   const body = $('#modal-sessions-body');
   if (!state) return;
+  if (!state.activeCwd) {
+    body.innerHTML = '<div class="sess-note">请先在反重力中打开项目，再管理派单记录。</div>';
+    $<HTMLButtonElement>('#modal-sessions-refresh').disabled = true;
+    return;
+  }
   const busy = clearingSessions || deletingTaskIds.size > 0;
   const global = showAllConversations;
   const enableNative = global ? globalDeleteNative : sessionDeleteNative;
@@ -4929,7 +4942,7 @@ function applySnapshot(incoming: SupervisorSnapshot & {batch?: {batchId:string};
   };
   $('.composer-dock').hidden = false;
   // restoreDraft measures scrollHeight before the first full paint.
-  $('.composer-input-row').hidden = cid === '_global';
+  $('.composer-input-row').hidden = cid === '_global' || !state.activeCwd;
   // Prevent a slower poll_state from regressing ANY task behind tickStream's newer revision (including terminal states)!
   for (let i = 0; i < state.tasks.length; i++) {
     const next = state.tasks[i];
@@ -6637,10 +6650,10 @@ function wireEvents() {
   });
 
   const submitComposer = async () => {
-    if (currentDraft?.job || panelClosed || inOverview()) return;
+    if (currentDraft?.job || panelClosed || inOverview() || !state?.activeCwd) return;
     const text = compInput.value.trim();
     if (!text && !composerAttachments.length) return;
-    if (!state || awaitingExplicitBinding || state.conversationId === '_global' ||
+    if (awaitingExplicitBinding || state.conversationId === '_global' ||
         (pinnedConversationId && state.conversationId !== pinnedConversationId)) {
       showComposerError('正在绑定对话，请等会话列表刷新后再发送。');
       return;
@@ -6825,9 +6838,9 @@ async function boot(): Promise<void> {
       if (!state) void pollNow(false);
     }, delayMs);
   };
-  function bindHost(cid: string, cwd: string): void {
+  function bindHost(cid: string, cwd?: string): void {
     awaitingExplicitBinding = false;
-    switchPanelScope(cid, cwd || (cid === pinnedConversationId ? pinnedCwd : ''));
+    switchPanelScope(cid, cwd ?? (cid === pinnedConversationId ? pinnedCwd : ''));
     if (!state) scheduleInitialFallbackPoll(300);
   }
   app.ontoolinput = (ev) => {
@@ -6838,7 +6851,7 @@ async function boot(): Promise<void> {
     if (cid) {
       if (hostContextId === '_global') hostContextId = '';
       if (hostContextId && cid !== hostContextId) return;
-      bindHost(cid, cwd);
+      bindHost(cid, cwd || undefined);
     } else if (awaitingExplicitBinding || (!hostContextId && pinnedConversationId && pinnedConversationId !== '_global')) {
       // A reused iframe cannot distinguish the new post-Hook result from a late
       // result for its old chat. Do not poll the previous ID while unbound.
@@ -6877,11 +6890,11 @@ async function boot(): Promise<void> {
     const cid = context.conversationId ?? context.conversation_id;
     const cwd = typeof context.cwd === 'string' ? context.cwd.trim() : '';
     // Context notifications are partial. An explicitly cleared ID means
-    // unbound, whereas changing just the theme or viewport preserves binding.
+    // unbound. Clearing cwd parks the old project draft. Omitted fields stay bound.
     if ('conversationId' in context || 'conversation_id' in context) {
       hostContextId = typeof cid === 'string' && cid.trim() ? cid.trim() : '_global';
-      bindHost(hostContextId, cwd);
-    } else if (cwd && cwd !== pinnedCwd && !awaitingExplicitBinding && (hostContextId || pinnedConversationId)) {
+      bindHost(hostContextId, 'cwd' in context ? cwd : undefined);
+    } else if ('cwd' in context && cwd !== pinnedCwd && !awaitingExplicitBinding && (hostContextId || pinnedConversationId)) {
       bindHost(hostContextId || pinnedConversationId, cwd);
     }
   }

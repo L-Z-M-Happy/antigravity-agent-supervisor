@@ -348,9 +348,10 @@ test('installing only Codex prevents cross-window launches and does not disable 
   assert.throws(()=>other.c.codex.processes.beforeSpawn(),/更新/);
   assert.throws(()=>other.store.withWriteLock(()=>other.store.claimSession({
     executor:'codex',nativeSessionId:'s',dispatchId:'d'},'fork')),/更新/);
-  assert.throws(()=>other.c.checkWriteConflict({status:'running',executor:'codex'}),/更新/);
+  const task={status:'running',sourceCwd:temp,workdir:temp};
+  assert.throws(()=>other.c.checkWriteConflict({...task,executor:'codex'}),/更新/);
   assert.doesNotThrow(()=>other.c.opencode.processes.beforeSpawn());
-  assert.doesNotThrow(()=>other.c.checkWriteConflict({status:'running',executor:'opencode'}));
+  assert.doesNotThrow(()=>other.c.checkWriteConflict({...task,executor:'opencode'}));
   service.launch(job,async()=>{});
   await service.task;
   assert.doesNotThrow(()=>other.c.codex.processes.beforeSpawn());

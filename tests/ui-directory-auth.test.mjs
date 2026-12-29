@@ -112,3 +112,49 @@ panelTest('legacy and unspecified pending tasks still offer both installed execu
     check(Boolean($('[data-remember-directory]')) === outside, 'wrong authorization scope');
   }
 });
+
+panelTest('clearing a project parks its draft and keeps model browsing and updates available without a send target', async ({
+  $, check, click, get, input, send, show, flush, state, wait,
+}) => {
+  const original = state.activeCwd;
+  const switchDirectory = async cwd => {
+    state.activeCwd = cwd;
+    send({method:'ui/notifications/host-context-changed',params:{cwd}});
+    show();
+    await flush();
+  };
+  input('#composer-input','project-only draft');
+  state.codexModels = [{id:'demo',displayName:'Demo',efforts:[]}];
+  await switchDirectory('');
+  const composer = $('#composer-input');
+  check($('#pane-inner').innerText.includes('尚未选择项目目录'), 'project guidance missing');
+  check(composer.disabled && !composer.value && $('#composer-send').disabled &&
+    $('#composer-attach').disabled && $('.composer-input-row').hidden, 'project composer still active');
+  input('#composer-input','synthetic text');
+  composer.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true}));
+  composer.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',metaKey:true,bubbles:true}));
+  await flush();
+  check(!get('open_supervisor').length && !get('stage_attachment').length, 'sent from a projectless view');
+  click('#btn-pick-model');
+  await wait(()=>get('poll_state').some(p=>p.inspect_on_demand && !p.cwd),'projectless model lookup');
+  check($('[data-pick-model="demo"]'),'models inaccessible');
+  click('#btn-settings');
+  click('#btn-updates');
+  check($('#modal-updates').open,'updates inaccessible');
+  click('#updates-close');
+  if ($('#modal-settings').open) click('#settings-close');
+  click('#tab-diff');
+  check(!$('#btn-diff-refresh') && !get('get_task_diff').length,'diff without a directory');
+  click('#tab-tasks');
+  click('#btn-sessions');
+  check(!get('list_dispatch_conversations').length && $('#modal-sessions-body').innerText.includes('打开项目'),
+    'unscoped history request');
+  click('#modal-sessions-close');
+  await switchDirectory('/other');
+  check(!composer.disabled && !composer.value,'draft escaped into a different project');
+  await switchDirectory(original);
+  check(composer.value==='project-only draft' && !$('#composer-send').disabled,'original draft not restored');
+  click('#composer-send');
+  await wait(()=>get('open_supervisor').length,'restored draft submission');
+  check(get('open_supervisor')[0].cwd===original,'restored draft misplaced');
+});

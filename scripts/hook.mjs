@@ -107,13 +107,22 @@ function resolveDataDir() {
   );
 }
 
+// A launch inside the installed plugin is not a project binding. Keep
+// workspaceKnown even when every path in the supplied list is filtered.
+const internalRoots = ['plugins','plugin-backups'].map(name =>
+  normalizePathSafe(path.join(os.homedir(), '.gemini/config', name, 'agent-supervisor')));
+const hookRoot = path.resolve(import.meta.dirname, '..');
+if (!fs.existsSync(path.join(hookRoot, 'src/server.ts'))) internalRoots.push(hookRoot);
+
+function projectPath(value) {
+  const dir = normalizePathSafe(value);
+  return !!dir && !internalRoots.some(root => dir === root || dir.startsWith(root + path.sep));
+}
+
 function extractEventCwd(event) {
-  if (typeof event.cwd === 'string' && event.cwd.trim()) return path.resolve(event.cwd.trim());
-  if (Array.isArray(event.workspacePaths)) {
-    const first = event.workspacePaths.find((p) => typeof p === 'string' && p.trim());
-    if (first) return path.resolve(first.trim());
-  }
-  return '';
+  const candidates = [event.cwd, ...(Array.isArray(event.workspacePaths) ? event.workspacePaths : [])];
+  const first = candidates.find(projectPath);
+  return first ? path.resolve(first.trim()) : '';
 }
 
 /**
@@ -184,11 +193,10 @@ function recordActiveContext(event, hierarchy) {
       prev = {};
     }
     const sameChat = cid && prev.conversationId === cid;
-    const paths = supplied
-      ? event.workspacePaths.filter(p => typeof p === 'string' && p.trim()).map(p => path.resolve(p.trim()))
-      : sameChat && Array.isArray(prev.workspacePaths) ? prev.workspacePaths : [];
+    const paths = (supplied ? event.workspacePaths : sameChat && Array.isArray(prev.workspacePaths) ? prev.workspacePaths : [])
+      .filter(projectPath).map(p => path.resolve(p.trim()));
     const workspaceKnown = supplied || Boolean(sameChat && prev.workspaceKnown);
-    const current = cwd || (!supplied && sameChat && prev.workspaceKnown !== undefined ? prev.cwd : '') || '';
+    const current = cwd || (!supplied && sameChat && prev.workspaceKnown !== undefined && projectPath(prev.cwd) ? prev.cwd : '') || '';
     const next = {
       conversationId: cid,
       cwd: workspaceKnown && !paths.some(p => isSameOrSub(current, p)) ? paths[0] || '' : current,
@@ -287,7 +295,7 @@ function handlePreTool(event) {
   const cid = hierarchy.callCid;
   const eventCwd = extractEventCwd(event);
   const wsPaths = [
-    ...(Array.isArray(event.workspacePaths) ? event.workspacePaths.filter((p) => typeof p === 'string' && p.trim()) : []),
+    ...(Array.isArray(event.workspacePaths) ? event.workspacePaths.filter(projectPath) : []),
     ...(eventCwd ? [eventCwd] : []),
   ];
   const call = event.toolCall || {};

@@ -1,0 +1,5 @@
+# Keep local state out of source archives, even if tracked accidentally.
+.opencode export-ignore
+.codex export-ignore
+.planning export-ignore
+/*[Aa][Gg][Ee][Nn][Tt][Ss].[Mm][Dd]* export-ignore

@@ -2,6 +2,8 @@
 // Used directly by install.sh and bundled into the running MCP server.
 // During an online update, no code from the downloaded archive is imported.
 import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import os from 'node:os';
 import path from 'node:path';
 
 export const name = 'agent-supervisor';
@@ -40,10 +42,118 @@ function verifyCopy(dir, expected, files) {
   if (!sameDirectory(dir, expected)) throw new Error('安装目录已变化，请重新检查。');
 }
 
-// Never recursively delete the previous directory. Only unlink regular files
-// from the runtime list, without following links or traversing unknown trees.
+// opencode-goal-plugin can create an empty v1 snapshot on an ordinary
+// session event. Recognise only its complete v2 lease layout. A different
+// shape, a ledger, or even one unverified owner preserves the entire tree.
 /** @param {string} dir @param {fs.Stats} expected */
-export function cleanRuntime(dir, expected) {
+function cleanEmptyGoals(dir, expected) {
+  /** @type {Map<string, fs.BigIntStats>} */
+  const entries = new Map();
+  /** @param {string} file */
+  function inspect(file) {
+    assert(entries.size < 4096);
+    const st = fs.lstatSync(file, { bigint:true });
+    assert(st.dev === BigInt(expected.dev) && !st.isSymbolicLink() && fs.realpathSync(file) === file);
+    entries.set(file, st);
+    return st;
+  }
+  /** @param {string} folder */
+  function list(folder) {
+    assert(inspect(folder).isDirectory());
+    const names = fs.readdirSync(folder);
+    assert(names.length <= 512);
+    return names.sort();
+  }
+  /** @param {string} file */
+  function read(file) {
+    const st = inspect(file);
+    assert(st.isFile() && st.nlink === 1n && st.size <= 4096n);
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const opened = fs.fstatSync(fd, { bigint:true });
+      assert(opened.dev === st.dev && opened.ino === st.ino && opened.ctimeNs === st.ctimeNs);
+      const bytes = Buffer.alloc(4097);
+      const size = fs.readSync(fd, bytes);
+      assert(BigInt(size) === st.size);
+      const raw = bytes.toString('utf8', 0, size);
+      const value = JSON.parse(raw);
+      // Reject ambiguous JSON (for example, duplicate keys).
+      assert(raw === JSON.stringify(value) || raw === JSON.stringify(value, null, 2));
+      return value;
+    } finally { fs.closeSync(fd); }
+  }
+  /** @param {string} folder */
+  function lease(folder) {
+    const lock = path.join(folder,'state.json.lock');
+    const guard = read(lock);
+    const { createdAt } = guard;
+    assert(Number.isSafeInteger(createdAt) && createdAt > 0);
+    assert.deepEqual(guard,{protocol:2, sentinel:true, token:'opencode-goal-plugin-immutable-claims-v2',
+      pid:1, hostname:'opencode-goal-plugin-v2.invalid', createdAt});
+    const mtime = fs.lstatSync(lock).mtimeMs;
+    assert(mtime >= Date.UTC(2038,0,1)-2000 && mtime > Date.now()+30_000);
+    const claims = lock+'.claims-v2';
+    for (const name of list(claims)) {
+      assert(/^claim-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.json$/.test(name));
+      const owner = read(path.join(claims,name));
+      const { pid, createdAt } = owner;
+      assert(Number.isSafeInteger(createdAt) && createdAt > 0);
+      assert(Number.isSafeInteger(pid) && pid > 0 && pid <= 0x7fffffff);
+      assert.deepEqual(owner, {protocol:2, token:name.slice(6,-5), pid, hostname:os.hostname(), createdAt});
+      try { process.kill(pid,0); }
+      catch (error) {
+        if (error && typeof error === 'object' && 'code' in error && error.code === 'ESRCH') continue;
+        throw error;
+      }
+      throw new Error('OpenCode 会话仍在使用中。');
+    }
+  }
+  const base = path.join(dir,'.opencode');
+  const goals = path.join(base,'goals');
+  const sessions = path.join(goals,'state.json.sessions');
+  const contents = list(base);
+  if (contents.length) {
+    assert.deepEqual(contents, ['goals']);
+    const files = list(goals);
+    if (files.length) {
+      assert.deepEqual(files,['state.json.lock','state.json.lock.claims-v2','state.json.sessions']);
+      lease(goals);
+      const ids = list(sessions);
+      assert(ids.shift() === '.migration-v1-complete');
+      const marker = read(path.join(sessions,'.migration-v1-complete'));
+      assert(Number.isSafeInteger(marker.migratedAt) && marker.migratedAt > 0);
+      assert.deepEqual(marker,{version:1,migratedAt:marker.migratedAt});
+      for (const id of ids) {
+        assert(/^[a-f0-9]{64}$/.test(id));
+        const folder = path.join(sessions,id);
+        assert.deepEqual(list(folder),['state.json','state.json.lock','state.json.lock.claims-v2']);
+        assert.deepEqual(read(path.join(folder,'state.json')), {version:1,goals:[],results:[],archives:[],orderedSessions:[]});
+        lease(folder);
+      }
+    }
+  }
+  // Finish checking all sessions before any unlink. Never recurse into
+  // newly added content, and recheck each object's identity before removal.
+  for (const [file,st] of entries) {
+    const current = fs.lstatSync(file, {bigint:true});
+    assert(current.dev === st.dev && current.ino === st.ino && current.ctimeNs === st.ctimeNs);
+  }
+  for (const [file,st] of [...entries].reverse()) {
+    const current = fs.lstatSync(file, { bigint:true });
+    assert(sameDirectory(dir, expected) && fs.realpathSync(file) === file &&
+      current.dev === st.dev && current.ino === st.ino);
+    if (st.isDirectory()) fs.rmdirSync(file);
+    else {
+      assert(current.ctimeNs === st.ctimeNs && current.nlink === 1n);
+      fs.unlinkSync(file);
+    }
+  }
+}
+
+// Never recursively delete the previous directory. Staging cleanup must
+// only touch the runtime list, including after a failed installation.
+/** @param {string} dir @param {fs.Stats} expected */
+export function cleanRuntime(dir, expected, previous = false) {
   try {
     if (!sameDirectory(dir, expected)) return false;
     const parents = new Set();
@@ -58,6 +168,11 @@ export function cleanRuntime(dir, expected) {
     for (const parent of [...parents].sort((a, b) => b.length - a.length)) {
       if (!sameDirectory(dir, expected)) return false;
       if (fs.realpathSync(parent) === parent && !fs.readdirSync(parent).length) fs.rmdirSync(parent);
+    }
+    if (previous && sameDirectory(dir, expected)) {
+      const codex = path.join(dir,'.codex');
+      if (fs.lstatSync(codex,{throwIfNoEntry:false})?.isDirectory() && !fs.readdirSync(codex).length) fs.rmdirSync(codex);
+      if (fs.lstatSync(path.join(dir,'.opencode'),{throwIfNoEntry:false})?.isDirectory()) cleanEmptyGoals(dir, expected);
     }
     if (!sameDirectory(dir, expected) || fs.readdirSync(dir).length) return false;
     fs.rmdirSync(dir);
@@ -120,5 +235,5 @@ export function switchRuntime(root, stage, previous, initial, staged, files) {
   } catch {
     return '无法确认旧目录属于监管器，已完整保留在 ' + recovery + '。';
   }
-  if (!cleanRuntime(previous, initial)) return '旧目录有额外文件或清理未完成，请核对 ' + recovery + '。';
+  if (!cleanRuntime(previous, initial, true)) return '旧目录有额外文件或清理未完成，请核对 ' + recovery + '。';
 }

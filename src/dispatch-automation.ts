@@ -143,6 +143,7 @@ export class AutomationService {
   }
 
   check(config: ResolvedAutomation, scope: BatchScope): void {
+    this.host.directories.requireProject(scope.cwd);
     assertProjectIdentity(scope.cwd, config.projectIdentity);
     if (config.schemaVersion!==2) throw new Error('旧任务使用旧版权限方案，请核对设置后新建任务。');
     if (config.settingsRevision !== this.host.store.getChatSettings(scope.conversationId).updatedMs) {

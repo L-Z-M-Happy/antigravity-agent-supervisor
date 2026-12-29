@@ -83,6 +83,8 @@ bash install.sh
 
 ## 首次派单
 
+还没打开项目时，监管器使用单独的临时目录探测模型，仍可调整设置和检查更新。面板提示「尚未选择项目目录」时，在反重力里打开目标项目再派单。反重力已知实际项目绝对路径时也可通过 `cwd` 指定，原有的工作区外授权仍然生效。监管器安装目录、备份目录和临时探测目录不能作为派单目标。
+
 想先选好模型和权限，可以按需要选择设置范围。
 
 - **只设置当前对话**。在目标对话里说「打开监管器，先不要派单」。确认侧栏已绑定，再用底部控件设置模型、思考强度和权限。
@@ -305,9 +307,13 @@ Linux 上仅为可识别且有写入权限的安装布局提供一键更新。�
 | 下载、解压或切换前校验失败 | 现有安装保持不变。检查网络、磁盘空间和写入权限后再试。 |
 | 目录切换或就位校验失败，已还原旧版 | 重新打开面板，核对版本后再安排更新。 |
 | 无法自动还原 | 先保留面板提示的 `previous` 目录。如果标准安装路径为空缺，可将该目录移回 `~/.gemini/config/plugins/agent-supervisor` 后重载插件，或重新下载完整正式包执行手动安装。目标路径已有内容时请先核实，勿强行覆盖其他安装。 |
-| 就位校验通过 | 自动清理本次旧版的已知程序文件。额外文件或未能清理的文件留在提示目录，清理失败不会撤销成功的安装。此前的历史备份、派单数据和工作树保留。 |
+| 就位校验通过 | 自动清理本次旧版的已知程序文件和下述可确认的空目录。其他文件或未能清理的文件留在提示目录，清理失败不会撤销成功的安装。此前的历史备份、派单数据和工作树保留。 |
 
 自动还原针对安装时能捕获的文件切换及校验错误。若断电或进程被强制终止，请先检查安装目录和本次暂存目录。若安装成功后发现新版不兼容，可手动下载所需版本重新安装。
+
+**v1.3.8 的清理范围**仅限本次成功替换的旧安装。安装器可移除空的 `.codex/`、`.opencode/` 和 `.opencode/goals/`，也会识别 Goal 插件的空会话快照。所有目标、结果、归档和会话顺序都为空，且锁格式可识别、没有仍在使用的进程，才会清理。非空记录、未知文件、链接或无法确认的锁会保留。不会扫描历史备份，也不会清理项目中的同名目录。
+
+在线更新由已安装的版本执行。从 v1.3.7 升到 v1.3.8 时，旧版仍可能保留上述空文件。从 v1.3.8 发起下一次更新时会应用新规则。手动运行 v1.3.8 包里的安装脚本会立即使用新规则。
 
 ## 常见问题
 
@@ -368,7 +374,7 @@ Linux 上仅为可识别且有写入权限的安装布局提供一键更新。�
 
 共注册 **28 个 MCP 工具**，其中 9 个供模型与面板共用，19 个仅供面板调用。
 
-反重力的常驻规则在 [rules/AGENTS.md](../rules/AGENTS.md)，具体操作和调用示例在 [agent-supervisor 技能](../skills/agent-supervisor/SKILL.md)。需要查看一轮任务时，保留原对话和派单时的项目 `cwd`。实际执行目录 `workdir` 可能是另一个 Git 工作树。
+反重力的常驻规则在 [rules/AGENTS.md](../rules/AGENTS.md)，具体操作和调用示例在 [agent-supervisor 技能](../skills/agent-supervisor/SKILL.md)。需要查看一轮任务时，保留原对话和派单时的项目 `cwd`。实际执行目录 `workdir` 可能是另一个 Git 工作树。面板返回 `activeCwd` 为空时，请确认实际项目并指定 `cwd` 后再派单，不要传入监管器安装目录、备份目录或临时探测目录。
 
 以下参数用于反重力通过 MCP 派单，不改变侧栏的手动操作和权限设置。
 
@@ -402,7 +408,7 @@ Linux 上仅为可识别且有写入权限的安装布局提供一键更新。�
 | `cancel_task` | 中止已有派单或撤销排队追问。停止整组或取消待确认方案请在协作页操作 |
 | `get_task_status` | 按需查询任务状态、计划进度、上下文用量与分页回复 |
 | `get_task_diff` | 查看本轮任务快照或当前工作区的 Git 差异，超限时提供预览提示 |
-| `list_models` | 按目录读取 Codex / OpenCode 模型、思考档位、能力与额度。用 `refresh=true` 强制查询，目标执行器返回 `status.error` 时先核实再派单 |
+| `list_models` | 未绑定项目时在临时目录探测全局配置。打开项目后按目录读取 Codex / OpenCode 模型、思考档位、能力与额度。用 `refresh=true` 强制查询，目标执行器返回 `status.error` 时先核实再派单 |
 
 <sub>面板内部专用工具（对模型隐藏）包括 <code>automation_settings</code> · <code>batch_control</code> · <code>ui_handshake</code> · <code>manage_updates</code> · <code>resource_monitor</code> · <code>stage_attachment</code> · <code>reply_question</code> · <code>list_dispatch_conversations</code> · <code>poll_state</code> · <code>stream_task</code> · <code>save_settings</code> · <code>confirm_pending</code> · <code>compact_context</code> · <code>fork_session</code> · <code>run_opencode_action</code> · <code>delete_task</code> · <code>apply_worktree</code> · <code>clear_sessions</code> · <code>get_session_history</code></sub>
 
@@ -422,3 +428,6 @@ npm test
 开发需要 Git、Node.js 和 npm。代理回归使用 OpenSSL 在临时目录生成测试证书。CI 在 Ubuntu 上分别使用 Node.js 22 和 24 执行检查。回归测试使用临时工作目录和隔离数据。面板测试需要 Chrome 或 Chromium，可设置 `CHROME_BIN` 指向可执行文件。
 
 构建自动输出 `dist/server.mjs`、`dist/notifier.mjs` 与自包含单文件面板 `ui/app.html`。
+
+
+发布时从仓库根目录运行 `node scripts/package-release.mjs <新输出目录> [提交或树对象]`。默认打包 HEAD，生成 `antigravity-agent-supervisor.tar.gz` 和 `SHA256SUMS`。打包前会检查文件清单，排除各层级的 `.opencode/`、`.codex/`、`.planning/` 以及根目录本地开发规则和临时文件，保留插件加载的 `rules/AGENTS.md`。全新安装及在线升级只复制运行文件清单里的内容。

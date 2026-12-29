@@ -31,6 +31,10 @@ for (const entry of runtime) {
 const sentinel = path.join(temp,'should-never-run');
 fs.writeFileSync(path.join(release,'install.sh'),'#!/bin/sh\ntouch "' + sentinel + '"\n',{mode:0o700});
 fs.writeFileSync(path.join(release,'extra.log'),'skip');
+for(const dir of ['.opencode','.codex']){
+  fs.mkdirSync(path.join(release,dir));
+  fs.writeFileSync(path.join(release,dir,'local.txt'),'never install');
+}
 fs.writeFileSync(path.join(release,'scripts/install-runtime.mjs'), 'throw Error("must not load from archive")');
 const git = (...args) => execFileSync('git',args,{cwd:release, env:{PATH:process.env.PATH,HOME:temp,GIT_CONFIG_NOSYSTEM:'1'},
   maxBuffer:16*1024*1024});
@@ -192,6 +196,8 @@ test('cancellation or a staging change cannot replace the installed plugin',asyn
 test('self-update prunes the prior runtime only after verification and leaves unrelated backups alone',async t=>{
   const {install,root,backups,checkData}=fixture(t);
   fs.unlinkSync(path.join(root,'custom.txt'));
+  fs.mkdirSync(path.join(root,'.codex'));
+  fs.mkdirSync(path.join(root,'.opencode/goals'),{recursive:true});
   const history=path.join(backups,'history','previous');
   fs.mkdirSync(history,{recursive:true});
   fs.writeFileSync(path.join(history,'plugin.json'),'unrelated');

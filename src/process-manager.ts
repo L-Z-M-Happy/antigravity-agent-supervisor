@@ -77,6 +77,7 @@ export class ProcessManager {
   // A fresh verification bridge can run without access to the caller's
   // credentials, startup scripts, local project or CLI profile.
   isolatedChild?: { cwd: string; env: NodeJS.ProcessEnv };
+  probeCwd?: () => string;
   beforeSpawn?: () => void;
   onSpawn?: (pid: number, kind: string) => () => void;
 
@@ -95,8 +96,10 @@ export class ProcessManager {
   spawn(command: string, args: string[], opts: Options, kind: string): ChildProcessWithoutNullStreams {
     if (this.closing) throw new Error('进程管理器已关闭，无法启动新任务。');
     this.beforeSpawn?.();
+    const cwd = this.isolatedChild?.cwd ?? opts.cwd ?? this.probeCwd?.();
+    const env = this.isolatedChild?.env ?? opts.env ?? process.env;
     const child = spawn(command, args, {
-      ...opts, ...this.isolatedChild, stdio: ['pipe', 'pipe', 'pipe'], detached: groups, windowsHide: true,
+      ...opts, cwd, env: cwd ? { ...env, PWD: cwd } : env, stdio: ['pipe', 'pipe', 'pipe'], detached: groups, windowsHide: true,
     });
     let resolve!: () => void;
     const closed = new Promise<void>(done => { resolve = done; });

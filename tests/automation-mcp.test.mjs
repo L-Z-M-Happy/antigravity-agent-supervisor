@@ -293,7 +293,10 @@ test('runtime documentation: the skill, guide and hook agree with the server on 
   }
   assert.equal(schema('poll_state').inspect_on_demand.type,'boolean');
   assert.equal(schema('list_models').refresh.type,'boolean');
-  for (const doc of [rules,skill,guide,client.getInstructions()]) assert.match(doc,/status\.error/);
+  for (const doc of [rules,skill,guide,client.getInstructions()]) {
+    assert.match(doc,/status\.error/);
+    assert.match(doc,/监管器安装目录/);
+  }
   for (const doc of [skill,guide]) assert.match(doc,/refresh=true/);
   for (const fields of [schema('open_supervisor').batch.properties,schema('dispatch_batch')]) {
     assert.equal(fields.tasks.items.properties.allow_after_completion.type,'boolean');

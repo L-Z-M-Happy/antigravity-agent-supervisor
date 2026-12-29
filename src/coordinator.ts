@@ -21,6 +21,7 @@ import {
   type StoredAttachment,
   type PreparedUpload,
 } from './attachments.js';
+import { CliDirectories } from './cli-directories.js';
 import { CodexBridge, type ActiveCodexTurn } from './codex-bridge.js';
 import { OpenCodeBridge, type ActiveOpenCodeTurn } from './opencode-bridge.js';
 import { startGitReview, type GitReview } from './git-review.js';
@@ -359,7 +360,10 @@ export class SupervisorCoordinator {
   readonly automation: AutomationService;
   readonly reviews: ReviewGuard;
 
-  constructor(store?: SupervisorStore) {
+  readonly directories: CliDirectories;
+
+  constructor(store?: SupervisorStore, pluginRoot?: string) {
+    this.directories = new CliDirectories(pluginRoot);
     this.store = store || new SupervisorStore();
     this.reviews=new ReviewGuard(this.store);
     this.automation = new AutomationService(this, () => this.resourceMode, () => this.notifySidecar());
@@ -368,6 +372,7 @@ export class SupervisorCoordinator {
     this.opencode = new OpenCodeBridge(this.store.dataDir);
     for (const manager of [this.codex.processes, this.opencode.processes]) {
       if (!manager) continue;
+      manager.probeCwd = () => this.directories.probe();
       manager.beforeSpawn = () => this.store.assertUpdateIdle(manager.role);
       manager.onSpawn = (pid,kind) => this.store.withWriteLock(() => {
         this.store.assertUpdateIdle(manager.role);
@@ -442,6 +447,7 @@ export class SupervisorCoordinator {
       if (!this.finishing.has(id)) this.flushLiveToStore(id);
     }
     await closed;
+    this.directories.close();
     for (const rec of [...this.liveTasks.values()]) {
       this.finishDispatch(rec, 'aborted', '', '监管器已退出，本轮已停止。');
     }
@@ -532,16 +538,18 @@ export class SupervisorCoordinator {
         if (typeof d === 'string' && isExistingDir(d)) roots.add(normalizeDirPath(d));
       }
     }
-    return Array.from(roots);
+    return Array.from(roots).filter(dir => !this.directories.internal(dir));
   }
 
   isDirAuthorized(dir: string, conversationId: string, strictWorkspace: boolean): boolean {
+    if (!dir || this.directories.internal(dir)) return false;
     const authorizedRoots = this.getAuthorizedWorkspaceRoots(conversationId);
     if (authorizedRoots.length === 0) return !strictWorkspace;
     return authorizedRoots.some((r) => isSameOrSubPath(dir, r));
   }
 
   public assertSafeCwd(cwd: string, conversationId = ''): string {
+    this.directories.requireProject(cwd);
     const resolved = path.resolve(cwd.trim());
     if (isOverbroadOrSystemDir(resolved)) {
       throw new Error(`已拒绝访问过宽或系统敏感目录：${resolved}`);
@@ -630,7 +638,7 @@ export class SupervisorCoordinator {
     const valid = roots
       .map((r) => (r && r.trim() ? path.resolve(r.trim()) : ''))
       .filter((r) => Boolean(r) && fs.existsSync(r));
-    this.workspaceRoots = valid.filter((r) => !isOverbroadOrSystemDir(r));
+    this.workspaceRoots = valid.filter((r) => !isOverbroadOrSystemDir(r) && !this.directories.internal(r));
   }
 
   private readActiveHookContext(cid: string) {
@@ -716,8 +724,12 @@ export class SupervisorCoordinator {
     return id ? assertValidConversationId(id) : '_global';
   }
 
+  private usableProject(dir?: string): dir is string {
+    return !!dir && isExistingDir(dir) && !isOverbroadOrSystemDir(dir) && !this.directories.internal(dir);
+  }
+
   rememberCwd(conversationId: string, cwd?: string): void {
-    if (isExistingDir(cwd)) {
+    if (this.usableProject(cwd)) {
       if (this.lastCwdByConv.size >= 256) {
         const oldest = this.lastCwdByConv.keys().next().value;
         if (oldest) this.lastCwdByConv.delete(oldest);
@@ -732,37 +744,42 @@ export class SupervisorCoordinator {
       throw new Error('指定的工作目录已不存在或不可访问，请重新选择目录。');
     }
     if (isExistingDir(requestedCwd)) {
+      this.directories.requireProject(requestedCwd!);
       const resolved = normalizeDirPath(requestedCwd!.trim());
       if (opts.remember) this.rememberCwd(cid, resolved);
       return resolved;
     }
     const hookCtx = this.readActiveHookContext(cid);
     if (hookCtx && ((cid !== '_global' && hookCtx.conversationId === cid) || (cid === '_global' && !hookCtx.conversationId))) {
-      const hookDir = hookCtx.cwd || hookCtx.workspacePaths[0] || '';
-      if (isExistingDir(hookDir)) return normalizeDirPath(hookDir);
+      const hookDir = [hookCtx.cwd, ...hookCtx.workspacePaths].find(dir => this.usableProject(dir));
+      if (hookDir) return normalizeDirPath(hookDir);
+      if (hookCtx.workspaceKnown) return '';
     }
     if (cid !== '_global') {
       const agConv = this.readConversation(cid);
-      if (isExistingDir(agConv?.cwd)) return normalizeDirPath(agConv!.cwd);
+      if (this.usableProject(agConv?.cwd)) return normalizeDirPath(agConv.cwd);
       const remembered = this.lastCwdByConv.get(cid);
-      if (isExistingDir(remembered)) return normalizeDirPath(remembered!);
+      if (this.usableProject(remembered)) return normalizeDirPath(remembered!);
       const recent = this.store.listDispatches({ conversationId: cid, limit: 10, summary: true });
       for (const r of recent) {
         // Never fall back to unconfirmed pending (or cancelled-before-start) dispatches' sourceCwd/workdir
         if (r.status === 'pending' || !r.executor || r.startedMs == null) continue;
-        if (isExistingDir(r.sourceCwd)) return normalizeDirPath(r.sourceCwd);
-        if (isExistingDir(r.workdir)) return normalizeDirPath(r.workdir);
+        if (this.directories.internal(r.sourceCwd)) continue;
+        if (this.usableProject(r.sourceCwd)) return normalizeDirPath(r.sourceCwd);
+        if (this.usableProject(r.workdir)) return normalizeDirPath(r.workdir);
       }
     }
     for (const root of this.workspaceRoots) {
-      if (isExistingDir(root)) return normalizeDirPath(root);
+      if (this.usableProject(root)) return normalizeDirPath(root);
     }
     const fallbackRemembered = this.lastCwdByConv.get(cid);
-    if (isExistingDir(fallbackRemembered)) return normalizeDirPath(fallbackRemembered!);
-    return normalizeDirPath(process.cwd());
+    if (this.usableProject(fallbackRemembered)) return normalizeDirPath(fallbackRemembered!);
+    // The host often starts the MCP process inside the plugin installation.
+    return '';
   }
 
   private matchesDir(recDir: string, activeCwd: string): boolean {
+    if (!activeCwd || this.directories.internal(recDir)) return false;
     if (!recDir) return true;
     if (isOverbroadOrSystemDir(activeCwd)) return false;
     return isSameOrSubPath(recDir, activeCwd);
@@ -911,6 +928,7 @@ export class SupervisorCoordinator {
 
     const activeCwd = resolvedExplicitCwd || this.resolveActiveCwd(conversationId, undefined);
     const checkDirectory = () => {
+      this.directories.requireProject(activeCwd);
       if (input.fromUi) return;
       const safeActive=this.assertSafeCwd(activeCwd,conversationId);
       if (this.isDirAuthorized(safeActive,conversationId,Boolean(input.strictWorkspace))) return;
@@ -1331,6 +1349,7 @@ export class SupervisorCoordinator {
       if (opts.slashCommand) throw new Error('自动任务不能切换到斜杠命令，请另建会话。');
     }
     const sourceCwd = parent.sourceCwd;
+    this.directories.requireProject(sourceCwd);
     const outside=!this.isDirAuthorized(sourceCwd,conversationId,true);
     if (!opts.fromUi && outside) {
       throw new Error('原任务的目录不在当前授权范围内。请在面板中继续，或重新派单并确认目录。');
@@ -2413,8 +2432,9 @@ export class SupervisorCoordinator {
     const historyLimit = Math.max(1, Math.min(opts.historyLimit ?? 200, 100000));
     const historyScope: 'current' = 'current';
     const query = (opts.query || '').trim().slice(0, 160);
-    let activeCwd = this.resolveActiveCwd(conversationId, opts.cwd);
-    if (!opts.cwd && !query && conversationId !== '_global') {
+    // A panel may receive the host's installation path before a project is bound.
+    let activeCwd = opts.cwd && this.directories.internal(opts.cwd) ? '' : this.resolveActiveCwd(conversationId, opts.cwd);
+    if (activeCwd && !opts.cwd && !query && conversationId !== '_global') {
       // When opening the side pane without an explicit cwd, if the conversation's default workspace
       // directory has 0 tasks while this conversation has active/recent confirmed tasks in another
       // directory (e.g. plugin development outside workspace), automatically point the view there.
@@ -2428,7 +2448,7 @@ export class SupervisorCoordinator {
       if (!hasInDefault) {
         const anyTasks = this.store.listDispatches({ conversationId, limit: 20, summary: true });
         const isConfirmedStarted = (t: DispatchRecord) =>
-          t.status !== 'pending' && Boolean(t.executor) && t.startedMs != null && isExistingDir(t.sourceCwd || t.workdir);
+          t.status !== 'pending' && Boolean(t.executor) && t.startedMs != null && this.usableProject(t.sourceCwd || t.workdir);
         const preferred =
           anyTasks.find((t) => t.status === 'running' && isConfirmedStarted(t)) ||
           anyTasks.find((t) => isConfirmedStarted(t));
@@ -2461,12 +2481,13 @@ export class SupervisorCoordinator {
     // (even on forceRefresh!), and never block initial panel paint on cold CLI introspection.
     const refreshCodex = forceRefresh && (activeExec === 'codex' || inspectedExecutor === 'ask');
     const refreshOpenCode = forceRefresh && (activeExec === 'opencode' || inspectedExecutor === 'ask');
+    const inspectCwd = activeCwd || this.directories.probe();
     const [cxInfo, ocInfo] = await Promise.all([
-      this.codex.inspect(activeCwd, refreshCodex, {
+      this.codex.inspect(inspectCwd, refreshCodex, {
         backgroundOnly: !refreshCodex && !(opts.inspectOnDemand && activeExec === 'codex'),
         skipRefresh: !refreshCodex && activeExec !== 'codex',
       }),
-      this.opencode.inspect(activeCwd, refreshOpenCode, {
+      this.opencode.inspect(inspectCwd, refreshOpenCode, {
         backgroundOnly: !refreshOpenCode && !(opts.inspectOnDemand && activeExec === 'opencode'),
         skipRefresh: !refreshOpenCode && activeExec !== 'opencode',
       }),
@@ -2479,7 +2500,7 @@ export class SupervisorCoordinator {
     const notifierActive = Boolean(this.store.getActiveNotifierListener());
     const automationPolicy = this.automation.policy();
     const scope = { conversationId, cwd: activeCwd };
-    const groups = conversationId === '_global' ? [] : this.automation.batches.list(scope);
+    const groups = !activeCwd || conversationId === '_global' ? [] : this.automation.batches.list(scope);
     if(groups.length && !this.closing)void this.reviews.audit(scope,groups,
       (group,id,instance)=>this.automation.batches.markReviewStale(scope,group,id,instance)).catch(()=>{});
     // Check a lightweight connection-specific stamp before reading any history.
@@ -2527,12 +2548,12 @@ export class SupervisorCoordinator {
       conversationId, summary: true,
       filter: (row: {sourceCwd:string; workdir:string}) => this.matchesDir(row.sourceCwd || row.workdir || '', activeCwd),
     };
-    const page = conversationId === '_global' ? [] :
+    const page = !activeCwd || conversationId === '_global' ? [] :
       this.store.listDispatches({ ...listOptions, query, limit: historyLimit + 1 });
     const hasMore = page.length > historyLimit;
     if (hasMore) page.pop();
     // A search or history boundary must never hide an outstanding approval.
-    const priority = conversationId === '_global' || (!query && !hasMore) ? [] :
+    const priority = !activeCwd || conversationId === '_global' || (!query && !hasMore) ? [] :
       this.store.listDispatches({ ...listOptions, noLimit:true, priorityOnly:true, priorityFocus:query && !opts.memberFocus ? '' : focusId });
     const rawTasks = [...new Map([...priority,...page].map(t => [t.dispatchId,t])).values()]
       .filter(t => this.matchesConversationAndDir(t, conversationId, activeCwd));
@@ -3076,6 +3097,8 @@ export class SupervisorCoordinator {
   }
 
   private checkWriteConflict(rec: DispatchRecord): void {
+    this.directories.requireProject(rec.sourceCwd);
+    this.directories.requireProject(rec.workdir);
     assertWorktreeIdentity(rec);
     if (!rec.automation && rec.sourceIdentity) assertProjectIdentity(rec.sourceCwd,rec.sourceIdentity);
     if (rec.automation) {
