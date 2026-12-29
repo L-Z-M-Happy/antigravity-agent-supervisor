@@ -77,6 +77,7 @@ function setup(t) {
     if (path.startsWith('/api/model/default?')) return { data: { providerID: 'local', id: 'default' } };
     if (path === root+'/model') { fixture.session.model = body.model; return {}; }
     if (path === '/api/session') {
+      fixture.session.agent=body.agent;
       fixture.session.model=body.model;
       if (!fixture.dropPermissions) fixture.session.permissions = body.permissions;
       return { data: fixture.session };
@@ -891,4 +892,88 @@ for(const mode of ['wrong-provider','retired-variant','valid'])test('v143 inheri
     assert.equal(f.calls.find(c=>c.path==='/api/session').body.model,undefined);
     f.emit('session.execution.succeeded');await flush();
   }else assert.equal(f.done[0]?.status,'failed');
+});
+
+for (const change of ['rules','directory','inbox','busy','revert','agent']) {
+  test('OpenCode resume revalidates changed '+change+' after setting the Agent',async t=>{
+    const f=setup(t);
+    f.session.agent='plan';
+    await f.start({mode:'read-only'});
+    f.emit('session.execution.succeeded');
+    await flush();
+    f.calls.length=0;
+    const api=f.bridge.apiRequest;
+    f.bridge.apiRequest=async(method,url,body)=>{
+      const result=await api(method,url,body);
+      if(method==='POST' && url===root+'/agent'){
+        if(change==='rules')f.session.permissions=undefined;
+        if(change==='directory')f.session.location={directory:tmpdir()};
+        if(change==='inbox')f.inbox=[{type:'user',id:'another'}];
+        if(change==='busy')f.session.time.busy=Date.now();
+        if(change==='revert')f.session.revert={messageID:'reverted'};
+        if(change==='agent')f.session.agent='build';
+      }
+      return result;
+    };
+    await f.start({mode:'read-only',resumeSessionId:sid});
+    assert.ok(!f.calls.some(c=>c.path.endsWith('/prompt')),'unexpected prompt');
+    assert.equal(f.done.at(-1)?.status,'failed');
+  });
+}
+
+test('OpenCode explicit manual model does not skip the resumed native permission check',async t=>{
+  const f=setup(t);
+  f.session.permissions=[{action:'*',resource:'*',effect:'allow'}];
+  await f.start({resumeSessionId:sid,model:'custom/ns/model'});
+  assert.ok(!f.calls.some(c=>c.method==='POST'),'unexpected mutation');
+  assert.match(f.done[0]?.error,/权限/);
+});
+
+for (const mode of ['read-only','write'])test('OpenCode stable explicit '+mode+' session can resume with matching grants',async t=>{
+  const f=setup(t);
+  const agent=mode==='read-only'?'plan':'build';
+  const opts={mode,agent,model:'custom/ns/model',variant:'high'};
+  f.session.agent=agent;
+  await f.start(opts);
+  f.emit('session.execution.succeeded');await flush();
+  await f.start({...opts,resumeSessionId:sid});
+  assert.equal(f.calls.filter(c=>c.path.endsWith('/prompt')).length,2);
+  f.emit('session.execution.succeeded');await flush();
+  assert.deepEqual(f.done.map(d=>d.status),['completed','completed']);
+});
+
+for(const detail of ['missing','matching','different'])test('a short creation receipt requires a confirmed Agent in the full session: '+detail,async t=>{
+  const f=setup(t),api=f.bridge.apiRequest;
+  f.bridge.apiRequest=async(method,url,body)=>{
+    const res=await api(method,url,body);
+    if(url!=='/api/session')return res;
+    f.session.agent=detail==='missing'?undefined:detail==='matching'?'build':'other';
+    return {data:{id:sid}};
+  };
+  await f.start({agent:'build',model:'custom/ns/model'});
+  assert.equal(f.calls.some(c=>c.path.endsWith('/prompt')),detail==='matching');
+  if(detail==='matching'){f.emit('session.execution.succeeded');await flush();}
+  assert.equal(f.done.at(-1)?.status,detail==='matching'?'completed':'failed');
+});
+
+for(const change of ['agent','permissions','inbox','cancel','none'])test('OpenCode revalidates consent after the async handoff: '+change,async t=>{
+  const f=setup(t),api=f.bridge.apiRequest;
+  f.session.agent='plan';
+  const opts={agent:'plan',mode:'read-only',model:'custom/ns/model'};
+  await f.start(opts);f.emit('session.execution.succeeded');await flush();
+  f.calls.length=0;
+  let allowed=true,afterPermit=false;
+  f.bridge.apiRequest=async(method,url,body)=>{
+    if(afterPermit && change==='cancel' && url===root)allowed=false;
+    return api(method,url,body);
+  };
+  await f.start({...opts,resumeSessionId:sid,assertBeforePrompt:async()=>{
+    if(change==='agent')f.session.agent=undefined;
+    if(change==='permissions')f.session.permissions=undefined;
+    if(change==='inbox')f.inbox=[{type:'user',id:'other'}];
+    afterPermit=true;
+  },assertBeforeSubmit:()=>allowed});
+  assert.equal(f.calls.some(c=>c.path.endsWith('/prompt')),change==='none');
+  if(change==='none'){f.emit('session.execution.succeeded');await flush();}
+  assert.equal(f.done.at(-1)?.status,change==='none'?'completed':change==='cancel'?'aborted':'failed');
 });

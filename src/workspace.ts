@@ -309,7 +309,7 @@ export function planWorkspace(opts: {
     removeWorktreeIfManaged(opts.dataDir, wtPath, sourceCwd);
     throw new Error('隔离工作树缺少对应子目录，已拒绝扩大工作范围。');
   }
-  if(opts.sharedInput){
+  if(!hasConflict && !opts.seed){
     // A Git diff alone cannot see line-ending or clean/smudge conversions.
     // Read the private index relative to the authorized directory and check
     // both on-disk versions against its file names, modes and raw bytes.
@@ -322,7 +322,7 @@ export function planWorkspace(opts: {
           physicalMismatch(sourceCwd,snap.blobs,ignoredPaths(sourceCwd)) ||
           physicalMismatch(finalWorkdir,snap.blobs))
         throw new Error('原地文件与工作树基线无法逐字节核对，请检查执行权限、换行转换和 Git 过滤器。');
-      inheritedTree=checkedGit(wtPath,['rev-parse','HEAD^{tree}']).trim();
+      if(opts.sharedInput)inheritedTree=checkedGit(wtPath,['rev-parse','HEAD^{tree}']).trim();
     } catch(err) {
       removeWorktreeIfManaged(opts.dataDir,wtPath,sourceCwd);
       throw new Error('无法确认原地代码快照。'+String(err).slice(0,200));
@@ -429,11 +429,38 @@ function hashTarget(hash: crypto.Hash, root: string, file: string, replacing: Se
     const handle = fs.openSync(name, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
     try {
       const buffer = Buffer.allocUnsafe(64 * 1024);
-      let count = 0;
-      while ((count = fs.readSync(handle, buffer))) hash.update(buffer.subarray(0, count));
+      let count = 0, crlf = false, lastCR = false;
+      while ((count = fs.readSync(handle, buffer))) {
+        const bytes = buffer.subarray(0, count);
+        hash.update(bytes);
+        crlf ||= (lastCR && bytes[0] === 10) || bytes.includes('\r\n');
+        lastCR = bytes[count - 1] === 13;
+      }
+      return crlf;
     } finally { fs.closeSync(handle); }
   } else {
     throw new Error('主目录的目标路径不是普通文件或符号链接。');
+  }
+}
+
+// A clean patch preflight alone does not guarantee the bytes Git writes.
+// Pin implicit line endings for this command only. Explicit filters and
+// encodings must not be silently bypassed, including newly added attributes.
+const applyArgs = ['-c','core.autocrlf=false','-c','core.eol=lf','apply'];
+
+function conversionRisk(root:string, files:string[], crlf:Set<string>):string | undefined {
+  const attrs=['filter','working-tree-encoding','ident','eol','text','crlf'];
+  const res=runGit(root,['check-attr','-z','--stdin',...attrs],files.join('\0')+'\0');
+  const rows=res.stdout.split('\0');
+  if(!res.ok || rows.length!==files.length*attrs.length*3+1)
+    throw new Error('无法核实目标文件的 Git 转换规则。');
+  for(let i=0;i<rows.length-1;i+=3){
+    const file=rows[i], name=rows[i+1], value=rows[i+2];
+    if(value==='unspecified' || value==='unset')continue;
+    if(name==='text' || name==='crlf' || name==='eol'){
+      if(value!=='crlf' && !crlf.has(file))continue;
+    }
+    return file;
   }
 }
 
@@ -592,18 +619,16 @@ function reviewWorktree(opts: WorktreeOptions, main: string, wt: string, admin: 
       : [];
     const seeded = subject === 'supervisor-worktree-seed';
     if (seeded && !/^[0-9a-f]{40,64}$/.test(parent || '')) return failWorktree('无法核对初始工作区的草稿。');
-    const { files, preview, data, nested, tree, cumulative, seedAndApplied, blobs, appliedModes } = review.patch(prior, seeded ? parent : undefined);
+    const { files, preview, data, nested, tree, indexTree, onlyInIndex, cumulative, seedAndApplied, blobs, appliedModes } = review.patch(prior, seeded ? parent : undefined);
     readAppliedModes(modeFile,prior,appliedModes);
     const hash = crypto.createHash('sha256');
     const head = checkedGit(wt, ['rev-parse', '--verify', 'HEAD']).trim();
-    hash.update(JSON.stringify([discard, opts.baseCommit, head, main, wt, subdir, tree, Boolean(prior)]));
+    hash.update(JSON.stringify([discard, opts.baseCommit, head, main, wt, subdir, tree, indexTree, Boolean(prior)]));
     hash.update(data);
     const warnings: string[] = [];
     const ignored = list('ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z');
     const unreferenced = Number(checkedGit(wt, ['rev-list', '--count', 'HEAD', '--not', opts.baseCommit,
       '--branches', '--tags', '--remotes']).trim());
-    const staged = new Set(list('diff', '--cached', '--name-only', '--no-renames', '-z'));
-    const onlyInIndex = staged.size ? list('diff', '--name-only', '--no-renames', '-z').filter(p => staged.has(p)) : [];
     const skipped = list('ls-files', '-v', '-z').filter(entry => /^[a-zS] /.test(entry)).map(entry => entry.slice(2));
     const describe = (kind: string, names: string[]) => {
       if (!names.length) return;
@@ -615,10 +640,10 @@ function reviewWorktree(opts: WorktreeOptions, main: string, wt: string, admin: 
     describe('与工作区不同的暂存版本', onlyInIndex);
     describe('标为跳过检查的路径', skipped);
     if (unreferenced) warnings.push('有 ' + unreferenced + ' 个新提交没有分支或标签引用。');
-    if (prior?.length && !runGit(main, ['apply', '--check', '--reverse', '--whitespace=nowarn', '-'], prior).ok) {
+    if (prior?.length && !runGit(main, [...applyArgs, '--check', '--reverse', '--whitespace=nowarn', '-'], prior).ok) {
       warnings.push('主目录已变化，无法确认上次合回的改动仍然存在。' + (discard ? '' : '本次仅应用新增差异，请先核对主目录。'));
     }
-    if (seedAndApplied?.length && !runGit(main, ['apply', '--check', '--reverse', '--whitespace=nowarn', '-'], seedAndApplied).ok) {
+    if (seedAndApplied?.length && !runGit(main, [...applyArgs, '--check', '--reverse', '--whitespace=nowarn', '-'], seedAndApplied).ok) {
       warnings.push('主目录已变化，无法确认创建工作树时复制的草稿仍然存在。');
     }
     if(discard && !warnings.length){
@@ -674,6 +699,7 @@ function reviewWorktree(opts: WorktreeOptions, main: string, wt: string, admin: 
         }
       }
     };
+    const targetCRLF=new Set<string>();
     for (const file of preview.files) {
       if (!file.path.startsWith(prefix) || isGitMetadataPath(file.path)) return failWorktree('变更超出授权范围。');
       // A removed child is no longer addressable in the isolated tree
@@ -695,7 +721,26 @@ function reviewWorktree(opts: WorktreeOptions, main: string, wt: string, admin: 
       }
       if (!discard) {
         if (collapsing.has(file.path)) checkContents(file.path);
-        hashTarget(hash, main, file.path, replacing, collapsing.has(file.path));
+        if(hashTarget(hash, main, file.path, replacing, collapsing.has(file.path)))targetCRLF.add(file.path);
+      }
+    }
+    // Clean filters can hide changes to a generator's inputs even when
+    // the generated output is the only file in the patch.
+    if (!discard && !blocked) {
+      const scoped = prefix ? new Map([...blobs].filter(([name])=>name.startsWith(prefix))
+        .map(([name,blob])=>[name.slice(prefix.length),blob])) : blobs;
+      const mismatch = physicalMismatch(opts.workdir, scoped, ignoredPaths(opts.workdir));
+      if (mismatch) {
+        warnings.push('工作树内容无法与 Git 快照逐字节核对，已阻止合回。请检查换行、过滤器和权限。'+JSON.stringify(mismatch));
+        blocked = true;
+      }
+    }
+    if(!discard && files.length && !blocked){
+      const risk=conversionRisk(main,files,targetCRLF) ||
+        (files.some(file=>path.basename(file)==='.gitattributes') && conversionRisk(wt,files,targetCRLF));
+      if(risk){
+        blocked=true;
+        warnings.push('Git 属性可能转换文件内容，已阻止合回，请人工核对。'+JSON.stringify(risk.slice(prefix.length)));
       }
     }
     if (preview.warning) warnings.push(preview.warning);
@@ -704,7 +749,7 @@ function reviewWorktree(opts: WorktreeOptions, main: string, wt: string, admin: 
       warnings.push('预览不完整，请在本机核对并手动清理。');
     }
     if (!discard && files.length && !blocked) {
-      const result = runGit(main, ['apply', '--check', '--whitespace=nowarn', '-'], data);
+      const result = runGit(main, [...applyArgs, '--check', '--whitespace=nowarn', '-'], data);
       if (!result.ok) {
         warnings.push('补丁预检失败，主目录未被改动。' + result.stderr.trim().slice(0, 600));
         blocked = true;
@@ -745,7 +790,7 @@ function reviewWorktree(opts: WorktreeOptions, main: string, wt: string, admin: 
     if(Buffer.byteLength(modeData)>MODE_LIMIT)return failWorktree('合回文件过多，无法保存权限记录。');
     fs.writeFileSync(pending, cumulative, { flag: 'wx', mode: 0o600 });
     fs.writeFileSync(pendingModes, modeData, {flag:'wx',mode:0o600});
-    const applied = runGit(main, ['apply', '--whitespace=nowarn', '-'], data);
+    const applied = runGit(main, [...applyArgs, '--whitespace=nowarn', '-'], data);
     if (!applied.ok) {
       fs.rmSync(pendingModes, { force: true });
       fs.rmSync(pending, { force: true });

@@ -495,3 +495,79 @@ test('incremental reversals retain the protected mode even when the cumulative p
   chmod(f.main,0o644);
   assert.ok(f.act('discard',f.act('preview_discard').fingerprint).ok);
 });
+for(const restore of [true,false])test('unique staged file protected '+restore,()=>{
+ const f=fixture();
+ git(f.wt,'config','core.trustctime','false');git(f.wt,'config','core.checkStat','minimal');
+ const file=path.join(f.wt,'a.txt'),date=new Date(Date.now()-120000);
+ f.write('a.txt','staged!\n');fs.utimesSync(file,date,date);git(f.wt,'add','a.txt');
+ f.write('a.txt','initial\n');if(restore)fs.utimesSync(file,date,date);
+ const p=f.act('preview_discard');assert.ok(!p.fingerprint,JSON.stringify(p));assert.ok(fs.existsSync(f.wt));
+});
+for(const crlf of [true,false])test('bytes applied '+crlf,()=>{
+ const f=fixture();git(f.wt,'config','core.autocrlf','input');
+ const val=crlf?'changed\r\n':'changed\n';
+ f.write('a.txt',val);const pre=f.preview();
+ if(!pre.fingerprint){assert.ok(crlf);assert.equal(f.read('a.txt'),'initial\n');return;}
+ const res=f.apply(pre);
+ assert.ok(!res.ok?crlf:f.read('a.txt')===val);
+});
+for(const variant of ['crlf','same-stats','clean'])test('standalone dirty seed '+variant,()=>{
+ const f=fixture();const file=path.join(f.main,'a.txt');
+ if(variant==='crlf'){git(f.main,'config','core.autocrlf','input');f.write('a.txt','changed\r\n',f.main);}
+ if(variant==='same-stats'){
+  git(f.main,'config','core.trustctime','false');git(f.main,'config','core.checkStat','minimal');
+  const date=new Date(Date.now()-120000);fs.utimesSync(file,date,date);git(f.main,'update-index','--really-refresh');
+  f.write('a.txt','changed\n',f.main);fs.utimesSync(file,date,date);
+ }
+ let plan;try{plan=planWorkspace({dataDir:f.dataDir,conversationId:'A',dispatchId:'another',requestedCwd:f.main,mode:'write',workspaceMode:'worktree',activeWriteDirs:[]})}catch(e){
+  if(variant==='clean')throw e;
+  assert.match(e.message,/基线|核对|快照|草稿/);return;
+ }
+ assert.equal(f.read('a.txt',plan.workdir),f.read('a.txt'));
+});
+
+for (const mode of ['crlf','filter']) test(mode+' normalized edit with generated output',()=>{
+ const f=fixture();const a='a.txt';const edited=mode==='crlf'?'initial\r\n':'initial\noutput=unique\n';
+ if(mode==='crlf')git(f.wt,'config','core.autocrlf','input');
+ else{
+   git(f.wt,'config','filter.nooutputs.clean',"sed '/^output=/d'");
+   const attr=git(f.wt,'rev-parse','--path-format=absolute','--git-common-dir').trim()+'/info/attributes';
+   fs.writeFileSync(attr,'a.txt filter=nooutputs\n');
+ }
+ f.write(a,edited);f.write('derived.txt','length='+f.read(a,f.wt).length);
+ const pre=f.preview();
+ const res=f.apply(pre);
+ assert.ok(!pre.fingerprint);assert.match(pre.warning,/逐字节/);
+ assert.equal(res.ok,false);
+ assert.ok(!fs.existsSync(path.join(f.main,'derived.txt')));
+ assert.equal(f.read(a,f.wt),edited);
+});
+
+for(const mode of ['auto-crlf','output-filter','main-attr','main-draft','explicit-lf'])test('apply preserves raw bytes or stops before conversion: '+mode,()=>{
+  const f=fixture();
+  if(mode==='auto-crlf')git(f.wt,'config','core.autocrlf','true');
+  if(mode==='output-filter'){
+    git(f.wt,'config','filter.convert.smudge',"sed 's/example/normalized/'");
+    const attr=git(f.wt,'rev-parse','--path-format=absolute','--git-common-dir').trim()+'/info/attributes';
+    fs.writeFileSync(attr,'sample.txt filter=convert\n');
+  }
+  if(mode==='main-attr')f.write('.gitattributes','sample.txt eol=crlf\n',f.main);
+  if(mode==='explicit-lf')f.write('.gitattributes','sample.txt text eol=lf\n',f.main);
+  if(mode==='main-draft'){
+    f.write('.gitattributes','a.txt text eol=lf\n',f.main);
+    f.write('a.txt','initial\r\n',f.main);
+    f.write('a.txt','changed\n');
+  }
+  f.write('sample.txt','example\n');
+  const pre=f.preview();
+  const result=f.apply(pre);
+  if(mode==='auto-crlf' || mode==='explicit-lf'){
+    assert.ok(result.ok,pre.warning||result.message);
+    assert.equal(f.read('sample.txt'),'example\n');
+    if(mode==='auto-crlf')assert.equal(git(f.main,'config','core.autocrlf').trim(),'true');
+  }else{
+    assert.ok(!pre.fingerprint);assert.equal(result.ok,false);
+    assert.ok(!fs.existsSync(path.join(f.main,'sample.txt')));
+    if(mode==='main-draft')assert.equal(f.read('a.txt'),'initial\r\n');
+  }
+});

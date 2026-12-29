@@ -671,9 +671,92 @@ panelTest('native model metadata on the live card stays separate from the compos
   await wait(()=>$('.task-model')?.title==='lab/team/actual','model tooltip');
   const meta=$('.hero-meta-line').innerText;
   check(meta.includes('team/actual') && meta.includes('max') && meta.includes('orchestrator'),'missing actual values');
-  check($('#pick-model-label').textContent==='provider/default','model pinned into composer');
+  check($('#pick-model-label').textContent==='default' && $('#btn-pick-model').title.includes('provider/default'),'model pinned into composer');
   state.executors.opencode.defaultModel='provider/other';
   state.tasks[0]={...state.tasks[0],revision:3,status:'completed',model:'lab/team/actual',opencodeAgent:'orchestrator',effort:'max'};
   show();await flush();
-  check($('.task-model').title==='lab/team/actual' && $('#pick-model-label').textContent==='provider/other','history changed');
+  check($('.task-model').title==='lab/team/actual' && $('#pick-model-label').textContent==='other' && $('#btn-pick-model').title.includes('provider/other'),'history changed');
+});
+
+panelTest('compact model and neutral reply heading for both executors',async({
+  $,check,show,flush,state,task,wait,intercept,click,
+})=>{
+  const streams={};
+  intercept((name,args,ok)=>{if(name!=='stream_task')return false;streams[args.dispatch_id]=ok;return true;});
+  for(const executor of ['codex','opencode']){
+    const model=executor==='codex'?'gpt-test':'opencode-go/deepseek-v4.1-flash-fast';
+    const label=executor==='codex'?model:'deepseek-v4.1-flash-fast';
+    Object.assign(state.settings,{executor,[executor+'Policy']:'custom',[executor+'Model']:model});
+    state.tasks=[{...task,dispatchId:executor,executor,model,status:'running',endedMs:null,finalMessage:''}];
+    state.focusDispatchId=executor;
+    show();await flush();click('#btn-exec-'+executor);
+    await wait(()=>streams[executor] && $('.task-model'),'card '+executor);
+    check($('#pick-model-label').textContent===label && $('#btn-pick-model').title.includes(model),'wrong compact label');
+    const answer='Codex 和 OpenCode 是正文的一部分';
+    streams[executor]({changed:true,dispatchId:executor,status:'running',revision:2,finalMessage:answer});
+    await wait(()=>$('#live-reply-content')?.textContent.includes(answer),'live reply');
+    check($('.reply-box strong').innerText==='回复','agent repeated in live reply');
+    state.tasks[0]={...state.tasks[0],revision:3,status:'completed',endedMs:120,finalMessage:answer};
+    show();await flush();
+    check($('.reply-box strong').innerText==='回复' && !!$('[data-copy-reply]'),'final reply heading or copy');
+    check($('.reply-content').innerText.includes(answer),'reply content changed');
+    check(!/Codex|OpenCode/.test($('#composer-input').placeholder),'executor repeated in prompt');
+  }
+});
+
+panelTest('late running details cannot overwrite a newer terminal summary of the same instance',async({
+  $,state,task,show,flush,intercept,wait,check,get,
+})=>{
+  let old;
+  intercept((name,args,ok)=>{
+    if(name!=='stream_task')return false;
+    if(!old)old=()=>ok({changed:true,status:'running',revision:2,prompt:'old',finalMessage:'earlier reply'});
+    else ok({changed:true,status:'completed',revision:3,prompt:'full prompt',finalMessage:'final reply'});
+    return true;
+  });
+  state.tasks=[{...task,instanceId:'same',status:'running',summaryOnly:true,revision:2,finalMessage:''}];
+  show();await wait(()=>old,'first detail request');
+  state.tasks=[{...state.tasks[0],status:'completed',revision:3,prompt:'summary',finalMessage:''}];
+  show();await flush();old();await flush();
+  check(!$('#pane-inner').innerText.includes('earlier reply') && !$('[data-cancel-task="ID"]'),
+    'late detail resurrected a completed task');
+  await wait(()=>$('#live-reply-content')?.textContent==='final reply','missing fresh details');
+  check($('.msg-bubble-body').textContent==='full prompt' &&
+    get('stream_task').filter(c=>c.last_revision===0 && c.expected_instance_id==='same').length===2,
+    'stale details pinned or repeated full reads');
+});
+panelTest('reused task IDs cannot suppress subsequent task detail requests',async({
+  $,state,task,show,flush,intercept,wait,check,get,
+})=>{
+  let old;
+  intercept((name,args,ok)=>{
+    if(name==='poll_state'){ok({...state,changed:false,tasks:[]});return true;}
+    if(name!=='stream_task')return false;
+    if(args.expected_instance_id==='old')old=()=>ok({changed:true,status:'completed',revision:2,prompt:'old',finalMessage:'earlier reply'});
+    else ok({changed:true,status:'completed',revision:3,prompt:'full prompt',finalMessage:'final reply'});
+    return true;
+  });
+  state.tasks=[{...task,instanceId:'old',status:'completed',summaryOnly:true,revision:2,finalMessage:''}];
+  show();await wait(()=>old,'first detail request');
+  state.tasks=[{...state.tasks[0],instanceId:'new',createdMs:200,status:'completed',revision:3,prompt:'summary',finalMessage:''}];
+  show();await flush();old();await flush();
+  check(!$('#pane-inner').innerText.includes('earlier reply'),'stale response');
+  check(get('stream_task').some(c=>c.expected_instance_id==='new'),'new detail not requested after recycled ID');
+  await wait(()=>$('#live-reply-content')?.textContent==='final reply','missing fresh details');
+});
+
+panelTest('live progress already shown in the plan stays out of the reply without hiding real lists',async({
+  $,state,task,show,flush,check,
+})=>{
+  const list='- [~] check notes\n- [ ] run tests';
+  state.tasks=[{...task,status:'running',endedMs:null,planSteps:[
+    {step:'check notes',status:'in_progress'},{step:'run tests',status:'pending'}],finalMessage:list}];
+  show();await flush();
+  check($('#live-plan-list').textContent.includes('check notes') && !$('#live-reply-content'),'duplicate running plan');
+  state.tasks[0]={...state.tasks[0],revision:2,finalMessage:'Your list\n'+list};
+  show();await flush();
+  check($('#live-reply-content').textContent.includes('Your list'),'real text hidden');
+  state.tasks[0]={...state.tasks[0],status:'completed',revision:3,endedMs:123,finalMessage:list};
+  show();await flush();
+  check($('#live-reply-content').textContent.includes('run tests') && $('[data-copy-reply]'),'final answer lost');
 });

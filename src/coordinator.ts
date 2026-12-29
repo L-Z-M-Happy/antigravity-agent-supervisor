@@ -2214,6 +2214,9 @@ export class SupervisorCoordinator {
 
     const shared = this.store.listDispatchSummaries().filter(t =>
       t.workspaceKind === 'worktree' && t.workdir === rec.workdir);
+    if (shared.some(t => t.status === 'pending')) {
+      return {ok:false,appliedFiles:[],message:'同一工作树还有追问排队，请等任务结束或撤销排队后再操作。'};
+    }
     if (shared.some(t => t.compactingState === 'running' || t.compactingState === 'queued')) {
       throw new Error('工作树仍在压缩会话，请稍后重试。');
     }
@@ -3102,7 +3105,7 @@ export class SupervisorCoordinator {
 
   private async checkActiveSources(rec:DispatchRecord):Promise<void> {
     const scope={conversationId:rec.conversationId,cwd:rec.sourceCwd};
-    if(rec.batchId && rec.batchMemberId)await this.automation.verifyInputs(scope,rec.batchId,rec.batchMemberId);
+    if(rec.batchId && rec.batchMemberId)await this.automation.verifyInputs(scope,rec.batchId,rec.batchMemberId,{active:true});
     if(rec.codeSource)await this.reviews.checkSources(rec);
     if(rec.reviewTarget && await this.reviews.fingerprint(rec.workdir)!==rec.reviewTarget.version)
       throw new DependencyChanged('审查目标已变化，不能批准或追加消息。请先核对代码。');
@@ -3300,7 +3303,7 @@ export class SupervisorCoordinator {
        (live.workspaceKind==='worktree' || this.store.batchRows.get(live.batchId)?.tasks.some(t=>
          t.dependsOn.includes(live.batchMemberId!) || (t.config.mode==='write' && t.config.workspace==='worktree')))));
     const inputs=!this.closing && status==='completed' && live.mode==='read-only' && live.batchId && live.batchMemberId
-      ? this.automation.verifyInputs({conversationId:live.conversationId,cwd:live.sourceCwd},live.batchId,live.batchMemberId,live.instanceId)
+      ? this.automation.verifyInputs({conversationId:live.conversationId,cwd:live.sourceCwd},live.batchId,live.batchMemberId,{finishingInstance:live.instanceId})
       : undefined;
     const verify=!this.closing && status==='completed' && live.codeSource
       ? Promise.all([inputs,this.reviews.checkSources(live,true)]) : inputs;
@@ -3610,6 +3613,15 @@ export class SupervisorCoordinator {
           prompt: dispatchedPrompt,
           permissionProfile: rec.automation?.permission,
           assertBeforePrompt,
+          assertBeforeSubmit: () => {
+            if (checkBeforePrompt()===false || this.closing || this.finishing.has(did) ||
+                this.stoppingDispatches.has(did))return false;
+            if (rec.batchId) {
+              const member=this.store.batchRows.get(rec.batchId)?.tasks.find(t=>t.instanceId===rec.instanceId && t.dispatchId===did);
+              if (!member || member.resultStale || member.reviewStale)
+                throw new DependencyChanged('前置任务已变化，请核对后再发送。');
+            }
+          },
           gitReview: this.gitReviews.has(did),
           attachments,
           title: rec.title,

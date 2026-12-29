@@ -17,7 +17,7 @@ await build({
   },
   bundle: true, platform: 'node', format: 'esm', target: 'node22', outfile,
 });
-const { createPlanTracker, createScratch, removeScratch } = await import(pathToFileURL(outfile));
+const { buildDispatchedPrompt, stripSupervisorPromptPrefix, createPlanTracker, createScratch, removeScratch } = await import(pathToFileURL(outfile));
 
 test('streamed plans coalesce a burst and flush the newest checklist, not fenced examples', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -93,3 +93,14 @@ for (const prefix of ['upload-', 'agent-supervisor-diff-']) {
     assert.ok(!fs.existsSync(late.dir));
   });
 }
+
+test('progress goes to native planning tools without asking for repeated chat checklists',()=>{
+  for(const executor of ['codex','opencode']){
+    const prompt='实现新的目录检查，完成后列出测试结果。';
+    const message=buildDispatchedPrompt({executor,prompt,mode:'write'});
+    assert.match(message,executor==='codex'?/update_plan/:/todowrite/);
+    assert.doesNotMatch(message,/\[~\]|\[x\]|每步完成时.*输出/);
+    assert.equal(stripSupervisorPromptPrefix(message),prompt);
+    assert.equal(buildDispatchedPrompt({executor,prompt:'你好',mode:'write'}),'你好');
+  }
+});

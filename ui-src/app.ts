@@ -111,7 +111,7 @@ interface ComposerDraft {
   target: {
     key: string; scope: string; exec: Executor; id?: string; instanceId?: string; session?: string;
     workdir?: string; kind?: DispatchRecord['workspaceKind']; mode?: DispatchRecord['mode'];
-    title: string; policy: string;
+    title: string; policy: string; openCodeModel?: string;
   };
   text: string;
   attachments: File[];
@@ -173,7 +173,7 @@ let savedSettingsVersion = 0;
 let composerMode: ComposerMode = 'auto';
 const composerPreviewUrls = new Map<File, string>();
 const streamVersionsByTask = new Map<string, TaskStreamVersions>();
-const taskDetailLoadingIds = new Set<string>();
+const loadingDetails = new Map<string, DispatchRecord>();
 let sessionDeleteNative = false;
 let showAllConversations = false;
 let globalDeleteNative = false;
@@ -712,9 +712,13 @@ function currentModelId(exec: Executor): string {
 
 // Composer settings can be changed while a turn is running. Never substitute
 // them for the model reported by that turn.
+function modelName(executor: Executor | '', id: string): string {
+  return executor === 'opencode' ? id.slice(id.indexOf('/') + 1) : id;
+}
+
 function taskModelLabel(task: DispatchRecord): string {
   if (!task.model) return task.status === 'running' ? '模型确认中' : task.status === 'pending' ? '待确认' : '模型未记录';
-  return task.model;
+  return modelName(task.executor,task.model);
 }
 
 // A cold or failed inspection cannot prove that a saved provider disappeared.
@@ -1055,15 +1059,10 @@ const TERMINAL_STATUSES = new Set<DispatchRecord['status']>(['completed', 'faile
 
 function applyStreamDelta(task: DispatchRecord, d: StreamPayload): boolean {
   // Never let an older out-of-order stream/detail response regress a newer revision or revert a terminal status to running!
-  if (!task.summaryOnly && typeof d.revision === 'number' && d.revision < task.revision) {
+  if (typeof d.revision === 'number' && d.revision < task.revision) {
     return false;
   }
-  if (
-    !task.summaryOnly &&
-    TERMINAL_STATUSES.has(task.status) &&
-    d.status === 'running' &&
-    (typeof d.revision !== 'number' || d.revision <= task.revision)
-  ) {
+  if (TERMINAL_STATUSES.has(task.status) && (d.status === 'running' || d.status === 'pending')) {
     return false;
   }
   const resetStream = () => {
@@ -1116,14 +1115,17 @@ function applyStreamDelta(task: DispatchRecord, d: StreamPayload): boolean {
   return true;
 }
 
-function ensureTaskDetail(task: DispatchRecord | null | undefined): void {
-  if (!task || !task.summaryOnly || taskDetailLoadingIds.has(task.dispatchId)) return;
+function ensureTaskDetail(task: DispatchRecord | null | undefined, retry = true): void {
+  if (!task?.summaryOnly) return;
+  const pending = loadingDetails.get(task.dispatchId);
+  if (pending && sameTaskInstance(pending,task)) return;
   const cid = pinnedConversationId || state?.conversationId || '';
   const cwd = pinnedCwd || state?.activeCwd || '';
   if (!cid) return;
   const taskId = task.dispatchId;
   const epoch = scopeEpoch;
-  taskDetailLoadingIds.add(taskId);
+  let stale = false;
+  loadingDetails.set(taskId,task);
   void callTool<StreamPayload>('stream_task', {
     dispatch_id: taskId,
     last_revision: 0,
@@ -1141,11 +1143,17 @@ function ensureTaskDetail(task: DispatchRecord | null | undefined): void {
       }
       if (!res.data || res.data.status === 'missing') return;
       const applied = applyStreamDelta(live, res.data);
+      stale = !applied && !!live.summaryOnly;
       if (applied && res.data.versions) streamVersionsByTask.set(taskId, res.data.versions);
       if (applied && getSelectedTask()?.dispatchId === taskId && activeTab !== 'native') renderAll(false);
     })
     .finally(() => {
-      taskDetailLoadingIds.delete(taskId);
+      if (loadingDetails.get(taskId) !== task) return;
+      loadingDetails.delete(taskId);
+      if (stale && retry && epoch === scopeEpoch) {
+        const selected = getSelectedTask();
+        if (selected && sameTaskInstance(task, selected)) ensureTaskDetail(selected, false);
+      }
     });
 }
 
@@ -1337,7 +1345,12 @@ function applySettingsOptimistic(
   settingsEditVersion++;
   if (scope === 'chat') {
     state.settings = { ...state.settings, ...patch };
-    if (editingDraft && currentDraft) currentDraft.target.policy = draftPolicy();
+    if (editingDraft && currentDraft) {
+      currentDraft.target.policy = draftPolicy();
+      if (currentDraft.target.exec === 'opencode' && ('opencodeModel' in patch || 'opencodePolicy' in patch || 'opencodeAgent' in patch)) {
+        currentDraft.target.openCodeModel = currentModelId('opencode');
+      }
+    }
   } else {
     state.globalDefaults = { ...state.globalDefaults, ...(patch as Partial<GlobalDefaults>) };
     if (targetCid === '_global') {
@@ -1878,6 +1891,7 @@ function recordDraft(): void {
     key: draftKey(exec, task), scope: draftScope(), exec, id: task?.dispatchId, instanceId: task?.instanceId,
     session: task?.nativeSessionId, kind: task?.workspaceKind, workdir: task?.workdir,
     mode: task?.mode, title: task?.title || '新任务', policy: draftPolicy(),
+    openCodeModel: exec === 'opencode' ? currentModelId(exec) : undefined,
   };
   currentDraft = { target, text, attachments: composerAttachments, mode: composerMode, delivery: steerDelivery };
 }
@@ -2075,6 +2089,12 @@ function staleCheckout(task:DispatchRecord | null) {
 
 const handoffWarning='前置结果已变化或代码来源无法核实。请保留工作树中的改动，核对来源后重新派单。';
 
+function draftModelChanged(task: DispatchRecord | null): boolean {
+  return currentDraft?.target.exec === 'opencode' && !!currentDraft.target.openCodeModel &&
+    !(composerMode === 'auto' && task?.status === 'running') &&
+    currentDraft.target.openCodeModel !== currentModelId('opencode');
+}
+
 function composerBlock(task: DispatchRecord | null): string {
   if (!state) return '';
   if (inOverview()) return '请进入具体成员会话后再发送。';
@@ -2093,6 +2113,8 @@ function composerBlock(task: DispatchRecord | null): string {
     if (!draftTargetMatches(currentDraft, task)) {
       return '原草稿属于「' + currentDraft.target.title + '」。发送已暂停，请返回原任务或另建只读审查。';
     }
+    if (draftModelChanged(task)) return '草稿模型从「' + currentDraft.target.openCodeModel +
+      '」变为「' + (currentModelId('opencode') || '待核实') + '」，请核对供应商后再发送。';
     if (currentDraft.target.policy !== draftPolicy()) return '草稿的权限、工作区或 Agent 设置已变化，请核对后继续。';
   }
   if (composerMode === 'auto' && task?.revertPending) return '本会话有未处理的回滚。请先在代码审查中核对。';
@@ -2160,7 +2182,7 @@ function renderComposerControls(): void {
   // Inline model label
   const model = currentModelId(exec) || 'CLI默认';
   $('#btn-pick-model').title = `选择模型与配置 · ${model}`;
-  $('#pick-model-label').textContent = model;
+  $('#pick-model-label').textContent = modelName(exec,model);
   if (exec === 'codex') {
     const speed = fixed ? task?.codexSpeed : st.codexSpeed;
     const fastOn = speed === 'fast' || (speed === 'inherit' && cx.defaultSpeed === 'fast');
@@ -2253,31 +2275,30 @@ function renderComposerControls(): void {
   const input = $<HTMLTextAreaElement>('#composer-input');
   const sendBtn = $('#composer-send');
   const sendLbl = $('#composer-send-label');
-  const exName = exec === 'codex' ? 'Codex' : 'OpenCode';
   sendBtn.className = `send-btn ${exec === 'opencode' ? 'opencode' : ''}`;
 
   if (composerMode === 'new-readonly') {
-    input.placeholder = `输入只读审查需求，开启全新 ${exName} 只读会话（不改文件）… (Ctrl+Enter)`;
+    input.placeholder = '新建只读审查，不改文件…';
     sendLbl.textContent = '审查';
   } else if (composerMode === 'new-write') {
-    input.placeholder = `输入新任务指令，开启全新独立 ${exName} 会话… (Ctrl+Enter)`;
+    input.placeholder = '输入新任务，开启独立会话…';
     sendLbl.textContent = '新建';
   } else if (task && task.status === 'running') {
     if (exec === 'codex' && task.mode !== 'read-only' && st.codexSandbox === 'read-only') {
       input.placeholder = '当前轮次仍有写权限，请等待结束后再以只读权限续聊。';
       sendLbl.textContent = '插队';
     } else if (isRunningOc && steerDelivery === 'queue') {
-      input.placeholder = '输入指令排队执行，或直接点右侧「停止」中止当前任务…';
+      input.placeholder = '输入下一条排队指令…';
       sendLbl.textContent = '排队';
     } else {
-      input.placeholder = `输入内容中途插队，或直接点右侧「停止」中止 ${task.executor === 'opencode' ? 'OpenCode' : 'Codex'}…`;
+      input.placeholder = '给当前任务补充要求…';
       sendLbl.textContent = '插队';
     }
   } else if (isResumableTask(task) && task!.status !== 'running') {
-    input.placeholder = `在当前 ${task!.executor === 'opencode' ? 'OpenCode' : 'Codex'} 会话继续追问…`;
+    input.placeholder = '在当前会话继续追问…';
     sendLbl.textContent = '追问';
   } else {
-    input.placeholder = `输入任务指令派给 ${exName}… (Ctrl+Enter)`;
+    input.placeholder = '输入任务指令… (Ctrl+Enter)';
     sendLbl.textContent = '发送';
   }
 
@@ -2305,6 +2326,9 @@ function syncComposerActionButtons(): void {
   const busy = unbound || Boolean(currentDraft?.job);
   const paused = composerMode==='auto' && !!(task?.memberQueued || task?.reviewStale || memberOf(task)?.member.reviewStale);
   renderParkedDrafts();
+  // A draft may predate the first successful directory lookup.
+  if (currentDraft?.target.exec === 'opencode' && !currentDraft.target.openCodeModel &&
+      draftTargetMatches(currentDraft, task)) currentDraft.target.openCodeModel = currentModelId('opencode');
   const block = composerBlock(task);
   input.readOnly = busy || paused;
   input.disabled = unbound;
@@ -2316,7 +2340,7 @@ function syncComposerActionButtons(): void {
   $('#composer-guard').hidden = !block;
   $('#composer-guard-text').textContent = block;
   $('#composer-review').hidden = busy || !block || !currentDraft ||
-    (draftTargetMatches(currentDraft, task) && currentDraft.target.policy === draftPolicy());
+    (draftTargetMatches(currentDraft, task) && currentDraft.target.policy === draftPolicy() && !draftModelChanged(task));
   $('#composer-review').textContent = currentDraft && draftTargetMatches(currentDraft, task)
     ? '确认使用当前设置' : '改为新建只读审查';
 
@@ -3490,6 +3514,20 @@ function planListSig(steps: PlanStep[], isRunning: boolean): string {
   return `${isRunning ? '1' : '0'}|${steps.map((s) => `${s.status}:${s.step}`).join('\u001f')}`;
 }
 
+// Only suppress a live checklist that is already visible in the plan.
+// Keep the terminal answer, arbitrary Markdown and copied text verbatim.
+function mirrorsLivePlan(task: DispatchRecord): boolean {
+  const steps = task.planSteps;
+  if (task.status !== 'running' || task.compactingState === 'running' || !steps?.length ||
+      task.finalMessage.length > 4096 || !task.finalMessage.includes('[~]')) return false;
+  const lines = task.finalMessage.trim().split(/\r?\n/);
+  return lines.length >= 2 && lines.length === steps.length && lines.every((line, i) => {
+    const entry = steps[i];
+    const mark = entry.status === 'completed' ? 'x' : entry.status === 'in_progress' ? '~' : ' ';
+    return line.trim() === `- [${mark}] ${entry.step}`;
+  });
+}
+
 function renderPlanFoldInner(task: DispatchRecord, info: TaskProgressInfo): string {
   const allSteps = Array.isArray(task.planSteps) ? task.planSteps : [];
   if (!info.activeSteps.length) return '';
@@ -3821,7 +3859,7 @@ function renderTasksTab(container: HTMLElement): void {
   ];
   const groupConfig = groupConfiguration(task);
   if (groupConfig) {
-    metaParts[1] = task.model || groupConfig.model;
+    metaParts[1] = modelName(task.executor,task.model || groupConfig.model);
     const approval=task.effectiveApproval || groupConfig.codexApproval;
     if(task.executor==='codex' && task.mode!=='read-only' && approval!=='inherit') {
       metaParts.push({never:'免审批','on-request':'按需审批',untrusted:'审批命令'}[approval]);
@@ -3849,7 +3887,7 @@ function renderTasksTab(container: HTMLElement): void {
     </div>
     <div class="hero-meta-line">
       ${metaParts.map((m,i) => i === 1
-        ? `<span class="task-model" title="${esc(task.model || (task.status === 'running' ? '等待执行器回报本轮模型' : m))}">${esc(m)}</span>`
+        ? `<span class="task-model" title="${esc(task.model || groupConfig?.model || (task.status === 'running' ? '等待执行器回报本轮模型' : m))}">${esc(m)}</span>`
         : `<span>${esc(m)}</span>`).join('<span class="meta-sep">·</span>')}
       ${
         task.status === 'running' && task.startedMs
@@ -3921,7 +3959,7 @@ function renderTasksTab(container: HTMLElement): void {
           curPair.assistantText
             ? `<section class="reply-box ${task.executor === 'opencode' ? 'opencode' : ''}">
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
-                  <strong style="font-size:11.5px;color:var(--ink-2);overflow-wrap:anywhere">${task.executor === 'opencode' ? 'OpenCode 回复' : 'Codex 回复'}${curPair.model ? ` · ${esc(curPair.model)}` : ''}</strong>
+                  <strong style="font-size:11.5px;color:var(--ink-2)" title="${esc(curPair.model || '')}">回复</strong>
                   <button type="button" class="btn sm subtle" data-copy-ext-reply="${idx}">复制</button>
                 </div>
                 <div class="reply-content">${renderSimpleMarkdown(curPair.assistantText)}</div>
@@ -3963,10 +4001,10 @@ function renderTasksTab(container: HTMLElement): void {
   const caret = task.status === 'running' ? '<span class="stream-caret"></span>' : '';
   const replyHtml = showFinalReply
     ? `<div id="live-reply-host">${
-        task.finalMessage
+        task.finalMessage && !mirrorsLivePlan(task)
           ? `<section class="reply-box ${task.executor === 'opencode' ? 'opencode' : ''}">
               <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
-                <strong style="font-size:11.5px;color:var(--ink-2)">${task.executor === 'opencode' ? 'OpenCode 回复' : 'Codex 回复'}</strong>
+                <strong style="font-size:11.5px;color:var(--ink-2)">回复</strong>
                 <button type="button" class="btn sm subtle" data-copy-reply="1">复制</button>
               </div>
               <div class="reply-content" id="live-reply-content">${renderSimpleMarkdown(task.finalMessage)}${caret}</div>
@@ -4144,7 +4182,7 @@ function patchLiveTaskDom(task: DispatchRecord): boolean {
   }
 
   // 2. In-place Streaming Reply update (only rewrite DOM when reply text or running status actually changed)
-  if (!task.finalMessage) {
+  if (!task.finalMessage || mirrorsLivePlan(task)) {
     if (replyHost.firstChild) replyHost.replaceChildren();
   } else {
     const caret = task.status === 'running' ? '<span class="stream-caret"></span>' : '';
@@ -4158,7 +4196,7 @@ function patchLiveTaskDom(task: DispatchRecord): boolean {
     } else {
       replyHost.innerHTML = `<section class="reply-box ${task.executor === 'opencode' ? 'opencode' : ''}">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
-          <strong style="font-size:11.5px;color:var(--ink-2)">${task.executor === 'opencode' ? 'OpenCode 回复' : 'Codex 回复'}</strong>
+          <strong style="font-size:11.5px;color:var(--ink-2)">回复</strong>
           <button type="button" class="btn sm subtle" data-copy-reply="1">复制</button>
         </div>
         <div class="reply-content" id="live-reply-content">${renderSimpleMarkdown(task.finalMessage)}${caret}</div>
@@ -5034,11 +5072,10 @@ function applySnapshot(incoming: SupervisorSnapshot & {batch?: {batchId:string};
     }
     const prevNewer = Boolean(
       prev &&
-        !prev.summaryOnly && prev.revertPending === next.revertPending &&
         (prev.revision > next.revision ||
-          (next.summaryOnly && next.executor && getSelectedId(next.executor) === next.dispatchId &&
-            prev.revision === next.revision) ||
-          (TERMINAL_STATUSES.has(prev.status) && next.status === 'running' && prev.revision >= next.revision)),
+          (!prev.summaryOnly && prev.revertPending === next.revertPending && next.summaryOnly &&
+            next.executor && getSelectedId(next.executor) === next.dispatchId && prev.revision === next.revision) ||
+          (TERMINAL_STATUSES.has(prev.status) && (next.status === 'running' || next.status === 'pending'))),
     );
     if (prevNewer && prev) {
       state.tasks[i] = prev;
@@ -5056,8 +5093,8 @@ function applySnapshot(incoming: SupervisorSnapshot & {batch?: {batchId:string};
       pendingRememberedDirs.delete(id);
     }
   }
-  for (const sid of Array.from(taskDetailLoadingIds)) {
-    if (!allTaskIds.has(sid)) taskDetailLoadingIds.delete(sid);
+  for (const sid of loadingDetails.keys()) {
+    if (!allTaskIds.has(sid)) loadingDetails.delete(sid);
   }
   // Keep markers for temporarily hidden tasks. Clear terminal and recycled IDs.
   if (stoppingTasks.size) for (const task of state.tasks) {
@@ -5194,7 +5231,8 @@ async function tickStream(): Promise<void> {
 
   streamInFlight = true;
   try {
-    if (task.summaryOnly && taskDetailLoadingIds.has(taskId)) return;
+    const pending = loadingDetails.get(taskId);
+    if (task.summaryOnly && pending && sameTaskInstance(pending,task)) return;
     const res = await callTool<StreamPayload>('stream_task', {
       dispatch_id: taskId,
       last_revision: task.summaryOnly ? 0 : task.revision,
@@ -6609,6 +6647,7 @@ function wireEvents() {
     if (!state || !currentDraft || currentDraft.job) return;
     if (draftTargetMatches(currentDraft, getSelectedTask())) {
       currentDraft.target.policy = draftPolicy();
+      if(currentDraft.target.exec === 'opencode')currentDraft.target.openCodeModel = currentModelId('opencode');
     } else {
       if (drafts.has(draftKey(activeExecutor(), getSelectedTask()))) {
         showComposerError('当前任务已有另一份草稿，请先处理该草稿。');
@@ -6793,7 +6832,10 @@ function wireEvents() {
         res = await callTool<{ childDispatchId?: string }>('steer_task', {
           ...common, dispatch_id: task.dispatchId, message: text,
           expected_instance_id: task.instanceId,
-          delivery_mode: exec === 'opencode' ? draft.delivery : 'steer', fallback: 'continue',
+          delivery_mode: exec === 'opencode' ? draft.delivery : 'steer',
+          // A late steer must not turn into a new request on another provider.
+          fallback: exec === 'opencode' && (!task.model || task.model !== draft.target.openCodeModel ||
+            task.model !== currentModelId(exec)) ? 'fail' : 'continue',
         }, guard);
       } else {
         // Retry an unacknowledged request using the exact same dispatch ID.

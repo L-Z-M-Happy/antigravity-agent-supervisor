@@ -2240,6 +2240,14 @@ button, input, select, textarea {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+#pick-model-label {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.25;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
 .chev {
   width: 12px;
   height: 12px;

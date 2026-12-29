@@ -82,6 +82,7 @@ export interface OpenCodeTurnOptions {
   agent?: string;
   permissionProfile?: PermissionProfile;
   assertBeforePrompt?: () => void | false | Promise<void | false>;
+  assertBeforeSubmit?: () => void | false;
   resumeSessionId?: string;
   slashCommand?: { name: string; text: string };
 }
@@ -2904,8 +2905,8 @@ export class OpenCodeBridge {
             if (!active?.permissions?.length) throw new Error('无法确认 OpenCode Agent 的权限，已取消派单。');
             permissions = readOnlyPermissions(active.permissions);
           }
-          if (previous) verifyPermissions(previous, permissions);
         }
+        if (previous) verifyPermissions(previous, permissions);
 
         // Resolve from the actual destination, never another project's cached model.
         // The native API requires a concrete model to replace a previous selection.
@@ -2927,12 +2928,18 @@ export class OpenCodeBridge {
         const revision=location?.revision;
         await this.checkModel(q,selected);
         if (finished || this.processes.closing) return;
-        const verifySelection=(actual:NativeSession['model'])=>{
+        const verifySelection=(session:NativeSession)=>{
+          verifyPermissions(session, permissions);
+          if (opts.permissionProfile) return verifyAutomatedSession(session,opts);
+          if (agent && session.agent!==agent)
+            throw new Error('OpenCode 会话的 Agent 与派单不一致，已停止发送。');
+          const actual=session.model;
           if(!actual && !modelRef)return; // Native inheritance need not pin a session model.
           if(!actual || actual.providerID!==selected.providerID || actual.id!==selected.id ||
              (variant && actual.variant!==variant))
             throw new Error('OpenCode 会话未确认已选供应商、模型或思考档位，已停止发送。');
         };
+        let confirmSession=!!previous;
         if (!previous) {
           const created = await this.apiRequest<{ data: NativeSession }>('POST', '/api/session', {
             title: opts.title.slice(0, 120),
@@ -2944,10 +2951,12 @@ export class OpenCodeBridge {
           sessionId = String(created?.data?.id || '');
           if (!sessionId) throw new Error('OpenCode 未返回会话 ID');
           if (finished) return;
-          if (permissions || opts.permissionProfile) verifyPermissions(created.data, permissions);
-          if (opts.permissionProfile) verifyAutomatedSession(created.data, opts);
-          else verifySelection(created.data.model);
           if (created.data.location) verifyLocation(created.data, opts.workdir);
+          // A brief creation receipt can omit the native Agent or model.
+          // Require their confirmation on the full session in that case.
+          confirmSession=!!((agent && !created.data.agent) || (modelRef && !created.data.model) ||
+            (permissions && !created.data.permissions) || (opts.permissionProfile && !created.data.location));
+          if (!confirmSession) verifySelection(created.data);
         } else {
           if (modelRef && (previous.model?.providerID !== modelRef.providerID ||
               previous.model.id !== modelRef.id || (previous.model.variant || 'default') !== (modelRef.variant || 'default'))) {
@@ -2955,11 +2964,6 @@ export class OpenCodeBridge {
           }
           if (finished) return;
           if (agent) await this.apiRequest('POST', `${root}/agent`, { agent });
-          const confirmed = await this.readSession(sessionId);
-          if(opts.permissionProfile){
-            verifyPermissions(confirmed, permissions);
-            verifyAutomatedSession(confirmed, opts);
-          }else verifySelection(confirmed.model);
         }
 
         if (finished) return;
@@ -2970,6 +2974,15 @@ export class OpenCodeBridge {
             finished || this.processes.closing) {
           await finish('aborted');
           return;
+        }
+        // A native session may change while a batch awaits its input scans.
+        // Check the final session once, then synchronously fence local state.
+        if (confirmSession || permit instanceof Promise) {
+          verifySelection(await this.verifyContinuation(sessionId,opts.workdir));
+          if (finished || this.processes.closing || opts.assertBeforeSubmit?.()===false) {
+            await finish('aborted');
+            return;
+          }
         }
         if(location?.revision!==revision)
           throw new Error('OpenCode 目录在派单期间已变化，请刷新模型并核对后重试。');

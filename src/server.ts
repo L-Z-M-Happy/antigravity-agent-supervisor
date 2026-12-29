@@ -1247,7 +1247,7 @@ addTool(
   'apply_worktree',
   {
     title: '应用或丢弃隔离 Worktree 改动',
-    description: '核对来源、HEAD、暂存区和文件版本，预览并确认合回。原地上游只合回新增差异。同源并行分支须逐项重新预览，路径重叠或主目录出现其他变化时停止。单独清理还会核对主目录执行权限。仅在用户明确确认后执行。',
+    description: '核对来源、HEAD、暂存区和文件版本，预览并确认合回。同一工作树还有排队追问时暂停操作，暂存区变化后重新预览。原地上游只合回新增差异。同源并行分支须逐项重新预览，路径重叠或主目录出现其他变化时停止。单独清理还会核对主目录执行权限。仅在用户明确确认后执行。',
     schema: {
       dispatch_id: z.string().describe('运行在隔离 Worktree 中的任务 dispatch_id。'),
       action: z.enum(['preview', 'preview_discard', 'apply', 'discard']).default('preview')

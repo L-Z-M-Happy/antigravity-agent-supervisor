@@ -16,6 +16,7 @@ export interface GitReview {
   read(): DiffSnapshot;
   readAsync(): Promise<DiffSnapshot>;
   patch(previous?: Buffer, seedParent?: string): {
+    indexTree: string; onlyInIndex: string[];
     seedAndApplied?: Buffer; appliedModes: Map<string,string>; blobs: Map<string,GitBlob>;
     files: string[]; data: Buffer; cumulative: Buffer; preview: DiffSnapshot; nested: string[]; tree: string;
   };
@@ -218,14 +219,16 @@ export function startGitReview(dir: string, baseline?: 'HEAD' | { commit: string
           const staged = git(dir, ['write-tree'], target).trim();
           fs.unlinkSync(target.GIT_INDEX_FILE!);
           git(dir, ['read-tree', staged], target);
+          return staged;
         }
       } else {
         const head = git(dir, ['rev-parse', '--revs-only', 'HEAD']).trim();
         git(dir, head ? ['read-tree', head] : ['read-tree', '--empty'], target);
       }
     };
+    let indexTree = '';
     const snapshot = (working: boolean): string => {
-      prepare(working, env);
+      indexTree = prepare(working, env) || '';
       if (working) git(dir, ['add', '-A', '--', '.'], env);
       return git(dir, ['write-tree'], env).trim();
     };
@@ -269,6 +272,14 @@ export function startGitReview(dir: string, baseline?: 'HEAD' | { commit: string
       patch: (previous, seedParent) => {
         const after = capture();
         const flags = ['diff', '--no-ext-diff', '--no-textconv', '--no-renames'];
+        // Compare the copied index to a freshly populated tree. A working
+        // directory diff can miss same-length edits with restored timestamps.
+        const onlyInIndex:string[]=[];
+        if(indexTree && indexTree!==after){
+          const names=(a:string,b:string)=>git(dir,[...flags,'--name-only','-z',a,b,'--','.'],env).split('\0').filter(Boolean);
+          const staged=new Set(names('HEAD',indexTree));
+          for(const name of names(indexTree,after))if(staged.has(name))onlyInIndex.push(name);
+        }
         // Reconstruct the last approved tree in our private index. Neither staged
         // nor committed state in the isolated checkout changes when applying.
         let from = before;
@@ -325,7 +336,7 @@ export function startGitReview(dir: string, baseline?: 'HEAD' | { commit: string
         // diff. The applied patch supersedes the draft, including deletions.
         if(seedParent)collectModes(seedParent,before);
         if(previous?.length)collectModes(before,from);
-        return { files, data, blobs, appliedModes, cumulative: previous?.length ? patchFrom(before) : data, seedAndApplied, preview, nested, tree: after };
+        return { files, data, blobs, appliedModes, indexTree, onlyInIndex, cumulative: previous?.length ? patchFrom(before) : data, seedAndApplied, preview, nested, tree: after };
       },
       close,
     };

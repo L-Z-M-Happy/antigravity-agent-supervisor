@@ -3009,3 +3009,74 @@ for(const order of ['cd','dc'])test('v142 independent multi-hop siblings merge i
   for(const id of 'bcd')assert.equal(f.read(id+'.txt'),id);
   assert.equal(f.read('main.txt'),'draft');
 });
+
+for(const target of ['in-place','auto'])test('in-place handoff rejects pre-launch edit for '+target+' and can retry after producer refresh',async t=>{
+  const f=await relayFixture(t,[developer('a',[],'in-place'),observer('hold'),developer('b',['a','hold'],target)]);
+  await f.complete('a','V1');f.write('main.txt','manual V2');await f.complete('hold');
+  await f.wait(()=>f.turn('b') || f.state().status==='failed');
+  assert.ok(!f.turn('b'));assert.ok(f.member('a').resultStale);
+  assert.doesNotMatch(f.store.listPendingNotifications()[0].message,/a result/);
+  await f.follow('a','renewed');await f.complete('a','V3');await f.settle();
+  await f.act('retry');const b=await f.complete('b');await f.settle();
+  assert.equal(b,f.cwd);assert.equal(f.read('main.txt',b),'V3');
+});
+
+test('in-place handoff rechecks the shared directory after the native handshake',async t=>{
+  const f=await relayFixture(t,[developer('a',[],'in-place'),developer('b',['a'],'in-place')]);
+  await f.complete('a','V1');await f.wait(()=>f.turn('b'));
+  f.write('main.txt','changed before prompt');
+  await assert.rejects(async()=>f.turn('b').opts.assertBeforePrompt(),/前置|上游/);
+  f.turn('b').cb.onDone('failed','','stale');await f.settle();
+});
+
+test('in-place handoff accepts the latest shared output and allows the recipient to edit and continue',async t=>{
+  const f=await relayFixture(t,[developer('a',[],'in-place'),developer('b',[],'in-place'),developer('c',['a','b'],'in-place')]);
+  await f.complete('a','V1');await f.complete('b','V2');await f.running('c');
+  f.write('main.txt','own edit');
+  const d=handoffId(f,'c'),handle=f.c.activeCodex.get(d);
+  handle.steer=async()=>({ok:true});
+  assert.ok((await f.c.steerDispatch({...f.scope,fromUi:true,dispatchId:d,message:'follow'})).ok);
+  f.done(d);await f.settle();
+  await f.follow('c','next');await f.complete('c');await f.settle();
+  assert.ok(f.state().tasks.every(t=>!t.resultStale));
+});
+
+test('in-place handoff honors a fresh re-review of newer code before first delivery',async t=>{
+  const f=await relayFixture(t,[developer('a',[],'in-place'),observer('r',['a'],'a'),developer('b',['r'],'in-place')]);
+  await f.complete('a','V1');await f.running('r');f.write('main.txt','V2');
+  f.done(handoffId(f,'r'));await f.settle();assert.ok(f.member('r').reviewStale);
+  await f.act('rereview',{taskId:'r'});await f.complete('r');
+  const b=await f.complete('b');await f.settle();assert.equal(f.read('main.txt',b),'V2');
+});
+
+test('in-place handoff checks renewed producer output again before a dependent follow-up',async t=>{
+  const f=await relayFixture(t,[developer('a',[],'in-place'),developer('b',['a'],'in-place')]);
+  await f.complete('a','A');await f.complete('b','B');await f.settle();
+  await f.follow('a','a2');await f.complete('a','A2');await f.settle();
+  await f.follow('b','b2');
+  f.write('main.txt','unrelated edit');
+  await assert.rejects(async()=>f.turn('b').opts.assertBeforePrompt(),/前置|上游/);
+  f.turn('b').cb.onDone('failed','','stale');await f.settle();
+});
+
+test('queued follow-ups protect a shared checkout from cleanup via a previous turn',async t=>{
+  const f=await relayFixture(t,[developer('a',[],'worktree'),observer('p',['a'])],1);
+  const a=await f.complete('a','A');await f.complete('p');await f.settle();
+  const d=handoffId(f,'a');
+  const pre=f.c.applyWorktreeChanges(d,'preview_discard',f.scope);
+  assert.ok(pre.fingerprint,pre.warning);
+  await f.submit('busy',{mode:'read-only'});assert.equal((await f.follow('a','a2')).status,'pending');
+  assert.ok(!f.c.applyWorktreeChanges(d,'preview_discard',f.scope).fingerprint);
+  assert.equal(f.c.applyWorktreeChanges(d,'discard',f.scope,pre.fingerprint).ok,false);
+  assert.ok(fs.existsSync(a));f.done('busy');await f.complete('a');await f.settle();
+});
+
+test('staging the reviewed worktree invalidates the previous merge confirmation',async t=>{
+  const f=await relayFixture(t,[developer('a',[],'worktree'),observer('r',['a'],'a')]);
+  const a=await f.complete('a','A');await f.complete('r');await f.settle();
+  const pre=relayPreview(f,'a');assert.ok(pre.fingerprint);
+  git(a,'add','main.txt');
+  assert.equal(f.c.applyWorktreeChanges(handoffId(f,'a'),'apply',f.scope,pre.fingerprint).ok,false);
+  assert.equal(f.read('main.txt'),'base\n');
+  assert.ok(relayPreview(f,'a').fingerprint);
+});

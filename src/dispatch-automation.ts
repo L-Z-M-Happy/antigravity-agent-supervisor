@@ -297,7 +297,8 @@ export class AutomationService {
 
   // Recheck upstream results and the code behind review ancestors. A background panel audit
   // is advisory and must never be the admission gate for downstream work.
-  verifyInputs(scope:BatchScope,batchId:string,id:string,finishingInstance?:string):Promise<void>|undefined {
+  verifyInputs(scope:BatchScope,batchId:string,id:string,
+    {active=false,finishingInstance}:{active?:boolean;finishingInstance?:string}={}):Promise<void>|undefined {
     // Only the finishing consumer may use the previous completed dispatch
     // while another turn is reserved. Re-read both bindings after async I/O.
     const readInputs=()=>{
@@ -344,8 +345,13 @@ export class AutomationService {
     // edge. Check the nearest writers just as we check a forwarded review.
     // A re-review itself is allowed to read an updated target, and a completed
     // review below already binds its writer to the exact reviewed version.
-    const writers=member.config.mode==='read-only' ? upstream(group.tasks,member).sources
-      .filter(w=>w.id!==member.reviewOf && !reviews.some(r=>r.reviewOf===w.id)) : [];
+    // A new in-place writer also consumes the upstream excerpt. Check it
+    // before admission and again at prompt delivery, never against edits
+    // made by the writer after delivery. Isolated copies use their own seed.
+    const reading=member.config.mode==='read-only';
+    const sharedWrite=!active && !reading && !member.codeFrom && member.config.workspace!=='worktree';
+    const writers=reading || sharedWrite ? upstream(group.tasks,member).sources
+      .filter(w=>(reading || w.workdir===scope.cwd) && w.id!==member.reviewOf && !reviews.some(r=>r.reviewOf===w.id)) : [];
     if(!reviews.length && !writers.length)return;
     return (async()=>{
       const checked=new Map<string,string>();
@@ -407,7 +413,12 @@ export class AutomationService {
         else if(row.endedMs===previous.endedMs && row.meta.outputVersion!==previous.version)
           throw new DependencyChanged('无法确定前置开发结果的版本顺序，请重新核对。');
       }
+      const parentId=sharedWrite && member.continuation && this.host.store.batchRows.state(member.dispatchId)?.parentDispatchId;
+      const parent=parentId && this.host.store.batchRows.state(parentId);
       for(const [dir,output] of outputs){
+        // A follow-up can legitimately see its own preceding turn's edits.
+        // Only re-bind to the upstream version if that producer ran again.
+        if(parent && parent.workdir===dir && parent.endedMs>output.endedMs)continue;
         const version=checked.get(dir) ?? await this.host.reviews.fingerprint(dir).catch(()=>'');
         if(!version || !output.version)throw new DependencyChanged('无法确认前置开发目录版本，暂停发送原结果。');
         if(version!==output.version)expired(output.dispatchId,output.instanceId);

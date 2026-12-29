@@ -410,16 +410,8 @@ export function buildDispatchedPrompt(opts: {
   notifyParent?: boolean;
 }): string {
   if (!shouldEncouragePlan(opts)) return opts.prompt;
-  if (opts.executor === 'codex') {
-    return (
-      `${SUPERVISOR_PLAN_HINT_PREFIX}本任务涉及代码实现或深度分析。若当前工具列表有 update_plan 请调用它维护 3–6 条简洁步骤计划；若没有 update_plan，请在开始与每步完成时直接在简短过程说明中输出规范 Markdown 进度清单（使用 - [x] / - [~] / - [ ] 标明 3–6 个核心步骤，每步完成后更新对应项为 - [x]、下一步为 - [~]，完成前全部更新为 - [x]）。】\n\n` +
-      opts.prompt
-    );
-  }
-  return (
-    `${SUPERVISOR_PLAN_HINT_PREFIX}本任务涉及代码实现或深度分析。若当前环境提供 todowrite / Todo 工具，请先建立 3–6 条简洁 Todo 清单并在每步推进时实时更新状态；若无 Todo 工具，请在开始与每步完成时输出规范 Markdown 进度清单（使用 - [x] / - [~] / - [ ] 标明 3–6 个核心步骤，每步完成后更新对应项为 - [x]、下一步为 - [~]，完成前全部更新为 - [x]）。】\n\n` +
-    opts.prompt
-  );
+  const tool = opts.executor === 'codex' ? 'update_plan' : 'todowrite / Todo';
+  return `${SUPERVISOR_PLAN_HINT_PREFIX}若可用，请通过 ${tool} 工具维护简洁的执行计划。除非用户要求，不要在回复中重复输出进度清单。】\n\n${opts.prompt}`;
 }
 
 export function stripSupervisorPromptPrefix(text: string): string {

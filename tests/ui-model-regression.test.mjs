@@ -30,7 +30,7 @@ panelTest('OpenCode shows distinct nested model names and retains full IDs and v
     const id = 'openrouter/deepseek/' + name;
     state.settings.opencodeModel = id;
     show(); await flush();
-    check($('#pick-model-label').textContent === id && $('#btn-pick-model').title.includes(id), 'ambiguous ID');
+    check($('#pick-model-label').textContent === 'deepseek/' + name && $('#btn-pick-model').title.includes(id), 'ambiguous ID');
     check($('#effort-readout').textContent === 'custom-variant', 'lost variant');
   }
   input('#composer-input', 'continue');
@@ -235,7 +235,7 @@ panelTest('OpenCode distinguishes Go, regular and custom providers without chang
   check(option('opencode-go/same').textContent.includes('OpenCode Go') &&
     !option('opencode/same').textContent.includes('OpenCode Go') &&
     option('vendor/same').textContent.includes('vendor/same'),'provider identity missing');
-  check($('#pick-model-label').textContent==='opencode/same' && $('.task-model').innerText==='opencode/same','provider omitted');
+  check($('#pick-model-label').textContent==='same' && $('#btn-pick-model').title.includes('opencode/same') && $('.task-model').innerText==='same' && $('.task-model').title==='opencode/same','provider omitted');
   input('#pop-model-search','OpenCode Go');
   check(option('opencode-go/same')&&!option('opencode/same'),'friendly provider search failed');
   intercept((name,args,ok)=>{
@@ -248,8 +248,8 @@ panelTest('OpenCode distinguishes Go, regular and custom providers without chang
   await wait(()=>get('continue_task').length,'selected model sent');
   const sent=get('continue_task')[0];
   check(sent.model==='opencode-go/same'&&sent.reply==='pending text'&&sent.effort==='max','wrong provider or lost draft');
-  check(get('save_settings')[0].scope==='chat' && $('#pick-model-label').textContent==='opencode-go/same' &&
-    $('.task-model').innerText==='opencode/same','history or defaults overwritten');
+  check(get('save_settings')[0].scope==='chat' && $('#pick-model-label').textContent==='same' && $('#btn-pick-model').title.includes('opencode-go/same') &&
+    $('.task-model').innerText==='same' && $('.task-model').title==='opencode/same','history or defaults overwritten');
 });
 
 panelTest('a removed OpenCode provider blocks a new send and default promotion until explicitly reselected',async({
@@ -300,7 +300,7 @@ panelTest('OpenCode saved selection is preserved when the unbound catalog loses 
   click('#btn-pick-model');click('[data-pick-model="opencode/a"]');
   state.opencodeModels.shift();show();await flush();
   check($('#defaults-save').disabled && $('#composer-guard-text').textContent.includes('opencode/a'),'stale global draft is savable');
-  check(!get('save_settings').length && $('#pick-model-label').textContent==='opencode/a','silently replaced global model');
+  check(!get('save_settings').length && $('#pick-model-label').textContent==='a' && $('#btn-pick-model').title.includes('opencode/a'),'silently replaced global model');
   click('#btn-pick-model');click('[data-pick-model="opencode-go/a"]');
   check(!$('#defaults-save').disabled && $('#composer-guard').hidden,'cannot save repaired defaults');
 });
@@ -367,14 +367,14 @@ panelTest('OpenCode inheritance follows the selected Agent for the ID, default m
     ok({settings:state.settings,globalDefaults:state.globalDefaults});return true;
   });
   show();await flush();click('#btn-exec-opencode');await flush();
-  check($('#pick-model-label').textContent==='opencode/same','agent replaced explicit model');
+  check($('#pick-model-label').textContent==='same' && $('#btn-pick-model').title.includes('opencode/same'),'agent replaced explicit model');
   click('#btn-pick-model');
   check($('[data-pick-model="opencode/same"]').classList.contains('active') &&
     !$('[data-pick-model="opencode/same"] .badge.blue') &&
     $('[data-pick-model="opencode-go/same"] .badge.blue'),'wrong agent default');
   click('[data-pick-inherit]');await wait(()=>get('save_settings').length,'inherit');
   await flush();
-  check($('#pick-model-label').textContent==='opencode-go/same' &&
+  check($('#pick-model-label').textContent==='same' && $('#btn-pick-model').title.includes('opencode-go/same') &&
     $('#effort-ticks').childElementCount===3 && $('#effort-readout').textContent==='默认 · max','wrong inherited ID or levels');
   const edit=get('save_settings')[0];
   check(edit.opencode_policy==='inherit'&&edit.opencode_model===''&&edit.opencode_variant==='','pinned agent or kept incompatible variant');
@@ -396,19 +396,19 @@ panelTest('OpenCode read-only agent defaults never fall through to a different s
   state.opencodeModels=[...roles.map(id=>'custom/'+id),'opencode/project','opencode-go/pinned']
     .map(id=>({id,displayName:id,efforts:id==='custom/plan'?['low','high']:['max'],isDefault:id==='opencode/project'}));
   show();await flush();
-  check($('#pick-model-label').textContent==='custom/plan' && $('#effort-ticks').childElementCount===3,'read-only plan ignored');
+  check($('#pick-model-label').textContent==='plan' && $('#btn-pick-model').title.includes('custom/plan') && $('#effort-ticks').childElementCount===3,'read-only plan ignored');
   state.settings.opencodeAgent='explore';show();await flush();
-  check($('#pick-model-label').textContent==='custom/explore' && $('#effort-ticks').childElementCount===2,'explore ignored');
+  check($('#pick-model-label').textContent==='explore' && $('#btn-pick-model').title.includes('custom/explore') && $('#effort-ticks').childElementCount===2,'explore ignored');
   state.opencodeCapabilities.agents.find(a=>a.id==='explore').model='removed/agent';
   show();await flush();
-  check($('#pick-model-label').textContent==='removed/agent' && $('#composer-send').disabled &&
+  check($('#pick-model-label').textContent==='agent' && $('#btn-pick-model').title.includes('removed/agent') && $('#composer-send').disabled &&
     $('#composer-guard-text').textContent.includes('removed/agent'),'unavailable agent fell through');
   state.tasks[0].automation={executor:'opencode',model:'opencode-go/pinned',effort:'max',settingsRevision:1,schemaVersion:2,mode:'read-only',permission:'read-only',agent:'plan'};
   show();await flush();
-  check($('#btn-pick-model').disabled && $('#pick-model-label').textContent==='opencode-go/pinned' &&
+  check($('#btn-pick-model').disabled && $('#pick-model-label').textContent==='pinned' && $('#btn-pick-model').title.includes('opencode-go/pinned') &&
     $('#effort-readout').textContent==='max'&&!$('#composer-send').disabled,'lost pinned member config');
   click('#btn-composer-mode');
-  check($('#pick-model-label').textContent==='removed/agent'&&!get('save_settings').length,'crossed settings scope');
+  check($('#pick-model-label').textContent==='agent' && $('#btn-pick-model').title.includes('removed/agent')&&!get('save_settings').length,'crossed settings scope');
 });
 
 panelTest('switching inherited Agents drops only an incompatible variant and does not invent levels',async({
@@ -427,7 +427,7 @@ panelTest('switching inherited Agents drops only an incompatible variant and doe
   click('#btn-exec-extra');check($('[data-pick-agent="test-agent"]').textContent.includes('vendor/two'),'provider hidden');
   click('[data-pick-agent="test-agent"]');await wait(()=>get('save_settings').length,'changed Agent');
   await flush();
-  check($('#pick-model-label').textContent==='vendor/two' && $('#effort-readout').textContent==='默认' &&
+  check($('#pick-model-label').textContent==='two' && $('#btn-pick-model').title.includes('vendor/two') && $('#effort-readout').textContent==='默认' &&
     $('#effort-track').getAttribute('aria-disabled')==='true','invented variant or stale model');
   check(get('save_settings')[0].opencode_variant==='' && !('opencode_model' in get('save_settings')[0]),'wrong override');
 });
@@ -453,4 +453,46 @@ panelTest('a stale OpenCode variant is recoverable even when the provider expose
   Object.assign(state.settings,{opencodePolicy:'inherit',opencodeModel:'',updatedMs:3});
   show();await flush();
   check($('#composer-send').disabled && $('#composer-guard-text').textContent.includes('invalid'),'invalid inherited level can be sent');
+});
+
+panelTest('a draft stays bound to the provider even when another window selects the same short model name',async({
+  $,state,task,input,show,flush,click,get,check,wait,intercept,
+})=>{
+  const original='opencode-go/same', replacement='opencode/same';
+  state.tasks=[{...task,executor:'opencode',model:original}];
+  state.settings={...state.settings,executor:'opencode',opencodePolicy:'custom',opencodeModel:original};
+  state.opencodeModels=[original,replacement].map(id=>({id,providerId:id.split('/')[0],efforts:[],displayName:'Same'}));
+  show();await flush();input('#composer-input','draft for Go');
+  state.settings={...state.settings,opencodeModel:replacement,updatedMs:2};show();await flush();
+  $('#composer-input').dispatchEvent(new KeyboardEvent('keydown',{ctrlKey:true,key:'Enter'}));
+  await flush();await flush();
+  check(!get('continue_task').length && !get('open_supervisor').length && !get('save_settings').length,
+    'another window silently redirected the draft');
+  check(!$('#composer-guard').hidden && $('#composer-input').value==='draft for Go','draft lost or no warning');
+  intercept((name,args,ok)=>{
+    if(name!=='save_settings')return false;
+    state.settings={...state.settings,opencodeModel:args.opencode_model,updatedMs:3};
+    ok({settings:state.settings,globalDefaults:state.globalDefaults});return true;
+  });
+  click('#btn-pick-model');click('[data-pick-model="opencode-go/same"]');
+  await wait(()=>!$('#composer-send').disabled,'explicitly restored provider');
+  click('#composer-send');await wait(()=>get('continue_task').length,'resubmitted draft');
+  const sent=get('continue_task')[0];
+  check(sent.model===original && sent.reply==='draft for Go' && sent.parent_dispatch_id===task.dispatchId,
+    'wrong provider, task or text');
+});
+
+panelTest('a live steering draft cannot fall back to a different OpenCode provider',async({
+  $,state,task,input,show,flush,click,get,check,wait,
+})=>{
+  const original='opencode-go/same', replacement='opencode/same';
+  state.tasks=[{...task,status:'running',executor:'opencode',instanceId:'run',model:original}];
+  state.settings={...state.settings,executor:'opencode',opencodePolicy:'custom',opencodeModel:original};
+  state.opencodeModels=[original,replacement].map(id=>({id,providerId:id.split('/')[0],efforts:[],displayName:'Same'}));
+  show();await flush();input('#composer-input','draft for this turn');
+  state.settings={...state.settings,opencodeModel:replacement,updatedMs:2};show();await flush();
+  click('#composer-send');await wait(()=>get('steer_task').length,'steer to original session');
+  const sent=get('steer_task')[0];
+  check(sent.fallback==='fail' && sent.expected_instance_id==='run' && !('model' in sent),
+    'steer fallback may launch a new turn under a different provider');
 });
