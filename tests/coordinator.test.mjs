@@ -2461,7 +2461,8 @@ test('dependent writers inherit the upstream checkout but keep independent workt
   assert.equal(read('main.txt',first),'parent');assert.equal(read('main.txt'),'base\n');
   const pre=c.applyWorktreeChanges(d,'preview',scope);
   assert.ok(pre.fingerprint,pre.message);
-  assert.equal(c.applyWorktreeChanges(d,'apply',scope,pre.fingerprint).ok,true);
+  const applied=c.applyWorktreeChanges(d,'apply',scope,pre.fingerprint);
+  assert.ok(applied.ok,applied.message);
   assert.equal(read('main.txt'),'child');assert.equal(read('added.txt'),'new');
 });
 

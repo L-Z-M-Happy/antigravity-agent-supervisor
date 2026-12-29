@@ -384,3 +384,25 @@ for (const filter of [false,true]) test('discard rejects physical changes hidden
   assert.equal(f.act('discard',original.fingerprint).ok,false);
   assert.match(f.read(file,f.wt),/unique/);
 });
+
+test('preview and confirmation re-read same-size changes even when Git stat data still matches',()=>{
+  const f=fixture();
+  git(f.wt,'config','core.trustctime','false');
+  git(f.wt,'config','core.checkStat','minimal');
+  const target=path.join(f.wt,'a.txt');
+  const old=new Date(Date.now()-5000);
+  fs.utimesSync(target,old,old);
+  git(f.wt,'update-index','--really-refresh');
+  f.write('a.txt','changed\n');
+  fs.utimesSync(target,old,old);
+  const pre=f.preview();
+  assert.ok(pre.fingerprint,pre.message);
+  assert.equal(f.preview().fingerprint,pre.fingerprint);
+  f.write('a.txt','another\n');
+  fs.utimesSync(target,old,old);
+  assert.equal(f.apply(pre).ok,false);
+  const current=f.preview();
+  const result=f.apply(current);
+  assert.ok(result.ok,result.message);
+  assert.equal(f.read('a.txt'),'another\n');
+});

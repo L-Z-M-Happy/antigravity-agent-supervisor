@@ -207,6 +207,14 @@ export function startGitReview(dir: string, baseline?: 'HEAD' | { commit: string
       const index = git(dir, ['rev-parse', '--path-format=absolute', '--git-path', 'index']).trim();
       if (working && fs.existsSync(index)) {
         fs.copyFileSync(index, target.GIT_INDEX_FILE!);
+        if (typeof baseline === 'object') {
+          // Snapshot handoff, merge and discard must see the actual bytes
+          // even for rapid, equal-size rewrites with unchanged stat data.
+          // Recreate just our private index, retaining the staged file list.
+          const staged = git(dir, ['write-tree'], target).trim();
+          fs.unlinkSync(target.GIT_INDEX_FILE!);
+          git(dir, ['read-tree', staged], target);
+        }
       } else {
         const head = git(dir, ['rev-parse', '--revs-only', 'HEAD']).trim();
         git(dir, head ? ['read-tree', head] : ['read-tree', '--empty'], target);
