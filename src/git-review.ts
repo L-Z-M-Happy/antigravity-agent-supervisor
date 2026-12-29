@@ -16,7 +16,7 @@ export interface GitReview {
   read(): DiffSnapshot;
   readAsync(): Promise<DiffSnapshot>;
   patch(previous?: Buffer, seedParent?: string): {
-    seedAndApplied?: Buffer; blobs: Map<string,GitBlob>;
+    seedAndApplied?: Buffer; appliedModes: Map<string,string>; blobs: Map<string,GitBlob>;
     files: string[]; data: Buffer; cumulative: Buffer; preview: DiffSnapshot; nested: string[]; tree: string;
   };
   close(): void;
@@ -309,7 +309,18 @@ export function startGitReview(dir: string, baseline?: 'HEAD' | { commit: string
         const data = patchFrom(from);
         if (Boolean(files.length) !== Boolean(data.length)) throw new Error('Git 补丁与文件列表不一致');
         const seedAndApplied = seedParent ? patchFrom(seedParent, from) : undefined;
-        return { files, data, blobs, cumulative: previous?.length ? patchFrom(before) : data, seedAndApplied, preview, nested, tree: after };
+        // Reverse-apply may only warn on a mode mismatch. Obtain the
+        // expected modes from Git trees, never from human-readable patches.
+        const appliedModes=new Map<string,string>();
+        if(seedParent || previous?.length){
+          const raw=git(dir,[...flags,'--raw','-z',seedParent || before,from,'--','.'],env).split('\0');
+          for(let i=0;i<raw.length-1;i+=2){
+            const mode=raw[i].split(' ')[1];
+            if(!raw[i+1] || !/^\d{6}$/.test(mode))throw new Error('无法核对已合回文件的权限。');
+            if(mode==='100644' || mode==='100755')appliedModes.set(raw[i+1],mode);
+          }
+        }
+        return { files, data, blobs, appliedModes, cumulative: previous?.length ? patchFrom(before) : data, seedAndApplied, preview, nested, tree: after };
       },
       close,
     };

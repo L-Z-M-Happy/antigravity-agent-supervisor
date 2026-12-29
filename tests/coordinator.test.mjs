@@ -2624,3 +2624,144 @@ test('runtime auto isolation feeds an independent downstream Worktree when a thi
   assert.equal(f.member('b').codeFrom,'a');assert.notEqual(a,b);
   assert.equal(await f.complete('c'),f.cwd);await f.settle();
 });
+
+const handoffId=(f,key)=>f.member(key).dispatchId;
+const relayPreview=(f,key)=>f.c.applyWorktreeChanges(handoffId(f,key),'preview',f.scope);
+
+test('v141 queued in-place to Worktree handoff cannot resume an older baseline',async t=>{
+  const f=await relayFixture(t,[developer('a',[],'in-place'),developer('b',['a'],'worktree'),observer('r',['b'],'b')],1);
+  assert.equal(await f.complete('a','V1'),f.cwd);
+  const b=await f.complete('b');await f.complete('r');await f.settle();
+  assert.equal(f.read('main.txt',b),'V1');
+  await f.submit('busy',{mode:'read-only'});
+  await f.follow('a','a2');await f.follow('b','b2');f.done('busy');
+  await f.complete('a','V2');
+  await f.wait(()=>f.turns.has('b2')||f.state().status==='failed');
+  assert.ok(!f.turns.has('b2'));
+  assert.ok(f.member('b').resultStale);
+  assert.equal((await f.c.reviews.verify(f.scope,f.state,()=>{})).reviewsVerified,false);
+  assert.equal(f.read('main.txt'),'V2');
+});
+
+test('v141 a mixed handoff verifies the live main baseline before applying only the downstream delta',async t=>{
+  const f=await relayFixture(t,[developer('a',[],'in-place'),developer('b',['a'],'worktree'),observer('r',['b'],'b')]);
+  await f.complete('a','V1');
+  const b=await f.running('b');f.write('derived.txt','from V1',b);
+  await f.complete('b');await f.complete('r');await f.settle();
+  const pre=relayPreview(f,'b');assert.ok(pre.fingerprint,pre.message);
+  assert.deepEqual(pre.files.map(x=>x.path),['derived.txt']);
+  f.write('main.txt','V2');
+  assert.equal((await f.c.reviews.verify(f.scope,f.state,()=>{})).reviewsVerified,false);
+  assert.equal(f.c.applyWorktreeChanges(handoffId(f,'b'),'apply',f.scope,pre.fingerprint).ok,false);
+  assert.ok(!fs.existsSync(path.join(f.cwd,'derived.txt')));
+});
+
+test('v141 a fork cannot shed old plan or review dependencies of a shared checkout',async t=>{
+  const f=await relayFixture(t,[developer('a'),observer('r',['a'],'a'),developer('b',['r'])]);
+  await f.complete('a','V1');await f.complete('r');await f.complete('b','old plan');await f.settle();
+  f.c.codex.forkThread=async()=> 'test-fork';
+  const d=handoffId(f,'b');
+  const {newDispatchId:fork}=await f.c.forkSession(d,f.scope);
+  const pre=f.c.applyWorktreeChanges(fork,'preview',f.scope);assert.ok(pre.fingerprint,pre.message);
+  await f.follow('r','r2');await f.complete('r');await f.settle();
+  assert.ok(f.member('b').resultStale);
+  assert.equal(f.c.applyWorktreeChanges(fork,'apply',f.scope,pre.fingerprint).ok,false);
+  assert.ok(!f.c.applyWorktreeChanges(fork,'preview',f.scope).fingerprint);
+  await assert.rejects(f.c.forkSession(d,f.scope),/过期|前置|上游/);
+  assert.equal(f.read('main.txt'),'base\n');
+});
+
+test('v141 upstream changes while reviewing block automatic reports without panel polling',async t=>{
+  const f=await relayFixture(t,[developer('a'),developer('b',['a']),observer('r',['b'],'b'),observer('report',['r'])]);
+  const a=await f.complete('a','V1');await f.complete('b');await f.running('r');
+  f.write('main.txt','V2',a);f.done(handoffId(f,'r'));
+  await f.wait(()=>f.turn('report')||f.state().status==='failed');
+  assert.ok(!f.turn('report'));assert.ok(f.member('r').reviewStale || f.member('r').resultStale);
+});
+
+test('v141 a completed review cannot release a report after its inherited upstream changes',async t=>{
+  const f=await relayFixture(t,[developer('a'),developer('b',['a']),observer('r',['b'],'b'),observer('gate'),observer('p',['gate','r'])],3);
+  const a=await f.complete('a','V1');await f.complete('b');await f.complete('r');
+  f.write('main.txt','V2',a);await f.complete('gate');
+  await f.wait(()=>f.turn('p')||f.state().status==='failed');
+  assert.ok(!f.turn('p'));assert.ok(f.member('r').reviewStale);
+});
+
+test('v141 text-only input updates allow a reviewer to refresh without replacing the checkout',async t=>{
+  const f=await relayFixture(t,[developer('a'),developer('b',['a']),observer('p',['b']),observer('r',['b','p'],'b')]);
+  for(const id of ['a','b','p','r'])await f.complete(id);
+  await f.settle();await f.follow('p','p2');await f.complete('p');await f.settle();
+  assert.ok(f.member('r').resultStale);assert.ok(!f.member('r').reviewStale);
+  await f.follow('r','r2');await f.complete('r');await f.settle();
+  assert.equal((await f.c.reviews.verify(f.scope,f.state,()=>{})).reviewsVerified,true);
+});
+
+test('v141 reverting the applied executable bit invalidates a discard confirmation',async t=>{
+  const f=await relayFixture(t,[developer('a',[],'worktree')]);
+  const a=await f.running('a');git(a,'config','core.filemode','false');
+  fs.chmodSync(path.join(a,'main.txt'),0o755);await f.complete('a');await f.settle();
+  const d=handoffId(f,'a');
+  assert.ok(f.c.applyWorktreeChanges(d,'apply',f.scope,relayPreview(f,'a').fingerprint).ok);
+  const pre=f.c.applyWorktreeChanges(d,'preview_discard',f.scope);assert.ok(pre.fingerprint,pre.warning);
+  fs.chmodSync(path.join(f.cwd,'main.txt'),0o644);
+  assert.equal(f.c.applyWorktreeChanges(d,'discard',f.scope,pre.fingerprint).ok,false);
+  assert.ok(fs.existsSync(a));assert.ok(!f.c.applyWorktreeChanges(d,'preview_discard',f.scope).fingerprint);
+});
+
+test('v141 changed upstream blocks approval and steering but still permits rejection',async t=>{
+  const f=await relayFixture(t,[developer('a'),developer('b',['a'])]);
+  const a=await f.complete('a','V1');await f.running('b');
+  const d=handoffId(f,'b'),h=f.c.activeCodex.get(d),scope={...f.scope,fromUi:true};
+  const calls=[];
+  h.steer=async()=>{calls.push('steer');return {ok:true}};
+  h.answerQuestion=async(_,answer)=>{calls.push(answer);return true};
+  f.turn('b').cb.onQuestion({questionId:'q',kind:'approval',title:'approve',prompt:'test',options:[]});
+  f.write('main.txt','V2',a);
+  await assert.rejects(f.c.replyQuestion('q','accept',scope),/上游|前置/);
+  await assert.rejects(f.c.steerDispatch({...scope,dispatchId:d,message:'follow'}),/上游|前置/);
+  await f.c.replyQuestion('q','decline',scope);assert.deepEqual(calls,['decline']);
+  f.done(d);await f.settle();assert.ok(f.member('b').resultStale);
+});
+
+test('v141 a commit without byte changes invalidates verification and the old merge preview together',async t=>{
+  const f=await relayFixture(t,[developer('a'),developer('b',['a']),observer('r',['b'],'b')]);
+  const a=await f.complete('a','V1');await f.complete('b','B');await f.complete('r');await f.settle();
+  const pre=relayPreview(f,'b');assert.ok(pre.fingerprint);
+  git(a,'commit','-qam','new revision');
+  assert.equal((await f.c.reviews.verify(f.scope,f.state,()=>{})).reviewsVerified,false);
+  assert.equal(f.c.applyWorktreeChanges(handoffId(f,'b'),'apply',f.scope,pre.fingerprint).ok,false);
+  assert.equal(f.read('main.txt'),'base\n');
+});
+
+test('v141 valid in-place handoff merges only the new delta and keeps original settings',async t=>{
+  const f=await relayFixture(t,[developer('a',[],'in-place'),developer('b',['a'],'worktree')]);
+  const a=await f.running('a');f.write('new-source','new',a);await f.complete('a','draft');
+  const b=await f.running('b');assert.equal(f.read('new-source',b),'new');
+  f.write('derived','generated',b);await f.complete('b');await f.settle();
+  assert.equal(f.member('b').codeFrom,'a');
+  const pre=relayPreview(f,'b');assert.ok(pre.fingerprint,pre.message);
+  assert.deepEqual(pre.files.map(x=>x.path),['derived']);
+  assert.ok(f.c.applyWorktreeChanges(handoffId(f,'b'),'apply',f.scope,pre.fingerprint).ok);
+  assert.equal(f.read('derived'),'generated');assert.equal(f.read('main.txt'),'draft');
+  assert.equal(git(f.cwd,'diff','--cached','--name-only'),'');
+});
+
+test('v141 an existing executable draft is protected when its main copy loses its mode',async t=>{
+  const f=await relayFixture(t,[developer('a',[],'worktree')]);
+  git(f.cwd,'config','core.filemode','false');
+  fs.chmodSync(path.join(f.cwd,'main.txt'),0o755);
+  const dir=await f.complete('a');await f.settle();
+  assert.ok(fs.statSync(path.join(dir,'main.txt')).mode&0o100);
+  const preview=()=>f.c.applyWorktreeChanges(handoffId(f,'a'),'preview_discard',f.scope);
+  assert.ok(preview().fingerprint);
+  fs.chmodSync(path.join(f.cwd,'main.txt'),0o644);
+  assert.ok(!preview().fingerprint);assert.match(preview().warning,/权限/);
+});
+
+test('v141 ordinary audit checks a completed reviewer’s inherited sources',async t=>{
+  const f=await relayFixture(t,[developer('a'),developer('b',['a']),observer('r',['b'],'b')]);
+  const a=await f.complete('a','V1');await f.complete('b');await f.complete('r');await f.settle();
+  f.write('main.txt','V2',a);
+  await f.c.reviews.audit(f.scope,[f.state()],(g,d,i)=>f.c.automation.batches.markReviewStale(f.scope,g,d,i),true);
+  assert.ok(f.member('r').reviewStale);
+});

@@ -1,4 +1,5 @@
-import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstat, opendir, realpath } from 'node:fs/promises';
 import os from 'node:os';
@@ -15,12 +16,14 @@ const LIMIT_ERROR = '审查目录超出核验上限，请缩小任务目录。';
 const INVALID = '无法完整核验审查目录，请检查文件状态后重试。';
 const NESTED = '审查目录包含子模块或嵌套仓库，请分别核验。';
 
+const gitFlags=[
+  '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=' + os.devNull,
+  '-c', 'core.untrackedCache=false',
+];
+
 async function git(dir: string, args: string[], signal: AbortSignal): Promise<Buffer> {
   // Never invoke diff drivers, clean filters or an fsmonitor hook to verify a tree.
-  const {stdout} = await run('git', [
-    '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=' + os.devNull,
-    '-c', 'core.untrackedCache=false', ...args,
-  ], { cwd:dir, env:{...gitEnvironment(), GIT_NO_LAZY_FETCH:'1'}, signal, encoding:'buffer',
+  const {stdout} = await run('git', [...gitFlags,...args], { cwd:dir, env:{...gitEnvironment(), GIT_NO_LAZY_FETCH:'1'}, signal, encoding:'buffer',
     maxBuffer:MAX_NAMES, windowsHide:true });
   return stdout;
 }
@@ -37,6 +40,77 @@ async function inRepository(dir: string): Promise<boolean> {
   }
 }
 
+const headArgs=['rev-parse','--revs-only','HEAD'];
+const listArgs=(tracked:boolean)=>['ls-files','-z',...(tracked ? ['--cached','--stage'] : ['--others','--exclude-standard']),'--','.'];
+
+function inventory(workdir:string) {
+  const identity = projectIdentity(workdir);
+  const hash = createHash('sha256').update('review-v1\0' + identity);
+  const names: string[] = [];
+  let bytes = 0;
+  const add = (name: string) => {
+    if (!name || name.includes('\uFFFD') || path.isAbsolute(name) || path.normalize(name) !== name ||
+        name.split('/').some(p => !p || p === '..' || p === '.git')) throw new Error(INVALID);
+    bytes += Buffer.byteLength(name);
+    if (names.length >= MAX_ENTRIES || bytes > MAX_NAMES) throw new Error(LIMIT_ERROR);
+    names.push(name);
+  };
+
+  const addRecords=(tracked:boolean,records:Buffer)=>{
+    hash.update(tracked ? '\0index\0' : '\0untracked\0').update(records);
+    for (let pos=0; pos<records.length;) {
+      const end = records.indexOf(0,pos);
+      if (end < 0) throw new Error(INVALID);
+      const raw = records.toString('utf8',pos,end);
+      pos = end+1;
+      if ((tracked && raw.startsWith('160000 ')) || raw.endsWith('/')) throw new Error(NESTED);
+      const tab = tracked ? raw.indexOf('\t') : -1;
+      if (tracked && tab < 0) throw new Error(INVALID);
+      add(raw.slice(tab+1));
+    }
+  };
+  return {identity,hash,names,add,addRecords};
+}
+
+function entryStamp(name:string,st:fs.BigIntStats){
+  if (!st.isFile() && !st.isSymbolicLink() && !st.isDirectory()) throw new Error(INVALID);
+  return [name,st.dev,st.ino,st.mode,st.size,st.mtimeNs,st.ctimeNs].join('\0');
+}
+
+// Confirmation runs inside a synchronous SQLite transaction. Use the same
+// inventory as the async admission check, with one deadline for the chain.
+export function gitReviewFingerprintSync(workdir:string,deadline:number):string {
+  const {identity,hash,names,addRecords}=inventory(workdir);
+  const remaining=()=>{
+    const ms=deadline-Date.now();
+    if(ms<=0)throw new Error('上游代码核验超时。');
+    return ms;
+  };
+  const read=(args:string[])=>execFileSync('git',[...gitFlags,...args],{
+    cwd:workdir,env:{...gitEnvironment(),GIT_NO_LAZY_FETCH:'1'},timeout:remaining(),
+    maxBuffer:MAX_NAMES,windowsHide:true,stdio:['ignore','pipe','pipe'],
+  });
+  hash.update(read(headArgs));
+  for(const tracked of [true,false])addRecords(tracked,read(listArgs(tracked)));
+  const checked=new Set([workdir]);
+  for(const name of names){
+    remaining();
+    const file=path.join(workdir,name),parent=path.dirname(file);
+    try {
+      if(!checked.has(parent)){
+        if(fs.realpathSync(parent)!==parent)throw new Error(INVALID);
+        checked.add(parent);
+      }
+      hash.update('\0'+entryStamp(name,fs.lstatSync(file,{bigint:true})));
+    } catch(error){
+      if(!['ENOENT','ENOTDIR'].includes((error as NodeJS.ErrnoException).code||''))throw error;
+      hash.update('\0'+name+'\0missing');
+    }
+  }
+  if(projectIdentity(workdir)!==identity)throw new Error(INVALID);
+  return hash.digest('hex');
+}
+
 // An inventory of the actual working directory, including untracked files.
 // Linux ctime changes even when a same-size edit restores the original mtime.
 // This is a version fence, not a snapshot of bytes or proof of review quality.
@@ -46,36 +120,11 @@ export async function reviewFingerprint(workdir: string, signal?: AbortSignal): 
   const stop = signal ? AbortSignal.any([signal,timeout]) : timeout;
   try {
     stop.throwIfAborted();
-    const identity = projectIdentity(workdir);
-    const hash = createHash('sha256').update('review-v1\0' + identity);
-    const names: string[] = [];
-    let bytes = 0;
-    const add = (name: string) => {
-      if (!name || name.includes('\uFFFD') || path.isAbsolute(name) || path.normalize(name) !== name ||
-          name.split('/').some(p => !p || p === '..' || p === '.git')) throw new Error(INVALID);
-      bytes += Buffer.byteLength(name);
-      if (names.length >= MAX_ENTRIES || bytes > MAX_NAMES) throw new Error(LIMIT_ERROR);
-      names.push(name);
-    };
-
+    const {identity,hash,names,add,addRecords}=inventory(workdir);
     if (await inRepository(workdir)) {
-      hash.update(await git(workdir,['rev-parse','--revs-only','HEAD'],stop));
-      // Keep the index records separate from untrusted names, which can contain tabs.
-      for (const tracked of [true,false]) {
-        const flags = tracked ? ['--cached','--stage'] : ['--others','--exclude-standard'];
-        const records = await git(workdir,['ls-files','-z',...flags,'--','.'],stop);
-        hash.update(tracked ? '\0index\0' : '\0untracked\0').update(records);
-        for (let pos=0; pos<records.length;) {
-          const end = records.indexOf(0,pos);
-          if (end < 0) throw new Error(INVALID);
-          const raw = records.toString('utf8',pos,end);
-          pos = end+1;
-          if ((tracked && raw.startsWith('160000 ')) || raw.endsWith('/')) throw new Error(NESTED);
-          const tab = tracked ? raw.indexOf('\t') : -1;
-          if (tracked && tab < 0) throw new Error(INVALID);
-          add(raw.slice(tab+1));
-        }
-      }
+      hash.update(await git(workdir,headArgs,stop));
+      for (const tracked of [true,false])
+        addRecords(tracked,await git(workdir,listArgs(tracked),stop));
     } else {
       const pending = [''];
       while (pending.length) {
@@ -112,8 +161,7 @@ export async function reviewFingerprint(workdir: string, signal?: AbortSignal): 
           await valid;
         }
         const st = await lstat(full,{bigint:true});
-        if (!st.isFile() && !st.isSymbolicLink() && !st.isDirectory()) throw new Error(INVALID);
-        return [name,st.dev,st.ino,st.mode,st.size,st.mtimeNs,st.ctimeNs].join('\0');
+        return entryStamp(name,st);
       } catch (e) {
         if (['ENOENT','ENOTDIR'].includes((e as NodeJS.ErrnoException).code || '')) return name+'\0missing';
         throw e;

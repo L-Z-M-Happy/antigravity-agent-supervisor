@@ -315,9 +315,11 @@ export interface ReviewTarget {
 export interface CodeSource extends ReviewTarget {
   batchId: string;
   tree: string;
+  inPlace?: boolean;
 }
 
 export interface TurnMetadata {
+  checkoutOwner?: {dispatchId:string;instanceId:string};
   codeSource?: CodeSource;
   batchMemberId?: string;
   effectiveSandbox?: CodexSandbox;

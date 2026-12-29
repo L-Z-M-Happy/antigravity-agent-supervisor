@@ -74,7 +74,8 @@ export class ReviewGuard {
       const ref=source;
       const row=this.store.batchRows.state(ref.dispatchId);
       if(!row || row.instanceId!==ref.instanceId || row.batchId!==ref.batchId || row.meta.batchMemberId!==ref.memberId ||
-          row.conversationId!==scope.conversationId || row.sourceCwd!==scope.cwd || row.workspaceKind!=='worktree' ||
+          row.conversationId!==scope.conversationId || row.sourceCwd!==scope.cwd ||
+          (ref.inPlace ? row.workspaceKind!=='in-place' || row.workdir!==scope.cwd : row.workspaceKind!=='worktree') ||
           row.mode!=='write' || row.status!=='completed' || row.meta.resultStale || row.meta.reviewStale)throw changed();
       if(group){
         const item=group.tasks.find(t=>t.id===ref.memberId);
@@ -90,12 +91,18 @@ export class ReviewGuard {
   }
 
   async checkSources(rec:DispatchRecord):Promise<void> {
-    const scope={conversationId:rec.conversationId,cwd:rec.sourceCwd};
-    for(const {dir,ref} of this.sources(scope,rec.codeSource)){
-      if(await this.fingerprint(dir)!==ref.version)
+    await this.checkChain({conversationId:rec.conversationId,cwd:rec.sourceCwd},rec.codeSource);
+  }
+
+  async checkChain(scope:BatchScope,source?:CodeSource,checked=new Map<string,string>()):Promise<void> {
+    if(!source)return;
+    for(const {dir,ref} of this.sources(scope,source)){
+      const version=checked.get(dir) ?? await this.fingerprint(dir);
+      checked.set(dir,version);
+      if(version!==ref.version)
         throw new DependencyChanged('上游工作树已变更，请保留改动并重新派单。');
     }
-    this.sources(scope,rec.codeSource);
+    this.sources(scope,source);
   }
 
   async prepare(scope:BatchScope,batchId:string,writer:{dispatchId:string;instanceId:string;id:string},
@@ -237,6 +244,10 @@ export class ReviewGuard {
       if(!current || current.instanceId!==t.instanceId || current.workspaceKind==='discarded' || !version ||
         current.conversationId!==scope.conversationId || current.sourceCwd!==scope.cwd)continue;
       if(Date.now()-(this.lastCheck.get(current.workdir)||0)<(force?1500:20000))continue;
+      if(!current.meta.codeSource && group.tasks.some(w=>w.id===t.reviewOf && w.codeFrom)){
+        invalidate(group.batchId,t.dispatchId,t.instanceId);
+        continue;
+      }
       const entries=targets.get(current.workdir)||[];
       entries.push({id:t.dispatchId,instance:t.instanceId,version,group:group.batchId});
       targets.set(current.workdir,entries);
@@ -244,13 +255,25 @@ export class ReviewGuard {
     if(!targets.size)return;
     this.checking=true;
     try{
+      const checked=new Map<string,string>();
       for(const [dir,entries] of [...targets].slice(0,force?2:1)){
         if(this.shutdown.signal.aborted)return;
         this.lastCheck.set(dir,Date.now());
         if(this.lastCheck.size>256)this.lastCheck.delete(this.lastCheck.keys().next().value!);
         const version=await this.fingerprint(dir).catch(()=>'');
         if(this.shutdown.signal.aborted || this.store.isClosed)return;
-        for(const t of entries)if(t.version!==version)invalidate(t.group,t.id,t.instance);
+        checked.set(dir,version);
+        for(const t of entries){
+          const row=this.store.batchRows.state(t.id);
+          if(row?.instanceId!==t.instance)continue;
+          let matches=t.version===version;
+          if(matches && row.meta.codeSource){
+            try { await this.checkChain(scope,row.meta.codeSource,checked); }
+            catch { matches=false; }
+          }
+          if(this.shutdown.signal.aborted || this.store.isClosed)return;
+          if(!matches)invalidate(t.group,t.id,t.instance);
+        }
       }
     }finally{this.checking=false;}
   }

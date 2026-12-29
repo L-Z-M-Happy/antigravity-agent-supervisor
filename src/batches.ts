@@ -117,6 +117,21 @@ export class BatchStore {
       delete t.reviewStale;
       if(g.status==='failed')g.message='代码交接中断，请核对上游版本后重试。';
     }
+    // Older mixed checkouts copied the main directory without a source
+    // record. Recognize that dependency but never infer its old version.
+    for(const task of g.tasks) {
+      if(task.config.mode!=='write' || task.workspaceKind!=='worktree' || task.codeFrom)continue;
+      const seen=new Set<string>();
+      const todo=[...task.dependsOn];
+      while(todo.length){
+        const id=todo.pop()!;
+        if(seen.has(id))continue;
+        seen.add(id);
+        const dep=g.tasks.find(t=>t.id===id);
+        if(dep?.config.mode==='write'){task.codeFrom=dep.id;break;}
+        if(dep)todo.push(...dep.dependsOn);
+      }
+    }
     return g;
   }
 
@@ -142,7 +157,7 @@ export class BatchStore {
   }
 
   state(id:string) {
-    const row = this.db.prepare(`SELECT conversation_id,source_cwd,instance_id,status,
+    const row = this.db.prepare(`SELECT conversation_id,source_cwd,instance_id,parent_dispatch_id,status,
       substr(error,1,360) error,tokens_json,turn_meta,workspace_kind,workdir,batch_id,mode,base_commit,worktree_identity FROM dispatches WHERE dispatch_id=?`).get(id);
     if (!row) return;
     const meta:TurnMetadata=JSON.parse(String(row.turn_meta || '{}'));
@@ -150,7 +165,7 @@ export class BatchStore {
     try { tokens = Number(JSON.parse(String(row.tokens_json))?.total) || 0; } catch { /* pre-upgrade data */ }
     return {
       conversationId:String(row.conversation_id), sourceCwd:String(row.source_cwd),
-      instanceId:String(row.instance_id), status:row.status as TaskStatus, tokens,
+      instanceId:String(row.instance_id), parentDispatchId:String(row.parent_dispatch_id||''), status:row.status as TaskStatus, tokens,
       batchId:String(row.batch_id),mode:String(row.mode),baseCommit:String(row.base_commit),
       worktreeIdentity:String(row.worktree_identity),error:String(row.error || ''),meta,workdir:String(row.workdir),workspaceKind:row.workspace_kind as WorkspaceKind,
     };

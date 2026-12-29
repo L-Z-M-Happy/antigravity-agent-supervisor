@@ -295,6 +295,7 @@ panelTest('stale inherited worktree blocks resubmission and both merge buttons b
   click('.batch-text[data-id=b] [data-batch-action=view]');await flush();
   input('#composer-input','continue');
   check($('#composer-send').disabled && $('#composer-guard').innerText.includes('重新派单'),'stale input enabled');
+  check(!$('[data-fork]') || $('[data-fork]').disabled,'stale fork enabled');
   check($('[data-wt-act=preview]').disabled && !$('[data-wt-act=preview_discard]').disabled,'worktree controls');
   click('#tab-diff');await flush();
   check($('[data-wt-act=preview]').disabled && !get('apply_worktree').length,'diff merge enabled');

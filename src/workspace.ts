@@ -304,6 +304,21 @@ export function planWorkspace(opts: {
     }
   }
 
+  if(opts.sharedInput){
+    // The main baseline is already on the receiving side of a later merge.
+    // Verify a fresh private index against the copy, including staged files.
+    const review=startGitReview(gitRoot,{commit:effectiveBaseCommit});
+    try {
+      const snap=review.patch();
+      if(snap.files.some(file=>!relSubdir || file.startsWith(relSubdir+'/')))
+        throw new Error('工作树基线与原地文件不同。');
+      inheritedTree=checkedGit(wtPath,['rev-parse','HEAD^{tree}']).trim();
+    } catch(err) {
+      removeWorktreeIfManaged(opts.dataDir,wtPath,sourceCwd);
+      throw new Error('无法确认原地代码快照。'+String(err).slice(0,200));
+    } finally {review.close();}
+  }
+
   const finalWorkdir = relSubdir && relSubdir !== '.' ? path.join(wtPath, relSubdir) : wtPath;
   if (!fs.existsSync(finalWorkdir) || resolveRealOrAbs(finalWorkdir) !== resolveRealOrAbs(wtPath) + (relSubdir ? path.sep + relSubdir : '')) {
     removeWorktreeIfManaged(opts.dataDir, wtPath, sourceCwd);
@@ -542,7 +557,7 @@ function reviewWorktree(opts: WorktreeOptions, main: string, wt: string, admin: 
       : [];
     const seeded = subject === 'supervisor-worktree-seed';
     if (seeded && !/^[0-9a-f]{40,64}$/.test(parent || '')) return failWorktree('无法核对初始工作区的草稿。');
-    const { files, preview, data, nested, tree, cumulative, seedAndApplied, blobs } = review.patch(prior, seeded ? parent : undefined);
+    const { files, preview, data, nested, tree, cumulative, seedAndApplied, blobs, appliedModes } = review.patch(prior, seeded ? parent : undefined);
     const hash = crypto.createHash('sha256');
     const head = checkedGit(wt, ['rev-parse', '--verify', 'HEAD']).trim();
     hash.update(JSON.stringify([discard, opts.baseCommit, head, main, wt, subdir, tree, Boolean(prior)]));
@@ -569,6 +584,19 @@ function reviewWorktree(opts: WorktreeOptions, main: string, wt: string, admin: 
     }
     if (seedAndApplied?.length && !runGit(main, ['apply', '--check', '--reverse', '--whitespace=nowarn', '-'], seedAndApplied).ok) {
       warnings.push('主目录已变化，无法确认创建工作树时复制的草稿仍然存在。');
+    }
+    if(discard && !warnings.length){
+      for(const [file,expected] of appliedModes){
+        if(!file.startsWith(prefix) || isGitMetadataPath(file) || assertNoSymlinkParentEscape(main,file))
+          return failWorktree('无法核对主目录的文件权限，请先保留工作树。');
+        const stat=fs.lstatSync(path.join(main,file),{throwIfNoEntry:false});
+        const actual=stat?.isFile() ? (stat.mode&0o100?'100755':'100644') : '';
+        hash.update(JSON.stringify([file,expected,actual]));
+        if(actual!==expected){
+          warnings.push('主目录文件类型或执行权限已变化，已阻止清理。'+JSON.stringify(file.slice(prefix.length)));
+          break;
+        }
+      }
     }
     if (discard && !warnings.length) {
       const mismatch=physicalMismatch(wt,blobs);

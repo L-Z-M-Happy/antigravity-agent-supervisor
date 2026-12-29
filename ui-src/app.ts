@@ -2025,11 +2025,14 @@ function draftTargetMatches(d: ComposerDraft, task: DispatchRecord | null): bool
 
 function staleCheckout(task:DispatchRecord | null) {
   if(!task || task.reviewTarget || task.workspaceKind!=='worktree')return false;
-  const member=memberOf(task)?.member;
-  return !!(task.resultStale || member?.resultStale || (member?.codeFrom && !task.codeSource));
+  const owner=task.checkoutOwner;
+  const original=owner && state?.tasks.find(t=>t.dispatchId===owner.dispatchId && t.instanceId===owner.instanceId);
+  const member=memberOf(original || task)?.member;
+  return !!(task.resultStale || original?.resultStale || member?.resultStale ||
+    (original && member && member.instanceId!==original.instanceId) || (member?.codeFrom && !task.codeSource));
 }
 
-const handoffWarning='上游代码已变化或无法核实。请保留工作树中的改动，核对来源后重新派单。';
+const handoffWarning='前置结果已变化或代码来源无法核实。请保留工作树中的改动，核对来源后重新派单。';
 
 function composerBlock(task: DispatchRecord | null): string {
   if (!state) return '';
@@ -2876,7 +2879,7 @@ function renderContextMeter(task: DispatchRecord): string {
       <span>上下文 <strong>${used > 0 ? `${fmtTokens(used)}${limit > 0 ? ` / ${fmtTokens(limit)}` : ''}${pct != null ? ` (${pct}%)` : ''}` : '待上报'}</strong>${cacheHit}${compactCount}</span>
       <span style="display:inline-flex;gap:5px">
         ${compactBtn}
-        ${canCompact && !task.reviewTarget ? `<button type="button" class="btn sm subtle" data-fork="${esc(task.dispatchId)}" ${isCompacting || task.compactingState === 'queued' ? 'disabled title="请等待压缩结束再分叉"' : ''}>分叉</button>` : ''}
+        ${canCompact && !task.reviewTarget ? `<button type="button" class="btn sm subtle" data-fork="${esc(task.dispatchId)}" ${staleCheckout(task) ? 'disabled title="前置结果已过期，请核对后重新派单"' : isCompacting || task.compactingState === 'queued' ? 'disabled title="请等待压缩结束再分叉"' : ''}>分叉</button>` : ''}
       </span>
     </div>
     ${pct != null ? `<div class="ctx-bar"><div class="ctx-bar-fill ${fillCls}" style="width:${Math.min(100, Math.max(2, pct))}%"></div></div>` : ''}
@@ -6199,7 +6202,7 @@ function wireEvents() {
     const forkBtn = target.closest<HTMLButtonElement>('[data-fork]');
     if (forkBtn?.dataset.fork) {
       const original=getSelectedTask();
-      if(!original || original.reviewTarget || original.memberQueued || original.dispatchId!==forkBtn.dataset.fork)return;
+      if(!original || original.reviewTarget || original.memberQueued || staleCheckout(original) || original.dispatchId!==forkBtn.dataset.fork)return;
       const epoch = scopeEpoch;
       const exec = activeExecutor();
       forkBtn.disabled = true;
