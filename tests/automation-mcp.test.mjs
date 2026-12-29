@@ -30,7 +30,7 @@ async function fixture(t, {gitProject=false}={}) {
   for(const executor of ['codex','opencode']) {
     const id=executor==='codex'?'cx':'lab/oc';
     fs.writeFileSync(path.join(data,executor+'-inspect-cache.json'),JSON.stringify({
-      directory:cwd,configStamp:'none',fetchedAtMs:Date.now(),quota:{updatedMs:Date.now()},
+      catalogVersion:2,directory:cwd,configStamp:'none',fetchedAtMs:Date.now(),quota:{updatedMs:Date.now()},
       status:{available:true,codexConfigVerified:true,defaultModel:id,defaultSandbox:'workspace-write',defaultApproval:'on-request'},
       models:[{id,displayName:id,efforts:['low','high',executor==='codex'?'xhigh':'max']}],
       capabilities:{agents:[{id:'build',mode:'primary'},{id:'plan',mode:'primary'},{id:'explore',mode:'subagent'}]},
@@ -52,7 +52,7 @@ async function fixture(t, {gitProject=false}={}) {
     if (process.argv[2] === '--version') { console.log('mock'); process.exit(); }
     if (process.argv[2] !== 'serve') process.exit(1);
     const server=require('node:http').createServer((req,res)=>{
-      const data=req.url.startsWith('/api/model?') ? [{providerID:'lab',id:'oc',variants:[{id:'max'}]}]
+      const data=req.url.startsWith('/api/plugin?') ? [{id:'builtin'}] : req.url.startsWith('/api/model?') ? [{providerID:'lab',id:'oc',variants:[{id:'max'}]}]
         : req.url.startsWith('/api/agent?') ? [{id:'build',mode:'primary'},{id:'plan',mode:'primary'}] : [];
       res.end(JSON.stringify({data}));
     });
@@ -299,6 +299,7 @@ test('runtime documentation: the skill, guide and hook agree with the server on 
     assert.match(doc,/codeFrom/);
     assert.match(doc,/循环等待/);
     assert.match(doc,/分叉继承原成员的合回限制/);
+    assert.ok(doc.includes('opencode-go/'));
     assert.match(doc,/并行合回须逐项重新预览/);
   }
   for (const doc of [skill,guide]) assert.match(doc,/refresh=true/);
@@ -430,4 +431,16 @@ test('runtime documentation: group confirmation, notification opt-out and single
   assert.equal(retry.receipt.instanceId,first.receipt.instanceId);
   assert.equal(retry.receipt.replayed,true);assert.equal(retry.receipt.pendingReason,'directory');
   await assert.rejects(call('open_supervisor',{prompt:'review',role:'review'}),/执行器/);
+});
+
+test('v143 list_models preserves a stale selection and reports the provider issue',async t=>{
+  const {ui,call}=await fixture(t);
+  const {settings}=await call('poll_state',ui);
+  const bad='opencode/retired';
+  await call('save_settings',{...ui,settings_revision:settings.updatedMs,opencode_policy:'custom',opencode_model:bad});
+  const result=await call('list_models',{executor:'opencode'});
+  assert.equal(result.selection.opencodeModel,bad);
+  assert.ok(result.opencode.selectionIssue.includes(bad));
+  assert.equal(result.opencode.models[0].id,'lab/oc');
+  assert.ok(!result.opencode.status.error);
 });

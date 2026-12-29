@@ -69,8 +69,15 @@ function setup(t) {
   bridge.apiRequest = async (method, path, body) => {
     calls.push({ method, path, body });
     if (path.startsWith('/api/agent?')) return { data: [{ id: 'plan', permissions: agentRules }] };
+    if (path.startsWith('/api/model?')) return {data:fixture.availableModels??[
+      {providerID:'local',id:'default'},
+      {providerID:'opencode-go',id:'deepseek-v4.1-flash-fast',variants:[{id:'high'}]},
+      {providerID:'custom',id:'ns/model',variants:[{id:'high'}]},
+    ]};
     if (path.startsWith('/api/model/default?')) return { data: { providerID: 'local', id: 'default' } };
+    if (path === root+'/model') { fixture.session.model = body.model; return {}; }
     if (path === '/api/session') {
+      fixture.session.model=body.model;
       if (!fixture.dropPermissions) fixture.session.permissions = body.permissions;
       return { data: fixture.session };
     }
@@ -836,4 +843,52 @@ test('OpenCode resume deducts prior session counters and separates context from 
   assert.equal(last.tokens.total,1120);
   assert.equal(last.tokens.costUsd,0.03);
   assert.equal(last.ctx.usedTokens,32000);
+});
+
+for(const resume of [false,true])test('v143 stale provider is rejected before any session write, resume='+resume,async t=>{
+  const f=setup(t);
+  await f.start({model:'opencode/deepseek-v4.1-flash-fast',resumeSessionId:resume?sid:undefined});
+  assert.equal(f.calls.some(c=>c.method==='POST'),false);
+  assert.match(f.done[0]?.error,/opencode\/deepseek-v4\.1-flash-fast.*重新选择/);
+  assert.match(f.done[0].error,/opencode-go\//);
+});
+test('v143 exact OpenCode Go provider and nested custom IDs are never rewritten',async t=>{
+  for(const [providerID,id] of [['opencode-go','deepseek-v4.1-flash-fast'],['custom','ns/model']]){
+    const f=setup(t);
+    await f.start({model:providerID+'/'+id,variant:'high'});
+    assert.deepEqual(f.calls.find(c=>c.path==='/api/session')?.body.model,{providerID,id,variant:'high'});
+    assert.ok(f.calls.some(c=>c.path.endsWith('/prompt')));
+    f.emit('session.execution.succeeded');await flush();
+  }
+});
+test('v143 unsupported variant and model disappearance during session creation never send a prompt',async t=>{
+  for(const variant of ['old','high']){
+    const f=setup(t);
+    const api=f.bridge.apiRequest;
+    f.bridge.apiRequest=async(m,p,b)=>{
+      if(p==='/api/session')f.availableModels=[];
+      return api(m,p,b);
+    };
+    await f.start({model:'custom/ns/model',variant});
+    assert.equal(f.calls.some(c=>c.path==='/api/session'),variant==='high');
+    assert.ok(!f.calls.some(c=>c.path.endsWith('/prompt')));
+    assert.match(f.done[0]?.error,/不可用|已失效/);
+  }
+});
+
+for(const mode of ['wrong-provider','retired-variant','valid'])test('v143 inherited Agent selection: '+mode,async t=>{
+  const f=setup(t),api=f.bridge.apiRequest;
+  const model={providerID:'opencode-go',id:'deepseek-v4.1-flash-fast',variant:mode==='retired-variant'?'retired':'high'};
+  f.bridge.apiRequest=async(m,url,body)=>{
+    if(url.startsWith('/api/agent?'))return {data:[{id:'build',mode:'primary',model}]};
+    const result=await api(m,url,body);
+    if(url==='/api/session')result.data.model=mode==='wrong-provider'?{...model,providerID:'opencode'}:model;
+    return result;
+  };
+  await f.start({agent:'build'});
+  assert.equal(f.calls.some(c=>c.path.endsWith('/prompt')),mode==='valid');
+  if(mode==='valid'){
+    assert.equal(f.calls.find(c=>c.path==='/api/session').body.model,undefined);
+    f.emit('session.execution.succeeded');await flush();
+  }else assert.equal(f.done[0]?.status,'failed');
 });

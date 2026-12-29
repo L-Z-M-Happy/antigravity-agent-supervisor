@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -265,7 +265,7 @@ test('wall-clock jumps adjust the shown deadline without expiring a still-idle d
   assert.ok(bridge.isServerAlive());
 });
 
-test('model refresh restarts only the idle owned daemon, including across directories after global edits',async t=>{
+test('manual refresh reuses the daemon and only config edits restart an idle owned daemon',async t=>{
   const {bridge}=fixture(t);
   bridge.setResourceMode('eco');
   bridge.refreshStatsBackground=()=>{};
@@ -278,6 +278,7 @@ test('model refresh restarts only the idle owned daemon, including across direct
   const api=bridge.apiRequest.bind(bridge);
   let offline=false;
   bridge.apiRequest=async(method,url,...args)=>{
+    if(url.startsWith('/api/plugin?')) return {data:[{id:'builtin'}]};
     if(url.startsWith('/api/model?')) {
       if(offline)throw Error('offline');
       return {data:[{providerID:'mock',id:'only'}]};
@@ -305,7 +306,7 @@ test('model refresh restarts only the idle owned daemon, including across direct
   assert.notEqual(pid(),next);
   const changed=pid();
   await bridge.inspect(project,true);
-  assert.notEqual(pid(),changed);
+  assert.equal(pid(),changed);
   offline=true;
   const result=await bridge.inspect(project,true);
   assert.match(result.status.error,/无法核实/);
@@ -313,4 +314,119 @@ test('model refresh restarts only the idle owned daemon, including across direct
   assert.equal(await bridge.releaseIdle(),true);
   await bridge.inspect(project,false,{backgroundOnly:true});
   assert.equal(pid(),undefined);
+});
+
+function catalogFixture(t) {
+  const cwd=mkdtempSync(join(temp,'catalog-'));
+  const bridge=new OpenCodeBridge(cwd);
+  t.after(()=>bridge.shutdownAndWait());
+  bridge.ensureServer=async()=>{};
+  bridge.isServerAlive=()=>true;
+  bridge.detectCliAsync=async()=>({path:'fixture',version:'opencode v2.7.0'});
+  bridge.refreshStatsBackground=()=>{};
+  const fixture={bridge,cwd,ready:true,provider:'opencode-go',reads:0,probes:0};
+  bridge.apiRequest=async(_,url)=>{
+    if(url.startsWith('/api/plugin?')){
+      fixture.probes++;
+      return {data:fixture.ready?[{id:'builtin'}]:[]};
+    }
+    if(url.startsWith('/api/model?')){
+      fixture.reads++;
+      return {data:[
+        {providerID:fixture.ready?fixture.provider:'opencode',id:'deepseek-v4.1-flash-fast',enabled:true},
+        {providerID:'custom',id:'nested/model',variants:[{id:'high'}]},
+        {providerID:'retired',id:'disabled',enabled:false},
+      ]};
+    }
+    if(url.startsWith('/api/agent?'))return {data:[{id:'build',mode:'primary'}]};
+    return {data:[]};
+  };
+  return fixture;
+}
+
+test('v143 cold nonempty provisional models never enter the picker or the disk cache',async t=>{
+  const f=catalogFixture(t);
+  f.ready=false;
+  const lookup=f.bridge.inspect(f.cwd);
+  await wait(60);f.ready=true;
+  const info=await lookup;
+  assert.deepEqual(info.models.map(m=>m.id),['opencode-go/deepseek-v4.1-flash-fast','custom/nested/model']);
+  assert.ok(f.probes>=2);
+  const file=join(f.cwd,'opencode-inspect-cache.json');
+  assert.doesNotMatch(readFileSync(file,'utf8'),/opencode\/deepseek|retired/);
+});
+
+test('v143 legacy unverified model cache is ignored even if the requested ID previously matched',async t=>{
+  const f=catalogFixture(t);
+  const file=join(f.cwd,'opencode-inspect-cache.json');
+  const old='opencode/deepseek-v4.1-flash-fast';
+  writeFileSync(file,JSON.stringify({directory:f.cwd,status:{available:true},configStamp:'none',fetchedAtMs:Date.now(),models:[{id:old,efforts:[]}]}));
+  assert.deepEqual((await f.bridge.inspect(f.cwd,false,{skipRefresh:true})).models,[]);
+  const lookup=await f.bridge.inspect(f.cwd,false,{requested:[{model:old}]});
+  assert.ok(!lookup.models.some(m=>m.id===old));
+  assert.ok(lookup.models.some(m=>m.id.startsWith('opencode-go/')));
+});
+
+test('v143 provider events without a session refresh the correct directory once',async t=>{
+  const f=catalogFixture(t);
+  await f.bridge.inspect(f.cwd);
+  f.provider='replacement';
+  const emit=(directory,type)=>f.bridge.handleSseBlock('data: '+JSON.stringify({type,location:{directory},data:{}}));
+  emit(join(f.cwd,'unknown'),'provider.updated');
+  await wait(200);assert.equal(f.reads,1);
+  for(const type of ['integration.updated','provider.updated','model.updated'])emit(f.cwd,type);
+  for(let i=0;i<100 && f.reads<2;i++)await wait(10);
+  assert.equal(f.reads,2);
+  const current=await f.bridge.inspect(f.cwd,false,{skipRefresh:true});
+  assert.equal(current.models[0].id,'replacement/deepseek-v4.1-flash-fast');
+  await wait(250);assert.equal(f.reads,2);
+});
+
+test('v143 unavailable plugin inventory cannot certify provisional models',async t=>{
+  const f=catalogFixture(t);
+  const api=f.bridge.apiRequest;
+  f.bridge.apiRequest=async(m,url)=>{if(url.startsWith('/api/plugin?'))throw Error('offline');return api(m,url)};
+  const info=await f.bridge.inspect(f.cwd);
+  assert.match(info.status.error,/插件|核实/);
+  assert.deepEqual(info.models,[]);
+  assert.equal(existsSync(join(f.cwd,'opencode-inspect-cache.json')),false);
+});
+
+test('v143 an invalidated snapshot cannot survive restart before a coalesced refresh',async t=>{
+  const f=catalogFixture(t);
+  await f.bridge.inspect(f.cwd);
+  f.bridge.handleSseBlock('data: '+JSON.stringify({type:'model.updated',location:{directory:f.cwd}}));
+  await f.bridge.shutdownAndWait();
+  const next=new OpenCodeBridge(f.cwd);
+  t.after(()=>next.shutdownAndWait());
+  next.detectCliAsync=async()=>({path:'fixture'});
+  assert.deepEqual((await next.inspect(f.cwd,false,{skipRefresh:true})).models,[]);
+});
+
+test('v143 native provider update retries after temporary empty directory despite polling backoff',async t=>{
+  const f=catalogFixture(t),api=f.bridge.apiRequest;
+  f.bridge.apiRequest=(m,url)=>url.startsWith('/api/model?')?Promise.resolve({data:[]}):api(m,url);
+  assert.ok((await f.bridge.inspect(f.cwd)).status.error);
+  f.bridge.apiRequest=api;
+  f.bridge.handleSseBlock('data: '+JSON.stringify({type:'provider.updated',location:{directory:f.cwd}}));
+  for(let i=0;i<100 && !f.reads;i++)await wait(10);
+  assert.equal(f.reads,1);
+  const info=await f.bridge.inspect(f.cwd,false,{skipRefresh:true});
+  assert.equal(info.models[0].id,'opencode-go/deepseek-v4.1-flash-fast');
+});
+
+test('v143 an update during discovery replaces a racing result before caching',async t=>{
+  const f=catalogFixture(t),api=f.bridge.apiRequest;
+  f.bridge.apiRequest=async(m,url)=>{
+    const res=await api(m,url);
+    if(url.startsWith('/api/model?') && f.reads===1){
+      f.provider='new-catalog';
+      f.bridge.handleSseBlock('data: '+JSON.stringify({type:'model.updated',location:{directory:f.cwd}}));
+    }
+    return res;
+  };
+  const catalog=await f.bridge.inspect(f.cwd);
+  assert.equal(catalog.models[0].id,'new-catalog/deepseek-v4.1-flash-fast');
+  const file=join(f.cwd,'opencode-inspect-cache.json');
+  assert.equal(JSON.parse(readFileSync(file,'utf8')).models[0].id,catalog.models[0].id);
 });

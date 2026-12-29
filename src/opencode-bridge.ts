@@ -259,9 +259,8 @@ function parseModelString(raw: string): { providerID: string; id: string } | nul
   if (!s) return null;
   const idx = s.indexOf('/');
   if (idx <= 0) return null;
-  const hashIdx = s.indexOf('#', idx + 1);
   const providerID = s.slice(0, idx);
-  const id = hashIdx > 0 ? s.slice(idx + 1, hashIdx) : s.slice(idx + 1);
+  const id = s.slice(idx + 1);
   return providerID && id ? { providerID, id } : null;
 }
 
@@ -304,59 +303,16 @@ function normalizePermissionDecision(raw: string): 'once' | 'always' | 'reject' 
   throw new Error('无效的权限选项：仅支持 once / always / reject。');
 }
 
-function readOpenCodeConfigModels(): { models: ModelDescriptor[]; plugins: Array<{ id: string; name?: string }> } {
-  const models: ModelDescriptor[] = [];
-  const plugins: Array<{ id: string; name?: string }> = [];
-  try {
-    const cfgHome = process.env.XDG_CONFIG_HOME?.trim() || path.join(os.homedir(), '.config');
-    const cfgPath = path.join(cfgHome, 'opencode', 'opencode.json');
-    if (!fs.existsSync(cfgPath)) return { models, plugins };
-    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
-    const rawPlugins = Array.isArray(cfg.plugins) ? cfg.plugins : [];
-    for (const p of rawPlugins) {
-      if (typeof p === 'string') plugins.push({ id: p, name: path.basename(p) });
-      else if (p && typeof p === 'object') {
-        const obj = p as Record<string, unknown>;
-        const id = String(obj.id || obj.name || obj.package || '');
-        if (id) plugins.push({ id, name: String(obj.name || id) });
-      }
-    }
-    for (const bucketKey of ['providers', 'provider']) {
-      const bucket = cfg[bucketKey];
-      if (!bucket || typeof bucket !== 'object') continue;
-      for (const [providerId, pv] of Object.entries(bucket as Record<string, unknown>)) {
-        if (!pv || typeof pv !== 'object') continue;
-        if (Array.isArray(cfg.disabled_providers) && cfg.disabled_providers.includes(providerId)) continue;
-        if (Array.isArray(cfg.enabled_providers) && !cfg.enabled_providers.includes(providerId)) continue;
-        const pObj = pv as Record<string, unknown>;
-        if (pObj.disabled === true || pObj.enabled === false) continue;
-        const ms = pObj.models;
-        if (!ms || typeof ms !== 'object') continue;
-        for (const [modelId, mv] of Object.entries(ms as Record<string, unknown>)) {
-          const mObj = (mv && typeof mv === 'object' ? mv : {}) as Record<string, unknown>;
-          const variantsObj = mObj.variants;
-          const efforts = Array.isArray(variantsObj)
-            ? variantsObj.map((v) => String((v as Record<string, unknown>)?.id || v)).filter(Boolean)
-            : variantsObj && typeof variantsObj === 'object'
-              ? Object.keys(variantsObj as Record<string, unknown>)
-              : [];
-          const limit = (mObj.limit && typeof mObj.limit === 'object' ? mObj.limit : {}) as Record<string, unknown>;
-          models.push({
-            id: `${providerId}/${modelId}`,
-            modelId,
-            providerId,
-            displayName: String(mObj.name || modelId),
-            efforts,
-            contextWindow: typeof limit.context === 'number' ? limit.context : undefined,
-            outputLimit: typeof limit.output === 'number' ? limit.output : undefined,
-          });
-        }
-      }
-    }
-  } catch {
-    // ignore malformed config
-  }
-  return { models, plugins };
+// Older caches may contain the pre-activation inventory or config-only IDs.
+const CATALOG_VERSION = 2;
+
+function enabledModel(row:Record<string,unknown>):boolean {
+  return row.enabled!==false && row.disabled!==true && typeof row.providerID==='string' &&
+    !!row.providerID && typeof (row.id || row.modelID)==='string' && !!(row.id || row.modelID);
+}
+
+function variants(row:Record<string,unknown>):string[]{
+  return Array.isArray(row.variants) ? row.variants.map(v=>String(v?.id || '')).filter(Boolean) : [];
 }
 
 function readCachedOpenCodeQuota(): OpenCodeQuota | null {
@@ -537,7 +493,7 @@ export class OpenCodeBridge {
   private statsCache: { stats7d: OpenCodeUsageStats | null; statsToday: OpenCodeUsageStats | null; fetchedAtMs: number } | null =
     null;
   private serverConfigStamp?: string;
-  private warmedDirs = new Map<string, { stamp: string; ready: boolean }>();
+  private warmedDirs = new Map<string, { stamp:string; revision:number; timer?:NodeJS.Timeout }>();
   private modelContextMap = new Map<string, number>();
   private cacheDir = '';
   private onCacheUpdated: (() => void) | null = null;
@@ -584,13 +540,18 @@ export class OpenCodeBridge {
     this.onCacheUpdated = fn;
   }
 
+  private clearLocations():void {
+    for(const entry of this.warmedDirs.values())clearTimeout(entry.timer);
+    this.warmedDirs.clear();
+  }
+
   invalidateAfterUpdate(): void {
     this.clearDeferredBg();
     this.inspections.clear();
     this.cliPathCache = null;
     this.statsCache = null;
     this.modelContextMap.clear();
-    this.warmedDirs.clear();
+    this.clearLocations();
     this.onCacheUpdated?.();
   }
 
@@ -621,7 +582,9 @@ export class OpenCodeBridge {
     try {
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as OpenCodeInspectResult;
       if (!parsed || typeof parsed !== 'object' || !parsed.status || !Array.isArray(parsed.models)) return;
-      if (!('directory' in parsed) || parsed.directory !== this.inspectDirectory) return;
+      if (!('directory' in parsed) || parsed.directory !== this.inspectDirectory ||
+          !('catalogVersion' in parsed) || parsed.catalogVersion!==CATALOG_VERSION ||
+          parsed.status.error || !parsed.status.available || !parsed.models.length) return;
       const caps = (parsed.capabilities || {}) as Partial<OpenCodeCapabilities>;
       parsed.capabilities = {
         agents: Array.isArray(caps.agents) ? caps.agents : [],
@@ -650,11 +613,11 @@ export class OpenCodeBridge {
   private persistCache(directory = this.inspectDirectory): void {
     const file = this.cacheFile();
     const value = this.inspections.get(directory);
-    if (!file || !value || value.status.error) return;
+    if (!file || !value || value.status.error || !value.status.available || !value.models.length) return;
     try {
       fs.mkdirSync(this.cacheDir, { recursive: true });
       const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ ...value, directory }), { mode: 0o600 });
+      fs.writeFileSync(tmp, JSON.stringify({ ...value, directory, catalogVersion: CATALOG_VERSION }), { mode: 0o600 });
       fs.renameSync(tmp, file);
     } catch {
       // cache is best-effort only
@@ -753,7 +716,7 @@ export class OpenCodeBridge {
     req?.destroy();
     for (const pending of this.requests) pending.destroy(new Error('OpenCode 服务已关闭。'));
     this.requests.clear();
-    this.warmedDirs.clear();
+    this.clearLocations();
     this.idleSince = undefined;
     this.daemonUsedForWork = false;
     this.serverConfigStamp = undefined;
@@ -1022,6 +985,12 @@ export class OpenCodeBridge {
     } catch {
       return;
     }
+    // Catalog notifications are scoped to a Location, not a session.
+    if (['config.updated','integration.updated','provider.updated','model.updated','agent.updated','plugin.updated'].includes(String(evt.type))) {
+      const dir=(evt.location as {directory?:unknown}|undefined)?.directory;
+      if(typeof dir==='string' && path.isAbsolute(dir))this.catalogChanged(path.resolve(dir));
+      return;
+    }
     const data = (evt.data && typeof evt.data === 'object' ? evt.data : {}) as Record<string, unknown>;
     const durable = (evt.durable && typeof evt.durable === 'object' ? evt.durable : {}) as Record<string, unknown>;
     const form = (data.form && typeof data.form === 'object' ? data.form : {}) as Record<string, unknown>;
@@ -1156,36 +1125,71 @@ export class OpenCodeBridge {
     });
   }
 
-  private async warmLocation(dir: string): Promise<void> {
-    const safeDir = dir && fs.existsSync(dir) ? dir : os.homedir();
-    let location = this.warmedDirs.get(safeDir);
-    if (location?.ready) return;
-    if (!location) {
-      // Even an empty or failed response can leave native config loaded.
-      if (this.warmedDirs.size >= 120) this.warmedDirs.delete(this.warmedDirs.keys().next().value!);
-      location = { stamp: modelConfigStamp('opencode', safeDir), ready: false };
-      this.warmedDirs.set(safeDir, location);
+  private catalogChanged(dir:string):void {
+    const entry=this.warmedDirs.get(dir);
+    if(!entry || this.shutdownJob)return;
+    entry.revision++;
+    const old=this.inspections.get(dir);
+    if(!old)return; // No consumer yet, or the first read is still warming.
+    // Do not resurrect an invalidated snapshot if the process exits before
+    // the coalesced refresh. A newer write by a different window is unrelated.
+    const file=this.cacheFile();
+    if(file && old.fetchedAtMs){
+      try {
+        const saved=JSON.parse(fs.readFileSync(file,'utf8'));
+        if(saved.directory===dir && saved.fetchedAtMs===old.fetchedAtMs)fs.unlinkSync(file);
+      } catch { /* The on-disk cache is optional. */ }
     }
-    const q = new URLSearchParams({ 'location[directory]': safeDir }).toString();
-    try {
-      const first = (await this.apiRequest<{ data?: unknown[] }>('GET', `/api/model?${q}`))?.data;
-      if (Array.isArray(first) && first.length > 0) {
-        // Models are already loaded for this location; mark warm immediately instead of sleeping 1.5s.
-        location.ready = true;
-        return;
+    this.inspections.set(dir,{...old,fetchedAtMs:0,status:{...old.status,error:'OpenCode 模型目录更新中，请稍候。'}},Date.now());
+    clearTimeout(entry.timer);
+    entry.timer=setTimeout(()=>{
+      if(!this.isServerAlive() || this.warmedDirs.get(dir)!==entry || !this.inspections.get(dir)?.status.error)return;
+      // A native update supersedes a failed lookup's backoff. Use the
+      // foreground scheduler to join an active job or wait for a free slot.
+      void this.inspectDirectoryNow(dir,false).catch(()=>{});
+    },150);
+    entry.timer.unref();
+  }
+
+  // Like the native "opencode models" command, wait for the first plugin
+  // activation. /api/model can already list enabled but unusable providers.
+  // Check even a known directory: the daemon may have evicted its Location.
+  private async warmLocation(dir:string):Promise<Record<string,unknown>[]> {
+    const directory=path.resolve(dir);
+    if(!this.warmedDirs.has(directory)){
+      if(this.warmedDirs.size>=120){
+        const first=this.warmedDirs.keys().next().value!;
+        clearTimeout(this.warmedDirs.get(first)?.timer);
+        this.warmedDirs.delete(first);
       }
-      for (let i = 0; i < 6; i++) {
-        await new Promise((r) => setTimeout(r, 300));
-        if (!this.isServerAlive()) return;
-        const res = (await this.apiRequest<{ data?: unknown[] }>('GET', `/api/model?${q}`))?.data;
-        if (Array.isArray(res) && res.length > 0) {
-          location.ready = true;
-          return;
-        }
-      }
-    } catch {
-      // ignore warmup errors
+      this.warmedDirs.set(directory,{stamp:modelConfigStamp('opencode',directory),revision:0});
     }
+    const q=new URLSearchParams({'location[directory]':directory});
+    const deadline=performance.now()+12000;
+    while(performance.now()<deadline && !this.shutdownJob && this.isServerAlive()){
+      const plugins=await this.apiRequest<{data?:Record<string,unknown>[]}>(
+        'GET','/api/plugin?'+q,undefined,Math.max(1,Math.ceil(deadline-performance.now())),
+      ).catch(()=>null);
+      if(!Array.isArray(plugins?.data))break;
+      if(plugins.data.length)return plugins.data;
+      await new Promise(resolve=>setTimeout(resolve,100));
+    }
+    throw new Error('无法核实 OpenCode 插件是否加载完成，请稍后刷新模型。');
+  }
+
+  private async checkModel(query:string, model:NonNullable<NativeSession['model']>):Promise<void>{
+    const response=await this.apiRequest<{data?:Record<string,unknown>[]}>('GET','/api/model?'+query);
+    if(!Array.isArray(response?.data))throw new Error('无法核实 OpenCode 模型，请刷新后再派单。');
+    const matches=response.data.filter(m=>enabledModel(m) && (m.id || m.modelID)===model.id);
+    const selected=matches.find(m=>m.providerID===model.providerID);
+    const name=model.providerID+'/'+model.id;
+    if(!selected){
+      const alternatives=matches.slice(0,3).map(m=>m.providerID+'/'+model.id);
+      throw new Error('OpenCode 模型 '+name+' 当前不可用，请刷新并重新选择。'+
+        (alternatives.length?'其他供应商有同名模型：'+alternatives.join('、')+'。未自动切换。':''));
+    }
+    if(model.variant && model.variant!=='default' && !variants(selected).includes(model.variant))
+      throw new Error('OpenCode 模型 '+name+' 的思考档位 '+model.variant+' 不可用，请重新选择。');
   }
 
   private statsInFlight: Promise<void> | null = null;
@@ -1268,7 +1272,7 @@ export class OpenCodeBridge {
       const loaded = this.warmedDirs.get(directory)?.stamp;
       const changed = (loaded !== undefined && loaded !== stamp) ||
         (this.serverConfigStamp !== undefined && this.serverConfigStamp !== modelConfigStamp('opencode'));
-      if ((force || changed) && this.isServerAlive()) {
+      if (changed && this.isServerAlive()) {
         // The preceding lookup can still be collecting optional usage
         // statistics. Give it a moment, then recheck all other activity.
         if (this.statsInFlight && this.activeDaemonOps === 1 && !this.sessionListeners.size) {
@@ -1281,7 +1285,7 @@ export class OpenCodeBridge {
           } finally { clearTimeout(timer); }
         }
         const released = await this.stopIdleServer(directory);
-        if (!released && changed && this.isServerAlive()) {
+        if (!released && this.isServerAlive()) {
           return this.inspectionFailure(this.cliPathCache, 'OpenCode 配置已变化，服务正在使用中。请稍后刷新模型。');
         }
       }
@@ -1375,13 +1379,12 @@ export class OpenCodeBridge {
 
     if (opts.skipRefresh || opts.backgroundOnly) {
       const cli = await this.detectCliAsync(false);
-      const cfgExtra = readOpenCodeConfigModels();
       const emptyCaps: OpenCodeCapabilities = {
         agents: [],
         commands: [],
         skills: [],
         mcps: [],
-        plugins: cfgExtra.plugins,
+        plugins: [],
       };
       const loaded = this.inspections.get(directory);
       if (loaded) return loaded;
@@ -1393,7 +1396,7 @@ export class OpenCodeBridge {
           version: cli.version,
           error: cli.path ? null : '未在 PATH 中找到 opencode CLI',
         },
-        models: cfgExtra.models,
+        models: [],
         capabilities: emptyCaps,
         quota: readCachedOpenCodeQuota(),
         stats7d: this.statsCache?.stats7d || null,
@@ -1451,14 +1454,14 @@ export class OpenCodeBridge {
     error: string): OpenCodeInspectResult {
     return {
       status: { available: true, path: cli?.path ?? null, version: cli?.version ?? null, error },
-      models: readOpenCodeConfigModels().models,
+      models: [],
       capabilities: { agents: [], commands: [], skills: [], mcps: [], plugins: [] },
       quota: readCachedOpenCodeQuota(), stats7d: this.statsCache?.stats7d || null,
       statsToday: this.statsCache?.statsToday || null, fetchedAtMs: 0,
     };
   }
 
-  private async runInspect(cwd: string, force: boolean): Promise<OpenCodeInspectResult> {
+  private async runInspect(cwd: string, force: boolean, retry = true): Promise<OpenCodeInspectResult> {
     const cli = await this.detectCliAsync(force);
     const emptyCaps: OpenCodeCapabilities = { agents: [], commands: [], skills: [], mcps: [], plugins: [] };
     if (!cli.path) {
@@ -1479,9 +1482,10 @@ export class OpenCodeBridge {
 
     try {
       await this.ensureServer();
-      await this.warmLocation(safeDir);
+      const pluginRows=await this.warmLocation(safeDir);
+      const revision=this.warmedDirs.get(safeDir)?.revision;
 
-      const [modelsRes, defaultModelRes, agentsRes, commandsRes, skillsRes, mcpRes, pluginsRes, usageLimitsRes] =
+      const [modelsRes, defaultModelRes, agentsRes, commandsRes, skillsRes, mcpRes, usageLimitsRes] =
         await Promise.all([
           this.apiRequest<{ data?: Array<Record<string, unknown>> }>('GET', `/api/model?${q}`).catch(() => null),
           this.apiRequest<{ data?: Record<string, unknown> | null }>('GET', `/api/model/default?${q}`).catch(() => ({
@@ -1493,12 +1497,15 @@ export class OpenCodeBridge {
           })),
           this.apiRequest<{ data?: Array<Record<string, unknown>> }>('GET', `/api/skill?${q}`).catch(() => ({ data: [] })),
           this.apiRequest<{ data?: Array<Record<string, unknown>> }>('GET', `/api/mcp?${q}`).catch(() => ({ data: [] })),
-          this.apiRequest<{ data?: Array<Record<string, unknown>> }>('GET', `/api/plugin?${q}`).catch(() => ({ data: [] })),
           this.apiRequest<{ data?: Record<string, unknown> | null }>('GET', `/api/experimental/usage/limits?${q}`).catch(
             () => ({ data: null }),
           ),
         ]);
 
+      if(revision!==this.warmedDirs.get(safeDir)?.revision){
+        if(retry)return this.runInspect(safeDir,false,false);
+        throw new Error('OpenCode 模型目录正在变化，请稍后刷新。');
+      }
       if (!Array.isArray(modelsRes?.data) || !Array.isArray(agentsRes?.data)) {
         throw new Error('无法核实 OpenCode 模型或 Agent 列表，请重新刷新。');
       }
@@ -1510,12 +1517,12 @@ export class OpenCodeBridge {
 
       const byId = new Map<string, ModelDescriptor>();
       for (const m of modelsRes?.data || []) {
+        if(!enabledModel(m))continue;
         const providerId = String(m.providerID || '');
         const modelId = String(m.id || m.modelID || '');
         if (!providerId || !modelId) continue;
         const fullId = `${providerId}/${modelId}`;
-        const variantsRaw = Array.isArray(m.variants) ? (m.variants as Array<Record<string, unknown>>) : [];
-        const efforts = variantsRaw.map((v) => String(v.id || '')).filter(Boolean);
+        const efforts = variants(m);
         const limit = (m.limit && typeof m.limit === 'object' ? m.limit : {}) as Record<string, unknown>;
         const costArr = Array.isArray(m.cost) ? m.cost : m.cost ? [m.cost] : [];
         const cost0 = (costArr[0] && typeof costArr[0] === 'object' ? costArr[0] : {}) as Record<string, unknown>;
@@ -1548,20 +1555,9 @@ export class OpenCodeBridge {
         });
       }
 
-      // Merge user custom providers from opencode.json (without secrets) so all configured models show up
-      const cfgExtra = readOpenCodeConfigModels();
-      for (const m of cfgExtra.models) {
-        if (!byId.has(m.id)) {
-          if (m.contextWindow) {
-            if (this.modelContextMap.size >= 2000) {
-              const oldest = this.modelContextMap.keys().next().value as string | undefined;
-              if (oldest) this.modelContextMap.delete(oldest);
-            }
-            this.modelContextMap.set(m.id, m.contextWindow);
-          }
-          byId.set(m.id, m);
-        }
-      }
+      // The live directory is authoritative, including project-local and
+      // custom providers. Never resurrect disabled entries from a JSON file.
+      if(!byId.size)throw new Error('OpenCode 暂无可核实的模型，请检查供应商配置后刷新。');
 
       const agents = (agentsRes?.data || [])
         .filter((a) => !a.hidden && a.id !== 'compaction' && a.id !== 'title' && a.id !== 'summary')
@@ -1601,13 +1597,12 @@ export class OpenCodeBridge {
         }))
         .filter((m) => m.name);
 
-      const pluginsFromApi = (pluginsRes?.data || [])
+      const plugins = (pluginRows || [])
         .map((p) => ({
           id: String(p.id || p.name || ''),
           name: typeof p.name === 'string' ? p.name : undefined,
         }))
         .filter((p) => p.id);
-      const plugins = pluginsFromApi.length > 0 ? pluginsFromApi : cfgExtra.plugins;
 
       // Refresh usage stats in background so inspect/force-refresh stays fast (<100ms)
       this.refreshStatsBackground(force);
@@ -1644,7 +1639,7 @@ export class OpenCodeBridge {
           available: true,
           path: cli.path,
           version: cli.version,
-          defaultModel: defaultFullId,
+          defaultModel: defaultFullId && byId.has(defaultFullId) ? defaultFullId : null,
           defaultAgent: defaultPrimaryAgent(agents),
         },
         models: Array.from(byId.values()),
@@ -2894,11 +2889,13 @@ export class OpenCodeBridge {
         }
 
         let permissions: NativeRule[] | undefined;
-        if (readOnly || opts.permissionProfile) {
-          const agents = await this.apiRequest<{ data?: Array<{ id: string; mode?: string; hidden?: boolean; permissions?: NativeRule[] }> }>(
+        let agentModel: NativeSession['model'];
+        if (readOnly || opts.permissionProfile || !opts.model) {
+          const agents = await this.apiRequest<{ data?: Array<{ id: string; mode?: string; hidden?: boolean; permissions?: NativeRule[]; model?: NativeSession['model'] }> }>(
             'GET', `/api/agent?${q}`,
           );
-          const active = agents?.data?.find((a) => a.id === agent);
+          const active = agents?.data?.find((a) => agent ? a.id===agent : !a.hidden && (a.mode==='primary'||a.mode==='all'));
+          if(!opts.model && active?.model?.providerID && active.model.id)agentModel=active.model;
           if (opts.permissionProfile && (active?.hidden || !['primary','all'].includes(active?.mode || '') ||
               (!readOnly && agent === 'plan'))) {
             throw new Error('当前 OpenCode 目录不支持该主 Agent 或权限组合，已阻止发送。');
@@ -2914,13 +2911,28 @@ export class OpenCodeBridge {
         // The native API requires a concrete model to replace a previous selection.
         let model = opts.model ? parseModelString(opts.model) : null;
         if (opts.model && !model) throw new Error('无效的 OpenCode 模型，应为 provider/model。');
-        if (!model && (opts.variant || previous?.model)) {
+        // Keep native inheritance unpinned. For an explicit reset, resolve
+        // the active Agent's local default before the project default.
+        if(agentModel)
+          model={providerID:agentModel.providerID,id:agentModel.id};
+        if (!model) {
           const res = await this.apiRequest<{ data?: NativeSession['model'] }>('GET', `/api/model/default?${q}`);
           if (!res?.data?.id || !res.data.providerID) throw new Error('无法获取当前工作区的默认模型，请明确选择模型。');
           model = { id: res.data.id, providerID: res.data.providerID };
         }
-        const modelRef = model ? { ...model, ...(opts.variant ? { variant: opts.variant } : {}) } : undefined;
-        if (finished) return;
+        const variant=opts.variant || (agentModel?.variant!=='default' ? agentModel?.variant : undefined);
+        const selected = { ...model, ...(variant ? {variant} : {}) };
+        const modelRef = opts.model || opts.variant || previous?.model ? selected : undefined;
+        const location=this.warmedDirs.get(path.resolve(opts.workdir));
+        const revision=location?.revision;
+        await this.checkModel(q,selected);
+        if (finished || this.processes.closing) return;
+        const verifySelection=(actual:NativeSession['model'])=>{
+          if(!actual && !modelRef)return; // Native inheritance need not pin a session model.
+          if(!actual || actual.providerID!==selected.providerID || actual.id!==selected.id ||
+             (variant && actual.variant!==variant))
+            throw new Error('OpenCode 会话未确认已选供应商、模型或思考档位，已停止发送。');
+        };
         if (!previous) {
           const created = await this.apiRequest<{ data: NativeSession }>('POST', '/api/session', {
             title: opts.title.slice(0, 120),
@@ -2934,6 +2946,7 @@ export class OpenCodeBridge {
           if (finished) return;
           if (permissions || opts.permissionProfile) verifyPermissions(created.data, permissions);
           if (opts.permissionProfile) verifyAutomatedSession(created.data, opts);
+          else verifySelection(created.data.model);
           if (created.data.location) verifyLocation(created.data, opts.workdir);
         } else {
           if (modelRef && (previous.model?.providerID !== modelRef.providerID ||
@@ -2942,20 +2955,24 @@ export class OpenCodeBridge {
           }
           if (finished) return;
           if (agent) await this.apiRequest('POST', `${root}/agent`, { agent });
-          if (opts.permissionProfile) {
-            const confirmed = await this.readSession(sessionId);
+          const confirmed = await this.readSession(sessionId);
+          if(opts.permissionProfile){
             verifyPermissions(confirmed, permissions);
             verifyAutomatedSession(confirmed, opts);
-          }
+          }else verifySelection(confirmed.model);
         }
 
         if (finished) return;
+        await this.checkModel(q,selected);
+        if (finished || this.processes.closing) return;
         const permit=opts.assertBeforePrompt?.();
         if ((permit instanceof Promise ? await permit : permit) === false ||
             finished || this.processes.closing) {
           await finish('aborted');
           return;
         }
+        if(location?.revision!==revision)
+          throw new Error('OpenCode 目录在派单期间已变化，请刷新模型并核对后重试。');
         // Register before submission: fast commands may emit events before HTTP returns.
         listener = { dispatchId: opts.dispatchId, sessionId, onEvent: handleEvent };
         let set = this.sessionListeners.get(sessionId);

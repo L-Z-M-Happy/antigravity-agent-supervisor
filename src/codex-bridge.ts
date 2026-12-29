@@ -36,6 +36,8 @@ import type {
   TokenUsage,
 } from './types.js';
 
+const CATALOG_VERSION = 2;
+
 export interface CodexInspectResult {
   status: ExecutorStatus;
   models: ModelDescriptor[];
@@ -538,6 +540,12 @@ export class CodexBridge {
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as CodexInspectResult;
       if (!parsed || typeof parsed !== 'object' || !parsed.status || !Array.isArray(parsed.models)) return;
       if (!('directory' in parsed) || parsed.directory !== this.inspectDirectory) return;
+      if (!('catalogVersion' in parsed) || parsed.catalogVersion !== CATALOG_VERSION) {
+        // Older caches could infer a default from list order, even with verified permissions.
+        parsed.status.defaultModel = null;
+        for (const model of parsed.models) model.isDefault = false;
+        parsed.fetchedAtMs = 0;
+      }
       if (parsed.status.codexConfigVerified !== true) {
         // Refresh legacy catalogs promptly, while retaining their model list
         // for the first paint and preventing fallback values from authorizing writes.
@@ -555,11 +563,11 @@ export class CodexBridge {
   private persistCache(directory = this.inspectDirectory): void {
     const file = this.cacheFile();
     const value = this.inspections.get(directory);
-    if (!file || !value || value.status.error) return;
+    if (!file || !value || !value.fetchedAtMs || value.status.error) return;
     try {
       fs.mkdirSync(this.cacheDir, { recursive: true });
       const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ ...value, directory }), { mode: 0o600 });
+      fs.writeFileSync(tmp, JSON.stringify({ ...value, directory, catalogVersion: CATALOG_VERSION }), { mode: 0o600 });
       fs.renameSync(tmp, file);
     } catch {
       // cache is best-effort only
@@ -959,8 +967,9 @@ export class CodexBridge {
       const result = await this.withRpcSession(cwd || os.homedir(), async (call) => {
         const modelListPromise = (async () => {
           const models: ModelDescriptor[] = [];
+          const cursors = new Set<string>();
           let cursor: string | null = null;
-          for (let pageIdx = 0; pageIdx < 16; pageIdx++) {
+          for (let pageNumber = 1; ; pageNumber++) {
             const page = (await call('model/list', {
               cursor,
               limit: 100,
@@ -985,11 +994,15 @@ export class CodexBridge {
                 efforts,
                 defaultEffort: typeof item.defaultReasoningEffort === 'string' ? item.defaultReasoningEffort : undefined,
                 contextWindow: ctxWindows.get(modelId) || (typeof item.contextWindow === 'number' ? item.contextWindow : undefined),
-                isDefault: Boolean(item.isDefault),
+                isDefault: item.isDefault === true,
               });
             }
-            cursor = page?.nextCursor || null;
-            if (!cursor) break;
+            cursor = page.nextCursor ?? null;
+            if (cursor === null || cursor === '') break;
+            if (typeof cursor !== 'string' || cursors.has(cursor) || pageNumber >= 16) {
+              throw new Error('Codex 模型列表分页未完成，请刷新重试。');
+            }
+            cursors.add(cursor);
           }
           return models;
         })();
@@ -1022,7 +1035,7 @@ export class CodexBridge {
         const config = cfgRes ?? {};
 
         const defaultModel =
-          effectiveConfigSetting(config, 'model') || models.find((m) => m.isDefault)?.id || models[0]?.id || null;
+          effectiveConfigSetting(config, 'model') || models.find((m) => m.isDefault)?.id || null;
         const defaultEffort = effectiveConfigSetting(config, 'model_reasoning_effort') || 'medium';
         const rawTier = effectiveConfigSetting(config, 'service_tier');
         const defaultSpeed = rawTier === 'fast' || rawTier === 'priority' ? 'fast' : 'standard';

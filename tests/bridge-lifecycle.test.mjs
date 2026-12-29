@@ -73,7 +73,10 @@ test('lost OpenCode HTTP acknowledgement keeps the shared write lock until a con
         res.writeHead(200,{'Content-Type':'text/event-stream'});
         return res.write(': ok\n\n');
       }
-      if (url.startsWith('/api/model?')) return data([{}]);
+      if(url.startsWith('/api/plugin?'))return data([{id:'builtin'}]);
+      if(url.startsWith('/api/agent?'))return data([{id:'build',mode:'primary'}]);
+      if(url.startsWith('/api/model/default?'))return data({providerID:'mock',id:'model'});
+      if(url.startsWith('/api/model?'))return data([{providerID:'mock',id:'model'}]);
       if (url==='/api/session') return data({id:'sid'});
       if (url.endsWith('/prompt')) {
         req.on('end',()=>{
@@ -130,7 +133,10 @@ for (const pendingPost of [false, true]) {
           res.writeHead(200, {'Content-Type':'text/event-stream'});
           return res.write(': connected\n\n');
         }
-        if (req.url.startsWith('/api/model?')) return data([{}]);
+        if(req.url.startsWith('/api/plugin?'))return data([{id:'builtin'}]);
+        if(req.url.startsWith('/api/agent?'))return data([{id:'build',mode:'primary'}]);
+        if(req.url.startsWith('/api/model/default?'))return data({providerID:'mock',id:'model'});
+        if(req.url.startsWith('/api/model?'))return data([{providerID:'mock',id:'model'}]);
         if (req.url === '/api/session') return data({id:sid});
         if (req.url.endsWith('/prompt')) {
           req.resume();
@@ -247,7 +253,10 @@ test('after SIGKILL, a fresh coordinator retains the writer until the orphaned O
         return res.write(': connected\n\n');
       }
       const data=value=>res.end(JSON.stringify({data:value}));
-      if(req.url.startsWith('/api/model?'))return data([{}]);
+      if(req.url.startsWith('/api/plugin?'))return data([{id:'builtin'}]);
+      if(req.url.startsWith('/api/agent?'))return data([{id:'build',mode:'primary'}]);
+      if(req.url.startsWith('/api/model/default?'))return data({providerID:'mock',id:'model'});
+      if(req.url.startsWith('/api/model?'))return data([{providerID:'mock',id:'model'}]);
       if(req.url==='/api/session')return data({id:'sid'});
       if(req.url.endsWith('/prompt')){
         fs.writeFileSync('daemon.pid',String(process.pid));
@@ -407,6 +416,10 @@ test('an acknowledged OpenCode queue retains the writer through the last native 
       if(url==='/api/event') {
         stream=res;res.writeHead(200,{'Content-Type':'text/event-stream'});return res.write(': ok\n\n');
       }
+      if(url.startsWith('/api/plugin?'))return data([{id:'builtin'}]);
+      if(url.startsWith('/api/agent?'))return data([{id:'build',mode:'primary'}]);
+      if(url.startsWith('/api/model/default?'))return data({providerID:'mock',id:'model'});
+      if(url.startsWith('/api/model?'))return data([{providerID:'mock',id:'model'}]);
       if(url==='/api/session')return data({id:'sid'});
       if(url.endsWith('/prompt')){
         req.resume();
@@ -463,6 +476,10 @@ test('shutdown interrupts the original OpenCode run and removes a queued item ev
       if(url==='/api/event'){
         stream=res;res.writeHead(200,{'Content-Type':'text/event-stream'});return res.write(': ok\n\n');
       }
+      if(url.startsWith('/api/plugin?'))return data([{id:'builtin'}]);
+      if(url.startsWith('/api/agent?'))return data([{id:'build',mode:'primary'}]);
+      if(url.startsWith('/api/model/default?'))return data({providerID:'mock',id:'model'});
+      if(url.startsWith('/api/model?'))return data([{providerID:'mock',id:'model'}]);
       if(url==='/api/session')return data({id:'sid'});
       if(url.endsWith('/prompt')){
         let body='';req.on('data',b=>{body+=b});

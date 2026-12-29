@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -535,4 +535,83 @@ for (const prior of [0,8000]) test('turn tokens exclude previous turns and retai
   await tick();
   assert.equal(f.usage.at(-1).ctx.usedTokens,1700);
   assert.equal(f.usage.at(-1).tokens.total,2800);
+});
+
+test('Codex only reports the configured model or a declared CLI default', async t => {
+  const bridge = new CodexBridge();
+  t.after(() => bridge.shutdownAndWait());
+  bridge.detectCliAsync = async () => ({ path:'mock-only' });
+  const config = {};
+  let models = [{ id:'only-choice', isDefault:'false' }];
+  bridge.withRpcSession = async (_,run) => run(async method =>
+    method === 'model/list' ? {data:models} : {config});
+  const inspect = () => bridge.runInspect(tmp,false,()=>{});
+  assert.equal((await inspect()).status.defaultModel,null);
+  models = [...models, { id:'declared',isDefault:true }];
+  assert.equal((await inspect()).status.defaultModel,'declared');
+  config.model = 'personal/model';
+  assert.equal((await inspect()).status.defaultModel,'personal/model');
+});
+
+test('Codex rejects repeated cursors and incomplete pagination without caching partial models', async t => {
+  const bridge = new CodexBridge();
+  t.after(() => bridge.shutdownAndWait());
+  bridge.detectCliAsync = async () => ({ path:'mock-only' });
+  bridge.setResourceMode('eco');
+  let reply, pages;
+  bridge.withRpcSession = async (_,run) => run(async (method,{cursor}) => {
+    if (method !== 'model/list') return {config:{}};
+    pages++;
+    return reply(cursor);
+  });
+  const inspect = schedule => {
+    pages=0;
+    reply=schedule;
+    return bridge.inspect(tmp);
+  };
+  const good = await inspect(cursor => cursor
+    ? {data:[{id:'selected',isDefault:true}]} : {data:[{id:'first'}],nextCursor:'second'});
+  assert.deepEqual(good.models.map(m=>m.id), ['first','selected']);
+  assert.equal(good.status.defaultModel,'selected');
+  good.fetchedAtMs=0;
+  for (const [next, expectedPages] of [[()=> 'same',2],[()=> String(pages),16]]) {
+    const result=await inspect(()=>({data:[{id:'partial'}],nextCursor:next()}));
+    assert.match(result.status.error,/分页/);
+    assert.deepEqual(result.models,good.models);
+    assert.equal(pages,expectedPages);
+  }
+  const recovered=await inspect(()=>({data:[{id:'fresh'}]}));
+  assert.deepEqual(recovered.models.map(m=>m.id),['fresh']);
+  assert.ok(!recovered.status.error);
+});
+
+test('Codex quota updates cannot promote a pre-upgrade guessed model to a verified default', async t => {
+  const dir = mkdtempSync(join(tmp,'legacy-'));
+  const file = join(dir,'codex-inspect-cache.json');
+  writeFileSync(file, JSON.stringify({
+    directory:dir, configStamp:'none', fetchedAtMs:Date.now(),
+    status:{available:true,codexConfigVerified:true,defaultModel:'guessed'},
+    models:[{id:'guessed',isDefault:true}],
+  }));
+  const bridge = new CodexBridge(dir);
+  t.after(()=>bridge.shutdownAndWait());
+  bridge.setResourceMode('eco');
+  const legacy = await bridge.inspect(dir,false,{skipRefresh:true});
+  assert.equal(legacy.models[0].id,'guessed');
+  assert.ok(!legacy.status.defaultModel && !legacy.models[0].isDefault);
+  assert.equal(legacy.fetchedAtMs,0);
+  bridge.applyQuota({updatedMs:Date.now()});
+  assert.notEqual(JSON.parse(readFileSync(file,'utf8')).catalogVersion,2);
+  let lookups=0;
+  bridge.runInspect=async()=>{
+    lookups++;
+    return {status:{available:true,codexConfigVerified:true,defaultModel:'current'},
+      models:[{id:'current',isDefault:true}],fetchedAtMs:Date.now()};
+  };
+  assert.equal((await bridge.inspect(dir)).status.defaultModel,'current');
+  assert.equal(lookups,1);
+  assert.equal(JSON.parse(readFileSync(file,'utf8')).catalogVersion,2);
+  const next = new CodexBridge(dir);
+  t.after(()=>next.shutdownAndWait());
+  assert.equal((await next.inspect(dir,false,{skipRefresh:true})).status.defaultModel,'current');
 });

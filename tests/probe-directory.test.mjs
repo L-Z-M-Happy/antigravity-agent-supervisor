@@ -48,7 +48,7 @@ test('installed panel keeps unbound probes out of the installation and never dis
         const url=new URL(req.url,'http://127.0.0.1');
         const dir=url.searchParams.get('location[directory]');
         if(dir)mark(dir);
-        res.end(JSON.stringify({data:url.pathname==='/api/model'?[{providerID:'test',id:'oc'}]:[]}));
+        res.end(JSON.stringify({data:url.pathname==='/api/model'?[{providerID:'test',id:'oc'}]:url.pathname==='/api/plugin'?[{id:'builtin'}]:[]}));
       });
       server.listen(0,'127.0.0.1',()=>console.log('listening on http://127.0.0.1:'+server.address().port+'\npassword fixture'));
     }

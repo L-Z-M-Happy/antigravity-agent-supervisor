@@ -6,7 +6,7 @@ import {
 import { closeWorktreeDialog, reviewWorktree } from './worktree.js';
 import { wireResourceMonitor } from './resource-monitor.js';
 import type { BatchTaskView, BatchView } from '../src/automation-types.js';
-import { taskAccess, taskPolicyLabel, wireAutomationPanel } from './automation-panel.js';
+import { openCodeProviderName, taskAccess, taskPolicyLabel, wireAutomationPanel } from './automation-panel.js';
 import { relatedSettings } from '../src/settings.js';
 import { wireUpdates } from './updates.js';
 import { exactTokens, fmtTokens } from './tokens.js';
@@ -682,8 +682,21 @@ function effortTone(level: string): string {
 }
 
 function effortDisplay(level: string): string {
-  if (!level) return '默认';
-  return level;
+  if (level) return level;
+  if (state && activeExecutor() === 'opencode' && !automaticTurn() && state.settings.opencodePolicy === 'inherit') {
+    const variant = openCodeDefaults(state.settings).variant;
+    if (variant) return '默认 · ' + variant;
+  }
+  return '默认';
+}
+
+// Mirrors the native bridge. Read-only tasks use plan unless explore was selected.
+function openCodeDefaults(settings: GlobalDefaults, readOnly = hasReadOnlyMode(getSelectedTask())) {
+  const status = state!.executors.opencode;
+  const agent = readOnly ? (settings.opencodeAgent === 'explore' ? 'explore' : 'plan')
+    : settings.opencodeAgent || status.defaultAgent || 'build';
+  const declared = state!.opencodeCapabilities.agents.find(a => a.id === agent);
+  return { agent, model: declared?.model || status.defaultModel || '', variant: declared?.model ? declared.variant : undefined };
 }
 
 function currentModelId(exec: Executor): string {
@@ -694,24 +707,51 @@ function currentModelId(exec: Executor): string {
   const custom = exec === 'codex'
     ? st.codexPolicy === 'custom' && st.codexModel
     : st.opencodePolicy === 'custom' && st.opencodeModel;
-  return custom || state.executors[exec].defaultModel || '';
+  return custom || (exec === 'opencode' ? openCodeDefaults(st).model : state.executors.codex.defaultModel || '');
 }
 
 // Composer settings can be changed while a turn is running. Never substitute
 // them for the model reported by that turn.
 function taskModelLabel(task: DispatchRecord): string {
   if (!task.model) return task.status === 'running' ? '模型确认中' : task.status === 'pending' ? '待确认' : '模型未记录';
-  return task.executor === 'opencode' && !groupConfiguration(task)
-    ? task.model.slice(task.model.indexOf('/') + 1) : task.model;
+  return task.model;
 }
 
-function currentModelEfforts(exec: Executor): string[] {
-  if (!state) return [];
+// A cold or failed inspection cannot prove that a saved provider disappeared.
+function openCodeSelectionIssue(settings: GlobalDefaults, readOnly?: boolean): string {
+  const status = state?.executors.opencode;
+  if (!state?.opencodeModels.length || !status?.available || status.error) return '';
+  const inherited = settings.opencodePolicy === 'inherit' ? openCodeDefaults(settings,readOnly) : undefined;
+  const id = inherited?.model ?? settings.opencodeModel;
+  if (!id) return '';
+  const model = state.opencodeModels.find(m => m.id === id);
+  if (!model) return `当前 OpenCode 列表中没有「${id}」，请核对供应商并重新选择模型。`;
+  const level = settings.opencodeVariant || inherited?.variant;
+  if (!level || level === 'default' || model.efforts.includes(level)) return '';
+  return settings.opencodeVariant
+    ? `当前模型未列出思考强度「${level}」，请用滑块重新选择或移到最左侧恢复默认。`
+    : `当前模型不支持 Agent 的默认档位「${level}」，请重新选择模型、Agent 或可用档位。`;
+}
+
+function missingPendingOpenCode(task: DispatchRecord): string {
+  // A permission request for another directory has its own native catalog.
+  if (!state || task.automation || (task.sourceCwd || task.workdir) !== state.activeCwd) return '';
+  return openCodeSelectionIssue(state.settings, task.mode === 'read-only');
+}
+
+function invalidDefaultsDraft(): string {
+  const patch = defaultsDraft?.patch;
+  return state?.conversationId === '_global' && patch && ('opencodeModel' in patch || 'opencodePolicy' in patch || 'opencodeAgent' in patch || 'opencodeVariant' in patch)
+    ? openCodeSelectionIssue(state.settings) : '';
+}
+
+function currentModelEfforts(exec: Executor): string[] | undefined {
+  if (!state) return;
   const models = exec === 'codex' ? state.codexModels : state.opencodeModels;
   const chosenId = currentModelId(exec);
   // A partial catalog may contain a different model's capabilities.
   const model = chosenId ? models.find(m => m.id === chosenId) : models.find(m => m.isDefault);
-  return model?.efforts ?? [];
+  return model?.efforts;
 }
 
 function applyInlineEmphasis(escaped: string): string {
@@ -1726,7 +1766,7 @@ function paintEffortSlider(animatePop = false): void {
   const ticksEl = $('#effort-ticks');
   const readout = $('#effort-readout');
 
-  const count = Math.max(2, sliderStops.length);
+  const count = sliderStops.length;
   const clamped = Math.max(0, Math.min(count - 1, sliderIndex));
   const ratio = count > 1 ? clamped / (count - 1) : 0;
   const level = sliderStops[clamped] || '';
@@ -1751,6 +1791,7 @@ function paintEffortSlider(animatePop = false): void {
   }
 
   const label = effortDisplay(level);
+  readout.title = label;
   if (readout.textContent !== label) {
     readout.textContent = label;
     if (animatePop) {
@@ -2068,10 +2109,12 @@ function composerBlock(task: DispatchRecord | null): string {
   }
   if (composerMode !== 'auto' || task?.status !== 'running') {
     const exec = activeExecutor();
-    const level = exec === 'codex' ? state.settings.codexEffort : state.settings.opencodeVariant;
-    if (level) {
+    const missing = invalidDefaultsDraft() || (exec === 'opencode' && openCodeSelectionIssue(state.settings));
+    if (missing) return missing;
+    const level = state.settings.codexEffort;
+    if (exec === 'codex' && level) {
       const levels = currentModelEfforts(exec);
-      if (levels.length && !levels.includes(level)) {
+      if (levels?.length && !levels.includes(level)) {
         return `当前模型未列出思考强度「${level}」，请用滑块重新选择或移到最左侧恢复默认。`;
       }
     }
@@ -2088,7 +2131,7 @@ function renderComposerControls(): void {
     $('#defaults-cancel').hidden = !defaultsDraft;
     const save = $<HTMLButtonElement>('#defaults-save');
     const saving = settingsQueue.has('_global');
-    save.disabled = saving || !defaultsDraft;
+    save.disabled = saving || !defaultsDraft || !!invalidDefaultsDraft();
     save.textContent = saving ? '保存中…' : '保存全局默认';
   } else if (!currentDraft) {
     const parked = drafts.get(draftKey(activeExecutor(), getSelectedTask()));
@@ -2097,7 +2140,6 @@ function renderComposerControls(): void {
   const exec = activeExecutor();
   const st = state.settings;
   const cx = state.executors.codex;
-  const oc = state.executors.opencode;
   const task = getSelectedTask();
   const readOnlyMode = hasReadOnlyMode(task);
   const fixed = automaticTurn(task);
@@ -2107,9 +2149,6 @@ function renderComposerControls(): void {
   for (const id of ['btn-pick-model','btn-exec-extra','btn-codex-perm','btn-workspace']) {
     $<HTMLButtonElement>('#'+id).disabled = !!fixed;
   }
-  $('#effort-track').setAttribute('aria-disabled', String(!!fixed));
-  $('#effort-track').tabIndex = fixed ? -1 : 0;
-  $('#effort-slider-wrap').title = fixed ? '沿用任务思考强度' : '拖动或点击滑动条切换思考强度';
   $('#btn-workspace').title = fixed ? '沿用任务工作区' : '点击切换 Git 工作区策略：智能 / Worktree / 原地';
   $('#ws-val').textContent = fixed ? task?.workspaceKind === 'worktree' ? 'Worktree' : '原地目录' : workspaceLabel(st.workspaceMode);
   if (fixed) {
@@ -2121,7 +2160,7 @@ function renderComposerControls(): void {
   // Inline model label
   const model = currentModelId(exec) || 'CLI默认';
   $('#btn-pick-model').title = `选择模型与配置 · ${model}`;
-  $('#pick-model-label').textContent = exec === 'opencode' ? model.split('/').pop() || model : model;
+  $('#pick-model-label').textContent = model;
   if (exec === 'codex') {
     const speed = fixed ? task?.codexSpeed : st.codexSpeed;
     const fastOn = speed === 'fast' || (speed === 'inherit' && cx.defaultSpeed === 'fast');
@@ -2130,7 +2169,7 @@ function renderComposerControls(): void {
     extraBtn.title = '一键切换 Codex Fast 加速';
     $('#exec-extra-label').textContent = fastOn ? '⚡ Fast' : '⚡ 标准';
   } else {
-    const agent = fixed?.agent || (readOnlyMode ? (st.opencodeAgent === 'explore' ? 'explore' : 'plan') : st.opencodeAgent || oc.defaultAgent || 'build');
+    const agent = fixed?.agent || openCodeDefaults(st,readOnlyMode).agent;
     const extraBtn = $('#btn-exec-extra');
     extraBtn.className = 'inline-trigger is-oc';
     extraBtn.title = readOnlyMode ? '只读审查使用 plan 或 explore' : '切换 OpenCode 原生 Agent';
@@ -2143,10 +2182,14 @@ function renderComposerControls(): void {
     const fallback = exec === 'codex' ? ['low', 'medium', 'high', 'xhigh'] : ['low', 'medium', 'high', 'max'];
     const currentLevel = fixed?.effort ?? (exec === 'codex' ? pendingEffort?.codexEffort ?? st.codexEffort : pendingEffort?.opencodeVariant ?? st.opencodeVariant);
     // Keep the saved value visible while the selected directory's catalog loads.
-    sliderStops = Array.from(new Set(['', ...(levels.length ? levels : fallback), currentLevel]));
+    sliderStops = Array.from(new Set(['', ...(exec === 'codex' && !levels?.length ? fallback : levels ?? fallback), currentLevel]));
     sliderIndex = sliderStops.indexOf(currentLevel);
     paintEffortSlider(false);
   }
+  const locked = !!fixed || sliderStops.length === 1;
+  $('#effort-track').setAttribute('aria-disabled', String(locked));
+  $('#effort-track').tabIndex = locked ? -1 : 0;
+  $('#effort-slider-wrap').title = fixed ? '沿用任务思考强度' : locked ? '当前模型仅支持默认档位' : '拖动或点击滑动条切换思考强度';
 
   // Codex session permission pill (visible directly in composer controls when Codex is active)
   const permBtn = document.getElementById('btn-codex-perm');
@@ -2554,9 +2597,13 @@ function buildModelListHtml(): string {
   const models: ModelDescriptor[] = isCx ? state.codexModels : state.opencodeModels;
   const policy = isCx ? st.codexPolicy : st.opencodePolicy;
   const chosen = isCx ? st.codexModel : st.opencodeModel;
-  const defaultM = isCx ? state.executors.codex.defaultModel : state.executors.opencode.defaultModel;
+  const defaultM = isCx ? state.executors.codex.defaultModel : openCodeDefaults(st).model;
   const q = modelSearch.trim().toLowerCase();
-  const warning = catalogWarning(exec, models.length);
+  const missing = !isCx && (openCodeSelectionIssue(st) ||
+    (state.conversationId !== '_global' && state.globalDefaults.opencodePolicy === 'custom' && openCodeSelectionIssue(state.globalDefaults)
+      ? `全局默认「${state.globalDefaults.opencodeModel}」的模型或档位在当前目录不可用。请核对供应商后按需更新默认模型。` : ''));
+  const warning = catalogWarning(exec, models.length) ||
+    (missing ? `<div class="policy-warning" role="status">${esc(missing)}</div>` : '');
   if (!models.length && warning) return warning;
   if (!models.length && state.conversationId === '_global') {
     return '<div class="perm-cli-note">尚未获取模型列表，请稍候或点击面板右上角刷新。</div>';
@@ -2566,17 +2613,19 @@ function buildModelListHtml(): string {
         (m) =>
           m.id.toLowerCase().includes(q) ||
           m.displayName.toLowerCase().includes(q) ||
+          (!isCx && openCodeProviderName(m.id).toLowerCase().includes(q)) ||
           (m.providerId || '').toLowerCase().includes(q),
       )
     : models;
   return warning + (filtered.length
     ? filtered
         .map((m) => {
+          const isDefault = isCx ? m.isDefault : defaultM === m.id;
           const isAct = policy === 'custom' ? chosen === m.id : defaultM === m.id;
           const ctx = m.contextWindow ? `${fmtTokens(m.contextWindow)}` : '';
           return `<button type="button" class="model-opt ${isAct ? 'active' : ''}" data-pick-model="${esc(m.id)}">
             <div style="min-width:0">
-              <div class="model-opt-name">${esc(m.displayName)}${m.isDefault ? ' <span class="badge blue" style="margin-left:4px">默认</span>' : ''}</div>
+              <div class="model-opt-name">${esc(m.displayName)}${isCx ? '' : ` <span class="badge green">${esc(openCodeProviderName(m.id))}</span>`}${isDefault ? ' <span class="badge blue" style="margin-left:4px">默认</span>' : ''}</div>
               <div class="model-opt-sub">${esc(m.id)}</div>
             </div>
             <div style="text-align:right;font-size:10.5px;color:var(--ink-3);flex-shrink:0">
@@ -2713,7 +2762,7 @@ function renderPopover(listOnly = false): void {
     const readOnly = hasReadOnlyMode(getSelectedTask());
     const agents = state.opencodeCapabilities.agents.filter(a => !readOnly || a.id === 'plan' || a.id === 'explore');
     const warning = catalogWarning('opencode', agents.length);
-    const cur = readOnly ? (st.opencodeAgent === 'explore' ? 'explore' : 'plan') : st.opencodeAgent || state.executors.opencode.defaultAgent || 'build';
+    const cur = openCodeDefaults(st,readOnly).agent;
     pop.innerHTML = `
       <div class="pop-head">
         <strong style="font-size:12.5px">OpenCode Agent${readOnly ? ' · 只读审查' : ''}</strong>
@@ -2728,6 +2777,7 @@ function renderPopover(listOnly = false): void {
               (a) => `<button type="button" class="model-opt ${cur === a.id ? 'active' : ''}" data-pick-agent="${esc(a.id)}">
                 <div>
                   <div class="model-opt-name">${esc(a.name || a.id)}</div>
+                  ${a.model ? `<div class="model-opt-sub">默认 · ${esc(a.model)}${a.variant ? ' · ' + esc(a.variant) : ''}</div>` : ''}
                   ${a.description ? `<div class="model-opt-sub" style="font-family:var(--sans)">${esc(a.description.slice(0, 72))}</div>` : ''}
                 </div>
                 ${cur === a.id ? '<span class="badge green">当前</span>' : ''}
@@ -2744,6 +2794,7 @@ function renderPopover(listOnly = false): void {
   const policy = isCx ? st.codexPolicy : st.opencodePolicy;
   const title = `${isCx ? 'Codex' : 'OpenCode'} 模型选择 (${models.length})`;
   const inheritClass = `btn sm ${policy === 'inherit' ? 'primary' : 'subtle'}`;
+  const invalid = !isCx && !!openCodeSelectionIssue(state.settings);
   const permission = isCx ? describeCodexPermission(
     st.codexSandbox, st.codexApproval, state.executors.codex.defaultSandbox, state.executors.codex.defaultApproval,
   ).label : '';
@@ -2759,6 +2810,8 @@ function renderPopover(listOnly = false): void {
     pop.querySelector('.pop-head strong')!.textContent = title;
     pop.querySelector('[data-pick-inherit]')!.className = inheritClass;
     if (isCx) pop.querySelector('[data-open-perm-pop]')!.textContent = `权限: ${permission} ▸`;
+    const promote = pop.querySelector<HTMLButtonElement>('[data-save-as-global]');
+    if (promote) promote.disabled = invalid;
     listEl.innerHTML = buildModelListHtml();
     return;
   }
@@ -2783,7 +2836,7 @@ function renderPopover(listOnly = false): void {
       }
       ${state.conversationId === '_global'
         ? '<span style="font-size:11px;color:var(--ink-3)">选好后在底部保存全局默认</span>'
-        : '<button type="button" class="btn sm subtle" data-save-as-global="1" title="仅保存当前执行器的模型和思考强度">设为默认模型</button>'}
+        : `<button type="button" class="btn sm subtle" data-save-as-global="1" ${invalid ? 'disabled' : ''} title="仅保存当前执行器的模型和思考强度">设为默认模型</button>`}
     </div>`;
 }
 
@@ -3679,6 +3732,7 @@ function renderTasksTab(container: HTMLElement): void {
     : '';
 
   const available = state.executors;
+  const settings = state.settings;
   const pendingHtml = state.tasks
     .filter((t) => t.status === 'pending' && !t.memberQueued)
     .map((p) => {
@@ -3688,15 +3742,20 @@ function renderTasksTab(container: HTMLElement): void {
       const requested = directoryExecutor(p);
       const name = requested === 'codex' ? 'Codex' : 'OpenCode';
       const unavailable = requested && !available[requested].available;
+      const missing = requested !== 'codex' && missingPendingOpenCode(p);
+      const openCodeModel = settings.opencodePolicy === 'custom' ? settings.opencodeModel :
+        cwd === state?.activeCwd ? openCodeDefaults(settings,p.mode === 'read-only').model : '';
       const btn = (executor: Executor, label: string) => {
         if (!requested && !available[executor].available) return '';
-        return `<button type="button" class="btn sm ${executor === 'codex' ? 'primary' : 'green'}" data-confirm-exec="${executor}" data-confirm-id="${esc(p.dispatchId)}" ${pending || unavailable ? 'disabled' : ''}>${label}</button>`;
+        return `<button type="button" class="btn sm ${executor === 'codex' ? 'primary' : 'green'}" data-confirm-exec="${executor}" data-confirm-id="${esc(p.dispatchId)}" ${pending || unavailable || (executor === 'opencode' && missing) ? 'disabled' : ''}>${label}</button>`;
       };
       const prefix = outside ? '授权并派给' : '派给';
       return `<div class="alert-card ${outside ? '' : 'choice'}">
         <div class="alert-title">${outside ? '工作区外目录授权' : '待选择执行器'} · ${esc(p.title)}</div>
         <div class="alert-body">${requested ? `执行器：<strong>${name}</strong> · ` : ''}任务模式：${p.mode === 'read-only' ? '只读审查' : '写入任务'}<br>工作目录：<code>${esc(cwd)}</code></div>
         ${p.automation ? `<div class="alert-body">${esc([p.automation.model,p.automation.effort,taskPolicyLabel(p.automation),workspaceLabel(p.automation.workspace)].filter(Boolean).join(' · '))}</div>` : ''}
+        ${!p.automation && requested !== 'codex' && available.opencode.available && openCodeModel
+          ? `<div class="alert-body">${missing ? esc(missing) : 'OpenCode · ' + esc(openCodeModel)}</div>` : ''}
         <div class="alert-body dispatch-instructions">${esc(p.prompt)}</div>
         ${p.attachmentNames?.length ? `<div class="alert-body">附件：${p.attachmentNames.map(esc).join('、')}</div>` : ''}
         ${outside ? `<label class="sess-check"><input type="checkbox" data-remember-directory="${esc(p.dispatchId)}" ${pendingRememberedDirs.get(p.dispatchId) === cwd ? 'checked' : ''} ${pending ? 'disabled' : ''}/>
@@ -3862,7 +3921,7 @@ function renderTasksTab(container: HTMLElement): void {
           curPair.assistantText
             ? `<section class="reply-box ${task.executor === 'opencode' ? 'opencode' : ''}">
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
-                  <strong style="font-size:11.5px;color:var(--ink-2)">${task.executor === 'opencode' ? 'OpenCode 回复' : 'Codex 回复'}${curPair.model ? ` · ${esc(curPair.model.split('/').pop())}` : ''}</strong>
+                  <strong style="font-size:11.5px;color:var(--ink-2);overflow-wrap:anywhere">${task.executor === 'opencode' ? 'OpenCode 回复' : 'Codex 回复'}${curPair.model ? ` · ${esc(curPair.model)}` : ''}</strong>
                   <button type="button" class="btn sm subtle" data-copy-ext-reply="${idx}">复制</button>
                 </div>
                 <div class="reply-content">${renderSimpleMarkdown(curPair.assistantText)}</div>
@@ -3956,6 +4015,11 @@ function computeTaskHeroSig(exec: Executor, task: DispatchRecord): string {
     task.instanceId, task.createdMs,
     pendingIds && state?.executors.codex.available,
     pendingIds && state?.executors.opencode.available,
+    pendingIds && state?.settings.opencodeModel, pendingIds && state?.settings.opencodePolicy,
+    pendingIds && state && openCodeDefaults(state.settings,true).model,
+    pendingIds && state && openCodeDefaults(state.settings,false).model,
+    pendingIds && state && openCodeSelectionIssue(state.settings,true),
+    pendingIds && state && openCodeSelectionIssue(state.settings,false),
     groupSig,
     state?.hasMore,
     task.summaryOnly ? 'sum' : 'full',
@@ -5308,7 +5372,7 @@ function wireEffortSlider(): void {
   };
 
   const commitSlider = (nextIdx: number, immediateSave = false) => {
-    if (automaticTurn()) return;
+    if (automaticTurn() || sliderStops.length === 1) return;
     const clamped = Math.max(0, Math.min(sliderStops.length - 1, nextIdx));
     if (clamped === sliderIndex && !immediateSave) return;
     const changed = clamped !== sliderIndex;
@@ -5324,7 +5388,7 @@ function wireEffortSlider(): void {
   };
 
   track.addEventListener('pointerdown', (ev) => {
-    if (automaticTurn()) return;
+    if (automaticTurn() || sliderStops.length === 1) return;
     sliderDragging = true;
     wrap.classList.add('dragging');
     track.setPointerCapture(ev.pointerId);
@@ -5438,7 +5502,7 @@ function wireEvents() {
     renderAll();
   });
   $('#defaults-save').addEventListener('click', () => {
-    if (state?.conversationId !== '_global' || !defaultsDraft || settingsQueue.has('_global')) return;
+    if (state?.conversationId !== '_global' || !defaultsDraft || invalidDefaultsDraft() || settingsQueue.has('_global')) return;
     closePopover();
     const { patch } = defaultsDraft;
     defaultsDraft = null;
@@ -5824,11 +5888,11 @@ function wireEvents() {
       } else {
         const mObj = state?.opencodeModels.find((m) => m.id === mId);
         const curVar = state?.settings.opencodeVariant || '';
-        const nextVar = curVar && mObj?.efforts?.length && !mObj.efforts.includes(curVar) ? '' : curVar;
+        const nextVar = curVar && mObj && !mObj.efforts.includes(curVar) ? '' : curVar;
         applySettingsOptimistic(
           { opencodePolicy: 'custom', opencodeModel: mId, opencodeVariant: nextVar },
           'chat',
-          `模型：${mId.split('/').pop()}`,
+          `模型：${mId}`,
         );
       }
       return;
@@ -5845,10 +5909,10 @@ function wireEvents() {
         const nextEff = curEff && defObj?.efforts?.length && !defObj.efforts.includes(curEff) ? '' : curEff;
         applySettingsOptimistic({ codexPolicy: 'inherit', codexModel: '', codexEffort: nextEff }, 'chat', '已切回 Codex CLI 默认模型');
       } else {
-        const defId = state?.executors.opencode.defaultModel || '';
-        const defObj = state?.opencodeModels.find((m) => m.id === defId) || state?.opencodeModels.find((m) => m.isDefault);
+        const defId = state && openCodeDefaults(state.settings).model;
+        const defObj = state?.opencodeModels.find(m => defId ? m.id === defId : m.isDefault);
         const curVar = state?.settings.opencodeVariant || '';
-        const nextVar = curVar && defObj?.efforts?.length && !defObj.efforts.includes(curVar) ? '' : curVar;
+        const nextVar = curVar && defObj && !defObj.efforts.includes(curVar) ? '' : curVar;
         applySettingsOptimistic({ opencodePolicy: 'inherit', opencodeModel: '', opencodeVariant: nextVar }, 'chat', '已切回 OpenCode CLI 默认模型');
       }
       return;
@@ -5859,7 +5923,13 @@ function wireEvents() {
     if (pickAgent?.dataset.pickAgent) {
       const ag = pickAgent.dataset.pickAgent;
       closePopover();
-      applySettingsOptimistic({ opencodeAgent: ag }, 'chat', `Agent：${ag}`);
+      const patch: Partial<GlobalDefaults> = { opencodeAgent: ag };
+      if (state?.settings.opencodePolicy === 'inherit' && state.settings.opencodeVariant) {
+        const id = openCodeDefaults({ ...state.settings, opencodeAgent: ag }).model;
+        const selected = state.opencodeModels.find(m => m.id === id);
+        if (selected && !selected.efforts.includes(state.settings.opencodeVariant)) patch.opencodeVariant = '';
+      }
+      applySettingsOptimistic(patch, 'chat', `Agent：${ag}`);
       return;
     }
 
@@ -5925,6 +5995,7 @@ function wireEvents() {
       return;
     }
     if (target.closest('[data-save-as-global]') && openPopover === 'model' && state && state.conversationId !== '_global') {
+      if (activeExecutor() === 'opencode' && openCodeSelectionIssue(state.settings)) return;
       persistDebouncedEffort();
       const { codexPolicy, codexModel, codexEffort, opencodePolicy, opencodeModel, opencodeVariant } = state.settings;
       const model = activeExecutor() === 'codex'
@@ -5969,6 +6040,8 @@ function wireEvents() {
           remember_directory: remember,
         }, () => {
           const pending = state?.tasks.find(t => sameTaskInstance(t, task) && t.status === 'pending');
+          const missing = pending && executor === 'opencode' && missingPendingOpenCode(pending);
+          if (missing) throw new Error(missing);
           if (!state || epoch !== scopeEpoch || !pending || (pending.sourceCwd || pending.workdir) !== targetCwd ||
               pending.needsWorkspaceConfirmation !== task.needsWorkspaceConfirmation ||
               directoryExecutor(pending) !== requested || !state.executors[executor].available) {

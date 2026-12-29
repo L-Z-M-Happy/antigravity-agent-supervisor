@@ -671,9 +671,9 @@ panelTest('native model metadata on the live card stays separate from the compos
   await wait(()=>$('.task-model')?.title==='lab/team/actual','model tooltip');
   const meta=$('.hero-meta-line').innerText;
   check(meta.includes('team/actual') && meta.includes('max') && meta.includes('orchestrator'),'missing actual values');
-  check($('#pick-model-label').textContent==='default','model pinned into composer');
+  check($('#pick-model-label').textContent==='provider/default','model pinned into composer');
   state.executors.opencode.defaultModel='provider/other';
   state.tasks[0]={...state.tasks[0],revision:3,status:'completed',model:'lab/team/actual',opencodeAgent:'orchestrator',effort:'max'};
   show();await flush();
-  check($('.task-model').title==='lab/team/actual' && $('#pick-model-label').textContent==='other','history changed');
+  check($('.task-model').title==='lab/team/actual' && $('#pick-model-label').textContent==='provider/other','history changed');
 });

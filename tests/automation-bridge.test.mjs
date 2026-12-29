@@ -240,7 +240,8 @@ async function opencode(t, options={}, changeSession=()=>{}, agentMode='primary'
   bridge.getSessionDiff=async()=>[];
   bridge.apiRequest=async(method,url,body)=>{
     requests.push({method,url,body});
-    if(url.startsWith('/api/agent?')) return {data:[{id:'demo',mode:agentMode,permissions:rules}]};
+    if(url.startsWith('/api/model?'))return {data:[{providerID:'provider',id:'demo',variants:[{id:'max'}]}]};
+    if(url.startsWith('/api/agent?')) return {data:[{id:'demo',mode:agentMode,permissions:rules,model:{providerID:'other',id:'unrelated',variant:'retired'}}]};
     if(url==='/api/session'){
       Object.assign(session,structuredClone(body));
       changeSession(session);
@@ -330,7 +331,7 @@ test('the project default primary Agent and its model can differ from build and 
       {id:'build',mode:'primary'},
     ]};
     if (url.startsWith('/api/model/default?')) return {data:{providerID:'demo',id:'base'}};
-    if (url.startsWith('/api/model?')) return {data:[{providerID:'demo',id:'custom/sub',variants:[{id:'high'}]}]};
+    if (url.startsWith('/api/model?')) return {data:[{providerID:'demo',id:'base'},{providerID:'demo',id:'custom/sub',variants:[{id:'high'}]}]};
     return {data:[]};
   };
   const catalog=await bridge.runInspect(dir,false);
@@ -396,7 +397,7 @@ for (const [executor, Bridge] of [['codex', CodexBridge], ['opencode', OpenCodeB
   });
 }
 
-test('OpenCode config supplements cannot restore providers disabled in global settings',async t=>{
+test('OpenCode never advertises configuration-only or disabled providers absent from the live directory',async t=>{
   const cwd=fs.mkdtempSync(path.join(dir,'providers-'));
   const previous=process.env.XDG_CONFIG_HOME;
   process.env.XDG_CONFIG_HOME=cwd;
@@ -406,11 +407,18 @@ test('OpenCode config supplements cannot restore providers disabled in global se
   bridge.detectCliAsync=async()=>({path:'mock-only'});
   bridge.ensureServer=async()=>{};
   bridge.warmLocation=async()=>{};
-  bridge.apiRequest=async()=>({data:[]});
+  bridge.apiRequest=async(_,url)=>({data:url.startsWith('/api/model?')?[{providerID:'local',id:'actual'}]:[]});
   fs.mkdirSync(path.join(cwd,'opencode'));
   const model={models:{demo:{name:'demo'}}};
   fs.writeFileSync(path.join(cwd,'opencode/opencode.json'),JSON.stringify({
     provider:{a:model,b:model,c:model},enabled_providers:['a','b'],disabled_providers:['b'],
   }));
-  assert.deepEqual((await bridge.inspect(cwd)).models.map(m=>m.id),['a/demo']);
+  assert.deepEqual((await bridge.inspect(cwd)).models.map(m=>m.id),['local/actual']);
+});
+
+test('v143 an explicit provider never inherits an unrelated Agent variant',async t=>{
+  const f=await opencode(t,{variant:undefined});
+  assert.deepEqual(f.requests.find(r=>r.url==='/api/session')?.body.model,{providerID:'provider',id:'demo'});
+  assert.ok(f.requests.some(r=>r.url.endsWith('/prompt')));
+  f.emit('session.execution.succeeded');await tick();
 });

@@ -17,6 +17,11 @@ type PanelApi = {
 };
 
 const cliNames = { codex: 'Codex', opencode: 'OpenCode' };
+export function openCodeProviderName(id: string): string {
+  const provider = id.split('/')[0];
+  return provider === 'opencode-go' ? 'OpenCode Go' : provider === 'opencode' ? 'OpenCode' : provider;
+}
+const engineName=(exec:Executor,model:string)=>exec==='opencode' && model?.startsWith('opencode-go/') ? 'OpenCode Go' : cliNames[exec];
 const roles: Record<TaskRole,string> = { develop:'开发', plan:'规划', review:'审查', research:'研究', test:'测试' };
 const permissions: Record<PermissionProfile,string> = {
   'native':'原生权限', 'read-only':'只读', 'workspace-safe':'工作区按需审批', 'workspace-auto':'工作区免审批',
@@ -424,14 +429,16 @@ function renderEditor(
     const missing=!!current && !ids.includes(current);
     missingModel=missing?current:'';
     const choices=missing||!current?['',...ids]:ids;
-    options(model,choices,current,{'':missing?'已不可用，请重新选择':'请选择模型'});
+    const names=executor.value==='opencode'
+      ? Object.fromEntries(ids.filter(id=>id.startsWith('opencode-go/')).map(id=>[id,openCodeProviderName(id)+' · '+id])) : {};
+    options(model,choices,current,{...names,'':missing?'已不可用，请重新选择':'请选择模型'});
     model.required=true;
     setEffort(level);
     syncAccess();
     refresh.disabled=false;
     save.disabled=!models.length || (executor.value==='opencode'&&!agents.length);
     if(save.disabled)error.textContent='没有可用的模型或主 Agent，请刷新或切换执行器。';
-    else if(missing)error.textContent='模型 '+current+' 不在当前目录的列表中。';
+    else if(missing)error.textContent='模型 '+current+' 不在当前目录的列表中，请重新选择。';
   };
   function showWarning(message?:string|null){
     warning.hidden=!message;
@@ -603,7 +610,7 @@ function groupPanel(api:PanelApi) {
       for(const t of rows){
         const row=element('div','batch-task');
         row.append(element('strong','',jobName(t)),element('div','batch-model',
-          [cliNames[t.config.executor],t.config.model,t.config.effort,taskPolicyLabel(t.config)].filter(Boolean).join(' · ')));
+          [engineName(t.config.executor,t.config.model),t.config.model,t.config.effort,taskPolicyLabel(t.config)].filter(Boolean).join(' · ')));
         if((operation==='retry'||operation==='rereview') && t.prompt)row.append(element('div','batch-prompt',t.prompt));
         body.append(row);
       }
@@ -857,7 +864,7 @@ function groupPanel(api:PanelApi) {
         }
         if(!plan)header.append(element('span','badge '+color,label));
 
-        const engine=element('span','batch-engine '+config.executor,cliNames[config.executor]);
+        const engine=element('span','batch-engine '+config.executor,engineName(config.executor,liveItem?.model||config.model));
         const model=element('span','batch-model');
         model.append(engine,document.createTextNode(' · '+(liveItem?.model||config.model||'跟随 CLI')+' · '+(liveItem?.effort||config.effort||'默认强度')));
         const access=taskAccess(item,liveItem);

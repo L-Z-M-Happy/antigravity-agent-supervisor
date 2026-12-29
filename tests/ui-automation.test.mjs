@@ -137,7 +137,7 @@ panelTest('a task group preserves pinned settings and manual drafts while naviga
   check($('.batch-text').innerText.includes('Review summary'),'missing result');
   click('.batch-task button');
   check($('.hero-title').innerText==='Group member' && !$('#composer-input').value,'draft or task changed');
-  check($('#pick-model-label').innerText==='model-group' && $('#effort-readout').innerText==='max' &&
+  check($('#pick-model-label').innerText==='demo/model-group' && $('#effort-readout').innerText==='max' &&
     $('#exec-extra-label').innerText==='plan' && $('#composer-policy').innerText.includes('只读'),'wrong config');
   for(const control of ['btn-pick-model','btn-workspace','btn-exec-extra'])check($('#'+control).disabled,control);
   $('#effort-track').dispatchEvent(new KeyboardEvent('keydown',{key:'Home',bubbles:true}));
